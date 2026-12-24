@@ -24,7 +24,9 @@ import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -53,10 +55,15 @@ public class RokBotBootstrap {
     private static volatile String sLastAgentId = null;
     private static volatile WeakReference<Activity> sCurrentActivity = new WeakReference<>(null);
     private static volatile WeakReference<Activity> sLastMainActivity = new WeakReference<>(null);
+    private static volatile Application sApplication = null;
     private static Handler sMainHandler;
     private static final WeakHashMap<Activity, Boolean> sHookedViews = new WeakHashMap<>();
     private static final Set<Activity> sStartedActivities = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private static final WeakHashMap<Activity, Boolean> sHookedDeepLinks = new WeakHashMap<>();
+
+    static Context getAppContext() {
+        return sApplication;
+    }
 
     private static synchronized Handler getMainHandler() {
         if (sMainHandler == null) {
@@ -66,6 +73,9 @@ public class RokBotBootstrap {
     }
 
     public static synchronized void init(Application app) {
+        if (sApplication == null && app != null) {
+            sApplication = app;
+        }
         if (sInitialized) return;
         sInitialized = true;
 
@@ -178,6 +188,10 @@ public class RokBotBootstrap {
                 if (isReactActivity(activity)) RokBotAvatarManager.onReactResumed(activity);
                 if (isReactActivity(activity)) ImageViewerTakeover.onReactResumed(activity);
                 if (isReactActivity(activity)) ComposerSuggestionsOverlay.onReactResumed(activity);
+                if (isReactActivity(activity)) TaskProgressOverlay.onReactResumed(activity);
+                if (isReactActivity(activity)) CodingLinkCardOverlay.onReactResumed(activity);
+                if (isReactActivity(activity)) VoiceCallOverlay.onReactResumed(activity);
+                if (isReactActivity(activity)) MessageDeleteSheet.onReactResumed(activity);
                 // Retired: BotProfileModelOverlay is replaced by the inline HBC top Bot Profile card (BotProfileCardBridge).
                 if (isReactActivity(activity) && Storage.isPaired(activity)) {
                     // Returning from ProfileActivity or another app: repaint, then re-fetch.
@@ -186,6 +200,13 @@ public class RokBotBootstrap {
                     AppUpdater.onReactActivityResumed(activity);
                     ListArrangement.onReactResumed(activity);
                     TailcatManager.get().onForegroundActivityResumed(activity);
+                    BotProfileCardBridge.prewarmSharedCaches(activity);
+                    String warmAgentId = getViewingAgentId();
+                    if (warmAgentId == null || warmAgentId.isEmpty()) warmAgentId = getLastAgentId();
+                    if (warmAgentId == null || warmAgentId.isEmpty()) warmAgentId = GatewayEndpointRouter.getLastAgentId();
+                    if (warmAgentId != null && !warmAgentId.isEmpty()) {
+                        BotProfileCardBridge.prewarmAgentProfile(activity, warmAgentId);
+                    }
                 }
             }
 
@@ -197,6 +218,10 @@ public class RokBotBootstrap {
                     RokBotAvatarManager.onReactPaused(activity);
                     ImageViewerTakeover.onReactPaused(activity);
                     ComposerSuggestionsOverlay.onReactPaused(activity);
+                    TaskProgressOverlay.onReactPaused(activity);
+                    CodingLinkCardOverlay.onReactPaused(activity);
+                    VoiceCallOverlay.onReactPaused(activity);
+                    MessageDeleteSheet.onReactPaused(activity);
                 }
             }
 
@@ -673,10 +698,48 @@ public class RokBotBootstrap {
         normalizeIncomingDeepLinkIntent(activity, activity.getIntent());
     }
 
+    private static final String EXTRA_SUGGESTIONS_NAV_SEEN = "dev.rokbot.nativeapp.SUGGESTIONS_NAV_SEEN";
+    private static final String EXTRA_SETTINGS_LINK_HANDLED = "dev.rokbot.nativeapp.SETTINGS_LINK_HANDLED";
+
     private static void normalizeIncomingDeepLinkIntent(Activity activity, Intent intent) {
         if (intent == null) return;
         Uri data = intent.getData();
         if (data == null) return;
+        PluginModel.PluginLink pluginLink = PluginModel.parseUiLink(data.toString());
+        if (pluginLink != null && Storage.isPaired(activity)) {
+            if (!intent.getBooleanExtra(EXTRA_SETTINGS_LINK_HANDLED, false)) {
+                intent.putExtra(EXTRA_SETTINGS_LINK_HANDLED, true);
+                CanvasLinks.openPlugin(activity, pluginLink);
+                intent.setData(null);
+                return;
+            }
+        }
+        String settingsAnchor = SettingsDeepLinkRouter.parseAnchor(data);
+        if (settingsAnchor != null) {
+            if (!intent.getBooleanExtra(EXTRA_SETTINGS_LINK_HANDLED, false)
+                    && SettingsDeepLinkRouter.resolveTargetActivity(settingsAnchor) != null) {
+                intent.putExtra(EXTRA_SETTINGS_LINK_HANDLED, true);
+                if (SettingsDeepLinkRouter.tryOpen(activity, data)) {
+                    intent.setData(null);
+                    return;
+                }
+            }
+            String rnRoute = SettingsDeepLinkRouter.rnRouteUrlForAnchor(settingsAnchor);
+            if (rnRoute != null) {
+                intent.setData(Uri.parse(rnRoute));
+                return;
+            }
+            if ("rokbot-local".equalsIgnoreCase(data.getScheme()) || "grokbot-local".equalsIgnoreCase(data.getScheme())) {
+                intent.setData(new Uri.Builder()
+                        .scheme("grokbot")
+                        .authority("app")
+                        .appendPath("v1")
+                        .appendPath("settings")
+                        .appendQueryParameter("id", settingsAnchor)
+                        .build());
+            }
+            return;
+        }
         if ("rokbot-local".equalsIgnoreCase(data.getScheme())) {
             String agentId = parseAgentId(data);
             if (agentId != null && !agentId.isEmpty()) {
@@ -696,8 +759,6 @@ public class RokBotBootstrap {
         }
     }
 
-    private static final String EXTRA_SUGGESTIONS_NAV_SEEN = "dev.rokbot.nativeapp.SUGGESTIONS_NAV_SEEN";
-
     /**
      * A deep link / notification tap is a navigation signal for the input suggestions, once per
      * intent: the activity's old launch intent is re-read on every resume and must not pull the
@@ -711,6 +772,11 @@ public class RokBotBootstrap {
             return;
         }
         ComposerSuggestionsOverlay.onDeepLinkAgent(agentId);
+        TaskProgressOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
+        CodingLinkCardOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
+        VoiceCallOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
+        MessageDeleteHelper.onGatewayRequest("/api/openAgentWindowed", agentId);
+        BotProfileCardBridge.prewarmAgentProfile(getAppContext(), agentId);
     }
 
     private static boolean isBootstrapProxy(Object obj) {
@@ -1020,6 +1086,7 @@ public class RokBotBootstrap {
     private static final int TAG_IDENTITY_ROLE = 0x67626f76;
     private static final int TAG_VERSION_LINE = 0x67626f77;
     private static final class NewChatChooserTarget {}
+    private static final class SignOutTarget {}
     private static volatile long sBypassNewChatUntilMs = 0L;
 
     private static final class PendingTap {
@@ -1048,18 +1115,53 @@ public class RokBotBootstrap {
         }
     }
 
+    static boolean isUpstreamAppSignInUrl(String url) {
+        if (url == null) return false;
+        String trimmed = url.trim();
+        if (trimmed.isEmpty()) return false;
+        String lower = trimmed.toLowerCase(java.util.Locale.US);
+        if (lower.contains("mcp/oauth") || lower.contains("/terms") || lower.contains("/privacy") || lower.contains("/legal")) {
+            return false;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(trimmed);
+            String host = GatewayEndpointRouter.normalizeHost(uri.getHost());
+            if (!GatewayEndpointRouter.isTargetCloudEndpoint(host)) {
+                return false;
+            }
+            if (host.startsWith("accounts.") || host.startsWith("auth.") || host.startsWith("authenticator.")) {
+                return true;
+            }
+            String pathAndQuery = ((uri.getRawPath() != null ? uri.getRawPath() : "")
+                    + (uri.getRawQuery() != null ? "?" + uri.getRawQuery() : ""))
+                    .toLowerCase(java.util.Locale.US);
+            return pathAndQuery.contains("/login")
+                    || pathAndQuery.contains("/signin")
+                    || pathAndQuery.contains("/sign-in")
+                    || pathAndQuery.contains("/auth")
+                    || pathAndQuery.contains("/oauth")
+                    || pathAndQuery.contains("/authorize")
+                    || pathAndQuery.contains("sign-in")
+                    || pathAndQuery.contains("sign_in")
+                    || pathAndQuery.contains("workos")
+                    || pathAndQuery.contains("redirect_uri=");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean shouldInterceptBrowserProxyForPairing(Activity activity) {
         if (activity == null) return false;
         if (!"expo.modules.webbrowser.BrowserProxyActivity".equals(activity.getClass().getName())) {
-            return false;
-        }
-        if (Storage.isPaired(activity)) {
             return false;
         }
         Intent intent = activity.getIntent();
         String url = intent != null ? intent.getStringExtra("expo.modules.webbrowser.EXTRA_URL") : null;
         if (url == null || url.isEmpty()) {
             url = intent != null ? intent.getDataString() : null;
+        }
+        if (Storage.isPaired(activity)) {
+            return isUpstreamAppSignInUrl(url);
         }
         if (url != null && !url.isEmpty()) {
             String lower = url.toLowerCase(java.util.Locale.US);
@@ -1176,63 +1278,86 @@ public class RokBotBootstrap {
             if (ev != null) {
                 try {
                     int action = ev.getActionMasked();
+                    View curDecor = mWindow.getDecorView();
+                    if (MessageDeleteSheet.shouldInterceptChatTap(mActivity, curDecor, ev)) {
+                        MotionEvent cancelEv = MotionEvent.obtain(ev);
+                        cancelEv.setAction(MotionEvent.ACTION_CANCEL);
+                        try {
+                            mOrig.dispatchTouchEvent(cancelEv);
+                        } finally {
+                            cancelEv.recycle();
+                        }
+                        mPendingTap = null;
+                        return true;
+                    }
                     if (action == MotionEvent.ACTION_DOWN) {
                         mPendingTap = null;
                         View decor = mWindow.getDecorView();
                         if (decor != null) {
-                            HitResult hit = findNativeTargetAtPoint(mActivity, decor, ev.getRawX(), ev.getRawY());
-                            if (hit != null) {
-                                mPendingTap = new PendingTap(hit.target, hit.hitRect, hit.inScrollable, ev.getRawX(), ev.getRawY());
+                            if (!TaskProgressOverlay.isPointInOverlay(decor, ev.getRawX(), ev.getRawY())) {
+                                HitResult hit = findNativeTargetAtPoint(mActivity, decor, ev.getRawX(), ev.getRawY());
+                                if (hit != null) {
+                                    mPendingTap = new PendingTap(hit.target, hit.hitRect, hit.inScrollable, ev.getRawX(), ev.getRawY());
+                                } else if (!MessageDeleteSheet.isMultiSelectActive()
+                                        && Storage.isPaired(mActivity) && isReactActivity(mActivity)) {
+                                    MessageDeleteHelper.onChatTouchDown(mActivity, decor, ev.getRawX(), ev.getRawY());
+                                }
                             }
                         }
                     } else if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
                         mPendingTap = null;
-                    } else if (mPendingTap != null && action == MotionEvent.ACTION_MOVE) {
-                        PendingTap tap = mPendingTap;
-                        float density = Math.max(1f, mActivity.getResources().getDisplayMetrics().density);
-                        float touchSlop = ViewConfiguration.get(mActivity).getScaledTouchSlop();
-                        if (tap.inScrollable) {
-                            float dist = (float) Math.hypot(ev.getRawX() - tap.downX, ev.getRawY() - tap.downY);
-                            if (dist > Math.max(touchSlop * 2f, 20f * density)) {
-                                mPendingTap = null;
-                            }
-                        } else if (tap.hitRect != null) {
-                            if (!isPointInExpandedRect(tap.hitRect, ev.getRawX(), ev.getRawY(), 24f * density)) {
-                                mPendingTap = null;
-                            }
-                        } else {
-                            float dist = (float) Math.hypot(ev.getRawX() - tap.downX, ev.getRawY() - tap.downY);
-                            if (dist > Math.max(touchSlop * 2.5f, 24f * density)) {
-                                mPendingTap = null;
-                            }
-                        }
-                    } else if (mPendingTap != null && action == MotionEvent.ACTION_UP) {
-                        PendingTap tap = mPendingTap;
-                        mPendingTap = null;
-                        float density = Math.max(1f, mActivity.getResources().getDisplayMetrics().density);
-                        float touchSlop = ViewConfiguration.get(mActivity).getScaledTouchSlop();
-                        float dist = (float) Math.hypot(ev.getRawX() - tap.downX, ev.getRawY() - tap.downY);
-                        float slop = Math.max(touchSlop * 2f, 24f * density);
-                        boolean acceptTap = tap.inScrollable
-                                ? (dist <= slop)
-                                : ((tap.hitRect != null && isPointInExpandedRect(tap.hitRect, ev.getRawX(), ev.getRawY(), 24f * density)) || dist <= slop);
-                        if (acceptTap) {
-                            MotionEvent cancelEv = MotionEvent.obtain(ev);
-                            if (cancelEv != null) {
-                                cancelEv.setAction(MotionEvent.ACTION_CANCEL);
-                                try {
-                                    mOrig.dispatchTouchEvent(cancelEv);
-                                } catch (Throwable ignored) {
-                                } finally {
-                                    cancelEv.recycle();
+                    } else if (action == MotionEvent.ACTION_MOVE) {
+                        if (mPendingTap != null) {
+                            PendingTap tap = mPendingTap;
+                            float density = Math.max(1f, mActivity.getResources().getDisplayMetrics().density);
+                            float touchSlop = ViewConfiguration.get(mActivity).getScaledTouchSlop();
+                            if (tap.inScrollable) {
+                                float dist = (float) Math.hypot(ev.getRawX() - tap.downX, ev.getRawY() - tap.downY);
+                                if (dist > Math.max(touchSlop * 2f, 20f * density)) {
+                                    mPendingTap = null;
+                                }
+                            } else if (tap.hitRect != null) {
+                                if (!isPointInExpandedRect(tap.hitRect, ev.getRawX(), ev.getRawY(), 24f * density)) {
+                                    mPendingTap = null;
+                                }
+                            } else {
+                                float dist = (float) Math.hypot(ev.getRawX() - tap.downX, ev.getRawY() - tap.downY);
+                                if (dist > Math.max(touchSlop * 2.5f, 24f * density)) {
+                                    mPendingTap = null;
                                 }
                             }
-                            if (tap.target == NewChatChooserTarget.class) {
-                                showNewChatChooser(mActivity, mOrig, tap.downX, tap.downY);
-                            } else {
-                                launchNativeTarget(mActivity, tap.target);
+                        }
+                    } else if (action == MotionEvent.ACTION_UP) {
+                        if (mPendingTap != null) {
+                            PendingTap tap = mPendingTap;
+                            mPendingTap = null;
+                            float density = Math.max(1f, mActivity.getResources().getDisplayMetrics().density);
+                            float touchSlop = ViewConfiguration.get(mActivity).getScaledTouchSlop();
+                            float dist = (float) Math.hypot(ev.getRawX() - tap.downX, ev.getRawY() - tap.downY);
+                            float slop = Math.max(touchSlop * 2f, 24f * density);
+                            boolean acceptTap = tap.inScrollable
+                                    ? (dist <= slop)
+                                    : ((tap.hitRect != null && isPointInExpandedRect(tap.hitRect, ev.getRawX(), ev.getRawY(), 24f * density)) || dist <= slop);
+                            if (acceptTap) {
+                                MotionEvent cancelEv = MotionEvent.obtain(ev);
+                                if (cancelEv != null) {
+                                    cancelEv.setAction(MotionEvent.ACTION_CANCEL);
+                                    try {
+                                        mOrig.dispatchTouchEvent(cancelEv);
+                                    } catch (Throwable ignored) {
+                                    } finally {
+                                        cancelEv.recycle();
+                                    }
+                                }
+                                if (tap.target == NewChatChooserTarget.class) {
+                                    showNewChatChooser(mActivity, mOrig, tap.downX, tap.downY);
+                                } else if (tap.target == SignOutTarget.class) {
+                                    confirmSignOutAndOpenPairing(mActivity);
+                                } else {
+                                    launchNativeTarget(mActivity, tap.target);
+                                }
+                                return true;
                             }
-                            return true;
                         }
                     }
                 } catch (Throwable t) {
@@ -1243,7 +1368,16 @@ public class RokBotBootstrap {
             return mOrig.dispatchTouchEvent(ev);
         }
 
-        @Override public boolean dispatchKeyEvent(KeyEvent event) { return mOrig.dispatchKeyEvent(event); }
+        @Override public boolean dispatchKeyEvent(KeyEvent event) {
+            if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                    && MessageDeleteSheet.isMultiSelectActive()) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    MessageDeleteSheet.handleBackPressed(mActivity);
+                }
+                return true;
+            }
+            return mOrig.dispatchKeyEvent(event);
+        }
         @Override public boolean dispatchKeyShortcutEvent(KeyEvent event) { return mOrig.dispatchKeyShortcutEvent(event); }
         @Override public boolean dispatchTrackballEvent(MotionEvent event) { return mOrig.dispatchTrackballEvent(event); }
         @Override public boolean dispatchGenericMotionEvent(MotionEvent event) { return mOrig.dispatchGenericMotionEvent(event); }
@@ -1255,7 +1389,12 @@ public class RokBotBootstrap {
         @Override public boolean onMenuItemSelected(int featureId, MenuItem item) { return mOrig.onMenuItemSelected(featureId, item); }
         @Override public void onWindowAttributesChanged(WindowManager.LayoutParams attrs) { mOrig.onWindowAttributesChanged(attrs); }
         @Override public void onContentChanged() { mOrig.onContentChanged(); }
-        @Override public void onWindowFocusChanged(boolean hasFocus) { mOrig.onWindowFocusChanged(hasFocus); }
+        @Override public void onWindowFocusChanged(boolean hasFocus) {
+            if (!hasFocus && isReactActivity(mActivity)) {
+                MessageDeleteSheet.pokeBurstWatch();
+            }
+            mOrig.onWindowFocusChanged(hasFocus);
+        }
         @Override public void onAttachedToWindow() { mOrig.onAttachedToWindow(); }
         @Override public void onDetachedFromWindow() { mOrig.onDetachedFromWindow(); }
         @Override public void onPanelClosed(int featureId, Menu menu) { mOrig.onPanelClosed(featureId, menu); }
@@ -1313,17 +1452,25 @@ public class RokBotBootstrap {
             }
         }
         if (view.getTag(TAG_OVERRIDDEN_TARGET) == null && extractViewText(view) == null) {
-            if (!Storage.isPaired(activity) && !isScrollableContainer(view) && !isSwitchLikeView(view)
+            if (!isScrollableContainer(view) && !isSwitchLikeView(view)
                     && (view.isClickable() || view.hasOnClickListeners()) && w > 0 && h > 0) {
+                boolean paired = Storage.isPaired(activity);
                 Rect viewRect = getScreenRect(view);
                 float density = resolveDensity(view);
                 float dpW = w / density;
                 float dpH = h / density;
                 if (viewRect != null && viewRect.contains((int) rawX, (int) rawY)
-                        && dpW > 100f && dpH >= 32f && dpH <= 140f) {
-                    String ctaLabel = extractUnpairedCtaLabel(activity, view, 0, new int[1]);
-                    if (ctaLabel != null) {
-                        return new HitResult(PairingActivity.class, clipToScrollableAncestors(view, viewRect), hasScrollableAncestor(view));
+                        && dpH >= 32f && dpH <= 140f) {
+                    if (!paired && dpW > 100f) {
+                        String ctaLabel = extractUnpairedCtaLabel(activity, view, 0, new int[1]);
+                        if (ctaLabel != null) {
+                            return new HitResult(PairingActivity.class, clipToScrollableAncestors(view, viewRect), hasScrollableAncestor(view));
+                        }
+                    } else if (paired && dpW > 140f && dpH >= 36f && !hasScrollableAncestor(view)) {
+                        String ctaLabel = extractUnpairedCtaLabel(activity, view, 0, new int[1]);
+                        if (ctaLabel != null && isUnambiguousSignInCtaLabel(ctaLabel)) {
+                            return new HitResult(PairingActivity.class, clipToScrollableAncestors(view, viewRect), false);
+                        }
                     }
                 }
             }
@@ -1403,7 +1550,7 @@ public class RokBotBootstrap {
         return clipToScrollableAncestors(leaf, best);
     }
 
-    private static boolean isScrollableContainer(View v) {
+    static boolean isScrollableContainer(View v) {
         if (v == null) return false;
         if (v instanceof ScrollView || v instanceof HorizontalScrollView) return true;
         String cls = v.getClass().getName();
@@ -1441,7 +1588,7 @@ public class RokBotBootstrap {
         return (right > left && bottom > top) ? new Rect(left, top, right, bottom) : null;
     }
 
-    private static Rect getScreenRect(View v) {
+    static Rect getScreenRect(View v) {
         if (v == null || v.getWidth() <= 0 || v.getHeight() <= 0) return null;
         int[] loc = new int[2];
         v.getLocationOnScreen(loc);
@@ -1452,7 +1599,7 @@ public class RokBotBootstrap {
         return v != null && v.getClass().getName().startsWith("com.facebook.react.");
     }
 
-    private static float resolveDensity(View v) {
+    static float resolveDensity(View v) {
         try {
             if (v != null && v.getResources() != null && v.getResources().getDisplayMetrics() != null) {
                 float d = v.getResources().getDisplayMetrics().density;
@@ -1845,6 +1992,63 @@ public class RokBotBootstrap {
         return false;
     }
 
+    static boolean isInBotProfileScreen(Activity activity, View view) {
+        if (view == null) return false;
+        View root = view;
+        View cur = view;
+        for (int depth = 0; depth < 24; depth++) {
+            String clsName = cur.getClass().getName();
+            if (clsName.startsWith("com.swmansion.rnscreens.")) {
+                root = cur;
+                break;
+            }
+            if (!(cur.getParent() instanceof ViewGroup)) break;
+            ViewGroup parent = (ViewGroup) cur.getParent();
+            String parentCls = parent.getClass().getName();
+            if ("com.android.internal.policy.DecorView".equals(parentCls)
+                    || parent.getId() == android.R.id.content) {
+                break;
+            }
+            root = parent;
+            cur = parent;
+        }
+        return scanForBotProfileMarker(root, 0, new int[1]);
+    }
+
+    private static boolean scanForBotProfileMarker(View node, int depth, int[] visited) {
+        if (node == null || depth > 18 || visited[0] >= 256 || node.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        visited[0]++;
+        String txt = extractViewText(node);
+        if (txt != null && !txt.isEmpty()) {
+            String low = txt.trim().toLowerCase(java.util.Locale.US);
+            if ("定时任务".equals(low) || "定時任務".equals(low) || "routines".equals(low)
+                    || "指令".equals(low) || "instructions".equals(low)
+                    || "上下文窗口".equals(low) || "context window".equals(low)
+                    || "任务进度".equals(low) || "任務進度".equals(low) || "task progress".equals(low)
+                    || "add bot".equals(low) || "添加 bot".equals(low)) {
+                return true;
+            }
+            if (low.contains("bot完成任务") || low.contains("bot 完成任务")
+                    || low.contains("等你处理时通知") || low.contains("需要你处理时通知")
+                    || low.contains("finishes a task") || low.contains("when this bot")
+                    || low.contains("alerts when replies") || low.contains("notify when this bot")
+                    || low.contains("get notified when")) {
+                return true;
+            }
+        }
+        if (node instanceof ViewGroup && depth < 18) {
+            ViewGroup vg = (ViewGroup) node;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (scanForBotProfileMarker(vg.getChildAt(i), depth + 1, visited)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean matchesLabelOrCommaPrefix(String s, String exact, boolean ignoreCase) {
         if (s == null) return false;
         if (ignoreCase) {
@@ -1876,9 +2080,19 @@ public class RokBotBootstrap {
         return matchesLabelOrCommaPrefix(s, "模型配置", false) || matchesLabelOrCommaPrefix(s, "Model Settings", true);
     }
 
-    /** rokbot.7 first-level row (MENU_LABELS.suggestions) -> SuggestionsSettingsActivity. */
+    /** rokbot.7 first-level row (MENU_LABELS.suggestions; zh-Hant 输入建議) -> SuggestionsSettingsActivity. */
     static boolean matchesSuggestionsSettingsLabel(String s) {
-        return matchesLabelOrCommaPrefix(s, "输入建议", false) || matchesLabelOrCommaPrefix(s, "Input Suggestions", true);
+        return matchesLabelOrCommaPrefix(s, "输入建议", false) || matchesLabelOrCommaPrefix(s, "Input Suggestions", true)
+                || matchesLabelOrCommaPrefix(s, "输入建議", false);
+    }
+
+    static boolean matchesPluginsLabel(String s) {
+        return matchesLabelOrCommaPrefix(s, "插件", false)
+                || matchesLabelOrCommaPrefix(s, "外掛程式", false)
+                || matchesLabelOrCommaPrefix(s, "插件管理", false)
+                || matchesLabelOrCommaPrefix(s, "插件市场", false)
+                || matchesLabelOrCommaPrefix(s, "Plugins", true)
+                || matchesLabelOrCommaPrefix(s, "Plugin Marketplace", true);
     }
 
     /** rokbot.8 first-level row (MENU_LABELS.migrate; zh-Hant 資料迁移) -> MigrateActivity. */
@@ -1891,6 +2105,16 @@ public class RokBotBootstrap {
         return matchesLabelOrCommaPrefix(s, "应用更新", false) || matchesLabelOrCommaPrefix(s, "App Updates", true)
                 // rokbot.5 wording, kept for bundles built before rokbot.6.
                 || matchesLabelOrCommaPrefix(s, "检查更新", false) || matchesLabelOrCommaPrefix(s, "Software Update", true);
+    }
+
+    static boolean matchesAboutLabel(String s) {
+        return matchesLabelOrCommaPrefix(s, "关于", false)
+                || matchesLabelOrCommaPrefix(s, "關於", false)
+                || matchesLabelOrCommaPrefix(s, "关于 RokBot", false)
+                || matchesLabelOrCommaPrefix(s, "关于与免责声明", false)
+                || matchesLabelOrCommaPrefix(s, "About", true)
+                || matchesLabelOrCommaPrefix(s, "About RokBot", true)
+                || matchesLabelOrCommaPrefix(s, "About & Disclaimer", true);
     }
 
     static boolean matchesAvatarStyleLabel(String s) {
@@ -1914,6 +2138,44 @@ public class RokBotBootstrap {
         return s.equals("通知") || s.equals("推送设置") || s.equals("设备与通知")
                 || s.equalsIgnoreCase("Notifications") || s.equalsIgnoreCase("Push Settings")
                 || s.equalsIgnoreCase("Devices & Notifications");
+    }
+
+    static boolean matchesSignOutLabel(String s) {
+        if (s == null) return false;
+        String t = s.trim();
+        return t.equalsIgnoreCase("Sign out")
+                || t.equalsIgnoreCase("Log out")
+                || t.equals("退出登录")
+                || t.equals("登出")
+                || t.equals("退出登入")
+                || t.equals("退出账号")
+                || t.equals("退出账户");
+    }
+
+    static boolean isUnambiguousSignInCtaLabel(String s) {
+        if (s == null) return false;
+        String t = s.trim();
+        return t.equals("连接服务端")
+                || t.equals("連接服務端")
+                || t.equals("連接伺服器")
+                || t.equalsIgnoreCase("Connect to Host")
+                || t.equals("登录或注册")
+                || t.equalsIgnoreCase("Log in or sign up")
+                || t.equalsIgnoreCase("Connect your Grok Bot")
+                || t.equals("连接你的 Grok Bot")
+                || t.equalsIgnoreCase("Connect your RokBot")
+                || t.equals("连接你的 RokBot")
+                || t.equals("正在等待浏览器...")
+                || t.equals("正在等待浏览器\u2026")
+                || t.equals("正在等待瀏覽器...")
+                || t.equals("正在等待瀏覽器\u2026")
+                || t.equalsIgnoreCase("Waiting for browser...")
+                || t.equalsIgnoreCase("Waiting for browser\u2026")
+                || t.equals("使用 Grok 登录")
+                || t.equals("使用 Grok 账号登录")
+                || t.equalsIgnoreCase("Continue with Grok")
+                || t.equalsIgnoreCase("Sign in with work account")
+                || t.equals("使用工作账号登录");
     }
 
     private static String resolveDisplayHostLabel(Context context) {
@@ -2008,6 +2270,7 @@ public class RokBotBootstrap {
                     || matchesUsageLabel(s)
                     || matchesModelSettingsLabel(s)
                     || matchesSuggestionsSettingsLabel(s)
+                    || matchesPluginsLabel(s)
                     || matchesDataMigrationLabel(s)
                     || matchesSoftwareUpdateLabel(s)
                     || matchesAvatarStyleLabel(s)
@@ -2036,20 +2299,13 @@ public class RokBotBootstrap {
                 || s.equalsIgnoreCase("Sign in")
                 || s.equals("登录")
                 || s.equals("登入")
-                || s.equals("登陆")
-                || s.equals("登录或注册")
-                || s.equalsIgnoreCase("Log in or sign up")
-                || s.equalsIgnoreCase("Connect your Grok Bot")
-                || s.equals("连接你的 Grok Bot")
-                || s.equalsIgnoreCase("Connect your RokBot")
-                || s.equals("连接你的 RokBot")
-                || s.equals("正在等待浏览器...")
-                || s.equals("正在等待瀏覽器...")
-                || s.equalsIgnoreCase("Waiting for browser...")
-                || s.equals("使用 Grok 登录")
-                || s.equals("使用 Grok 账号登录")
-                || s.equalsIgnoreCase("Continue with Grok")) {
+                || s.equals("登陆")) {
             return (!paired && isInteractiveTarget && effW > 100f && effH >= 32f && effH <= 140f) ? PairingActivity.class : null;
+        }
+        if (isUnambiguousSignInCtaLabel(s)
+                && !s.equals("连接服务端") && !s.equals("連接服務端") && !s.equals("連接伺服器") && !s.equalsIgnoreCase("Connect to Host")) {
+            return (isInteractiveTarget && effW > 100f && effH >= 32f && effH <= 140f
+                    && (!paired || !hasScrollableAncestor(view))) ? PairingActivity.class : null;
         }
         if (ListArrangement.isHeaderBellLabel(activity, s)) {
             // rokbot.5b: the Bot list header bell (hermes-settings.mjs applyHomeBarBell) switches the
@@ -2073,8 +2329,12 @@ public class RokBotBootstrap {
             boolean inSheetHeader = isInSheetHeaderBar(view);
             float maxDpW = inSheetHeader ? 160f : 120f;
             float maxEffW = inSheetHeader ? 190f : 140f;
-            return (dpW <= maxDpW && effW <= maxEffW && effH <= 72f && isInteractiveTarget
-                    && (!hasWideAncestorRow(view, density, 140f) || inSheetHeader)) ? PairingActivity.class : null;
+            if (dpW <= maxDpW && effW <= maxEffW && effH <= 72f && isInteractiveTarget
+                    && (!hasWideAncestorRow(view, density, 140f) || inSheetHeader)) {
+                return PairingActivity.class;
+            }
+            return (isInteractiveTarget && !hasScrollableAncestor(view)
+                    && effW > 140f && effH >= 36f && effH <= 140f) ? PairingActivity.class : null;
         }
         if (s.equals("调试")
                 || s.equalsIgnoreCase("Debug")
@@ -2126,17 +2386,31 @@ public class RokBotBootstrap {
         if (matchesSuggestionsSettingsLabel(s)) {
             return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? SuggestionsSettingsActivity.class : null;
         }
+        if (matchesPluginsLabel(s)) {
+            return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? PluginsActivity.class : null;
+        }
         if (matchesDataMigrationLabel(s)) {
             return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? MigrateActivity.class : null;
         }
         if (matchesSoftwareUpdateLabel(s)) {
             return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? UpdateActivity.class : null;
         }
+        if (matchesAboutLabel(s)) {
+            return (isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? AboutActivity.class : null;
+        }
         if (matchesAvatarStyleLabel(s)) {
             return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? AvatarStyleActivity.class : null;
         }
+        if (paired && matchesSignOutLabel(s)) {
+            boolean isSettingsRow = isInteractiveTarget && effW >= 180f && effH >= 36f && effH <= 140f;
+            boolean isMenuAction = isInteractiveTarget && !hasScrollableAncestor(view) && effW >= 100f && effH >= 32f && effH <= 140f;
+            return (isSettingsRow || isMenuAction) ? SignOutTarget.class : null;
+        }
         if (matchesNotificationsLabel(s)) {
             if (!paired) return null;
+            if (isInBotProfileScreen(activity, view)) {
+                return null;
+            }
             if (isInteractiveTarget && effW >= 300f && effH >= 40f && effH <= 140f
                     && !hasNotificationsSubtitleSibling(view, host, density)) {
                 return PushSettingsActivity.class;
@@ -2184,6 +2458,62 @@ public class RokBotBootstrap {
         }
     }
 
+    static EditText findSingleChatComposerInput(Activity activity, View root) {
+        if (activity == null || root == null) return null;
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int screenH = activity.getResources().getDisplayMetrics().heightPixels;
+        float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
+        if (screenW <= 0 || screenH <= 0) return null;
+
+        List<EditText> allVisible = new ArrayList<>();
+        collectVisibleEditTexts(root, allVisible);
+        if (allVisible.isEmpty()) return null;
+
+        EditText focusedBest = null;
+        int focusedTop = -1;
+        EditText bottomBest = null;
+        int bottomTop = -1;
+        int[] loc = new int[2];
+        for (EditText et : allVisible) {
+            if (et == null) continue;
+            CharSequence hintCs = et.getHint();
+            String hint = hintCs != null ? hintCs.toString().toLowerCase() : "";
+            if (hint.contains("search") || hint.contains("搜索") || hint.contains("查找")) continue;
+
+            et.getLocationOnScreen(loc);
+            int w = et.getWidth();
+            int h = et.getHeight();
+            float dpW = w / density;
+            float dpH = h / density;
+            if (dpW < 100f || dpH < 20f || dpH > 180f) continue;
+            if (loc[1] < screenH * 0.18f) continue;
+
+            if (et.isFocused() && loc[1] >= focusedTop) {
+                focusedBest = et;
+                focusedTop = loc[1];
+            }
+            if (loc[1] >= bottomTop) {
+                bottomBest = et;
+                bottomTop = loc[1];
+            }
+        }
+        return focusedBest != null ? focusedBest : bottomBest;
+    }
+
+    private static void collectVisibleEditTexts(View v, List<EditText> out) {
+        if (v == null || v.getVisibility() != View.VISIBLE || !v.isShown()) return;
+        if (v instanceof EditText) {
+            if (v.getWidth() > 0 && v.getHeight() > 0) out.add((EditText) v);
+            return;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectVisibleEditTexts(vg.getChildAt(i), out);
+            }
+        }
+    }
+
     /**
      * Click hooks are only for third-party (RN / expo) surfaces. Our own native pages
      * (dev.rokbot.nativeapp.*) already wire their buttons; rewiring them is what made
@@ -2202,9 +2532,37 @@ public class RokBotBootstrap {
         return dest != null && (activityClassName == null || !activityClassName.equals(dest.getName()));
     }
 
+    private static void confirmSignOutAndOpenPairing(Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        new android.app.AlertDialog.Builder(activity)
+                .setTitle(Localize.t(activity, "退出登录？", "Sign out?"))
+                .setMessage(Localize.t(activity,
+                        "将清除此设备上保存的 Host 凭证，之后需要重新连接服务端。其他已保存的连接不受影响。",
+                        "This clears the saved Host credentials from this device; you will need to connect again. Other saved connections are kept."))
+                .setNegativeButton(Localize.t(activity, "取消", "Cancel"), null)
+                .setPositiveButton(Localize.t(activity, "退出登录", "Sign out"), (d, w) -> {
+                    ConnectionHistory.forgetCurrent(activity);
+                    TailcatManager.get().clear();
+                    Storage.clearCredentials(activity);
+                    clearPairedBundle(activity);
+                    PushManager.getInstance(activity).onForegroundChanged(false);
+                    NotificationService.sync(activity);
+                    reloadReactHost(activity);
+                    Intent i = new Intent(activity, PairingActivity.class);
+                    i.putExtra(PairingActivity.EXTRA_FROM_RN_MODAL, true);
+                    i.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                    try {
+                        activity.startActivity(i);
+                    } catch (Throwable t) {
+                        android.util.Log.w("RokBotBootstrap", "start PairingActivity after sign-out failed", t);
+                    }
+                })
+                .show();
+    }
+
     private static void launchNativeTarget(Activity activity, Class<?> target) {
         if (activity == null || target == null) return;
-        Class<?> dest = Storage.isPaired(activity) ? target : PairingActivity.class;
+        Class<?> dest = (Storage.isPaired(activity) || target == AboutActivity.class) ? target : PairingActivity.class;
         if (!shouldLaunchNativeTarget(activity.getClass().getName(), dest)) return;
         Intent i = new Intent(activity, dest);
         i.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -2562,9 +2920,14 @@ public class RokBotBootstrap {
                 view.setTag(TAG_OVERRIDDEN_TARGET, null);
                 view.setTag(TAG_IDENTITY_ROLE, null);
             }
+            if (view instanceof TextView && !(view instanceof android.widget.EditText)) {
+                RokBotBrandText.apply(activity, (TextView) view, paired);
+            }
             if (paired && view instanceof TextView && !(view instanceof android.widget.EditText)) {
-                applyIdentityText(activity, (TextView) view, label.trim());
-                applyVersionLine(activity, (TextView) view, label.trim());
+                String refreshed = extractViewText(view);
+                String trimmed = refreshed != null ? refreshed.trim() : label.trim();
+                applyIdentityText(activity, (TextView) view, trimmed);
+                applyVersionLine(activity, (TextView) view, trimmed);
             }
             if (SYNTHETIC_IDENTITY_AVATAR.equalsIgnoreCase(label.trim())) {
                 applyAvatarOverlay(activity, view, paired);
@@ -2630,7 +2993,7 @@ public class RokBotBootstrap {
         return count;
     }
 
-    private static String extractViewText(View v) {
+    static String extractViewText(View v) {
         if (v instanceof TextView) {
             CharSequence cs = ((TextView) v).getText();
             if (cs != null && cs.length() > 0) return cs.toString().trim();
@@ -2673,11 +3036,16 @@ public class RokBotBootstrap {
                 || s.equalsIgnoreCase("Connect your RokBot")
                 || s.equals("连接你的 RokBot")
                 || s.equals("正在等待浏览器...")
+                || s.equals("正在等待浏览器\u2026")
                 || s.equals("正在等待瀏覽器...")
+                || s.equals("正在等待瀏覽器\u2026")
                 || s.equalsIgnoreCase("Waiting for browser...")
+                || s.equalsIgnoreCase("Waiting for browser\u2026")
                 || s.equals("使用 Grok 登录")
                 || s.equals("使用 Grok 账号登录")
                 || s.equalsIgnoreCase("Continue with Grok")
+                || s.equalsIgnoreCase("Sign in with work account")
+                || s.equals("使用工作账号登录")
                 || s.equals("调试")
                 || s.equalsIgnoreCase("Debug")
                 || s.equalsIgnoreCase("link")) {
@@ -2695,11 +3063,17 @@ public class RokBotBootstrap {
         if (matchesSuggestionsSettingsLabel(s)) {
             return SuggestionsSettingsActivity.class;
         }
+        if (matchesPluginsLabel(s)) {
+            return PluginsActivity.class;
+        }
         if (matchesDataMigrationLabel(s)) {
             return MigrateActivity.class;
         }
         if (matchesSoftwareUpdateLabel(s)) {
             return UpdateActivity.class;
+        }
+        if (matchesAboutLabel(s)) {
+            return AboutActivity.class;
         }
         if (matchesAvatarStyleLabel(s)) {
             return AvatarStyleActivity.class;

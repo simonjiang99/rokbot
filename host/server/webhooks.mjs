@@ -56,6 +56,18 @@ export class Webhooks {
       state.hooks = state.hooks.filter(hook => hook.id !== id); this.cancelQueued(state, id); return { ok: true };
     });
   }
+  async removeAgents(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+    if (!doomed.size) return 0;
+    return this.store.mutate(state => {
+      const doomedHookIds = new Set(state.hooks.filter(hook => doomed.has(hook.agentId)).map(hook => hook.id));
+      if (!doomedHookIds.size) return 0;
+      state.hooks = state.hooks.filter(hook => !doomedHookIds.has(hook.id));
+      for (const id of doomedHookIds) this.cancelQueued(state, id);
+      state.events = state.events.filter(event => !doomedHookIds.has(event.hookId));
+      return doomedHookIds.size;
+    });
+  }
   async rotate(id) {
     return this.store.mutate(state => {
       const hook = state.hooks.find(hook => hook.id === id); check(hook, 404, 'Webhook not found');
@@ -90,13 +102,17 @@ export class Webhooks {
       state.events.push(event); return eventView(event);
     });
   }
-  async claim(worker) {
+  async claim(worker, { holding, busyAgents } = {}) {
     return claimWebhookEvent(this.store, worker, this.now, (state, event, held) => {
       const hook = state.hooks.find(item => item.id === event.hookId);
       if (held) return { event: { ...event }, hook: hook ? view(hook) : null };
       if (!hook?.enabled) { event.state = 'cancelled'; event.finishedAt = this.now(); delete event.body; return null; }
       markClaimedRunning(event, worker, this.now, { revision: hook.revision });
       return { event: { ...event }, hook: { ...view(hook) } };
+    }, {
+      holding, busyAgents,
+      // A hook keeps its Bot; an event whose hook was deleted only blocks itself.
+      agentOf: (state, event) => state.hooks.find(hook => hook.id === event.hookId)?.agentId ?? `hook:${event.hookId}`,
     });
   }
   async finish(payload) {

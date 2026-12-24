@@ -1,10 +1,14 @@
 import { rokText } from './i18n.mjs';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
-import { subscribe } from './streams.mjs';
-import { NotificationDecider } from './notification-policy.mjs';
+import { subscribe as defaultSubscribe } from './streams.mjs';
 import { notificationTransition, DEFAULT_NOTIFICATION_FREQUENCY, NOTIFICATION_FREQUENCIES } from '../shared/notification-frequency.mjs';
-export { agentFromLink } from './platform.mjs';
+// The patcher replaces this module with the official decider extracted from the verified
+// 1.3.0 app.asar; a release without desktop recipes (1.6.0) ships an empty policy instead.
+// The patch-time filter matches any definition of NotificationDecider, not only this one.
+import { NotificationDecider } from './notification-policy.mjs';
+import { agentFromLink, buildWindowsToastXml } from './platform.mjs';
+export { agentFromLink };
 export function notificationAgent(agent) {
   return { id: agent.id, name: agent.name, purpose: agent.purpose, isGroup: agent.isGroup,
     isRunning: agent.isRunning, awaitingReason: agent.awaitingUserResponse?.reason ?? null,
@@ -20,8 +24,8 @@ function summary(value) {
   const segments = [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)];
   return segments.length > 140 ? segments.slice(0,139).map(item => item.segment).join('') + '…' : text;
 }
-export async function createNotifications({ config, profile, Notification, openAgent, onUnauthorized,
-  sounds, command, getWindow, reportDecision = () => {}, now = Date.now }) {
+export async function createNotifications({ config, profile, Notification, openAgent, onUnauthorized, subscribe = defaultSubscribe,
+  sounds, command, getWindow, reportDecision = () => {}, now = Date.now, fetch = globalThis.fetch, protocolLaunch = false }) {
   const filename = path.join(profile, 'notifications.json');
   let preferences = { sound: 'ping-1-open-blip', playSound: true };
   try { preferences = { ...preferences, ...JSON.parse(await readFile(filename, 'utf8')).preferences }; } catch {}
@@ -55,9 +59,17 @@ export async function createNotifications({ config, profile, Notification, openA
       if (verdict !== 'deliver') { reportDecision({ agentId: agent.id, kind: transition.kind, outcome: verdict }); continue; }
       if (!Notification.isSupported()) { reportDecision({ agentId: agent.id, kind: transition.kind, outcome: 'unsupported' }); continue; }
       const needsInput = transition.kind === 'agent-needs-input';
-      const notice = new Notification({ title: needsInput ? rokText(`${transition.agentName} 需要你处理`, `${transition.agentName} needs your input`) : transition.agentName || 'RokBot',
-        body: summary(needsInput ? transition.reasonCopy ?? rokText('需要你的回复或授权。', 'Your reply or approval is needed.') : transition.lastMessagePreview ?? rokText('任务已完成。', 'Task completed.')),
-        silent: true, urgency: needsInput ? 'critical' : 'normal' });
+      const title = needsInput ? rokText(`${transition.agentName} 需要你处理`, `${transition.agentName} needs your input`) : transition.agentName || 'RokBot';
+      const body = summary(needsInput ? transition.reasonCopy ?? rokText('需要你的回复或授权。', 'Your reply or approval is needed.') : transition.lastMessagePreview ?? rokText('任务已完成。', 'Task completed.'));
+      const useProtocol = typeof protocolLaunch === 'function' ? Boolean(protocolLaunch()) : protocolLaunch === true;
+      const launchUrl = `rokbot-local://agent/${agent.id}`;
+      const notice = new Notification({
+        title,
+        body,
+        silent: true,
+        urgency: needsInput ? 'critical' : 'normal',
+        ...(useProtocol && agentFromLink(launchUrl) ? { toastXml: buildWindowsToastXml({ title, body, launchUrl }) } : {}),
+      });
       active.add(notice);
       notice.on('show', () => reportDecision({ agentId: agent.id, kind: transition.kind, outcome: 'shown' }));
       notice.on('click', () => { reportDecision({ agentId: agent.id, kind: transition.kind, outcome: 'clicked' }); openAgent(agent.id); });
@@ -98,7 +110,7 @@ export async function createNotifications({ config, profile, Notification, openA
     frequency = data.frequency; settingsReady = true;
     if (seeded) for (const frame of pending.splice(0)) ingest(frame);
     reportDecision({ outcome: 'settings-updated', frequency });
-  }), controller.signal, { onUnauthorized }).catch(() => { if (!stopped) reportDecision({ outcome: 'settings-stream-unavailable' }); });
+  }), controller.signal, { onUnauthorized, fetch }).catch(() => { if (!stopped) reportDecision({ outcome: 'settings-stream-unavailable' }); });
   let retry;
   const refreshWithRetry = () => {
     clearTimeout(retry);
@@ -108,7 +120,7 @@ export async function createNotifications({ config, profile, Notification, openA
     });
   };
   void subscribe(config, '/events', ({ data }) => enqueue(() => ingest(data)), controller.signal, {
-    onUnauthorized,
+    onUnauthorized, fetch,
     onConnected: refreshWithRetry,
   }).catch(() => { if (!stopped) reportDecision({ outcome: 'stream-unavailable' }); });
   return {

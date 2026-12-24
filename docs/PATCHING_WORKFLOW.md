@@ -14,11 +14,11 @@
 
 ---
 
-## 二、Host 服务端改造流程（`host/`，基线 `2bb5e41`）
+## 二、Host 服务端改造流程（`host/`，基线 `7891cb0`）
 
 核心目录：`host/recipes/host/`、`host/release/patch-host.py`、`host/runtime/`、`host/server/`、`host/deploy/`。
 
-1. **输入校验与解包**：校验本地 `sand-host-bundle-2bb5e41.tgz` 的 SHA-256，解压出上游 `sand-host` 运行时与 `blob-worker` / `sand-eval-library` 模块。
+1. **输入校验与解包**：校验本地 `sand-host-bundle-7891cb0.tgz` 的 SHA-256，解压出上游 `sand-host` 运行时与 `blob-worker` / `sand-eval-library` 模块。
 2. **字节差分补丁（290+ 项 `.gbp.gz`）**：
    - `host/release/patch-host.py` 按 `host/recipes/host/manifest.json` 逐文件校验原文件哈希并应用差分补丁；
    - 重定向云端认证、模型调用与遥测上报，屏蔽外联埋点；
@@ -29,7 +29,7 @@
    - **非阻塞 MCP 启动**：`host/runtime/host-mcp.mjs` 将 `box:1337` 的 MCP 扩展注册改为后台指数退避重试（`2s → 30s`），避免冷启动沙盒阻塞模型热重载；
    - **应用内模型配置 API**：`GET/PUT /local/model`、`POST /local/model/catalog`、`POST /local/model/test` 写入 `/data/model.env` 并触发热重载；
    - **四端增量更新服务端**：`host/server/updates.mjs` 负责大文件上传、ECDSA P-256 清单签名、自动生成 Android `RBDELTA1` / 桌面 `RBD1` 增量补丁以及 iOS 令牌化 OTA 端点。
-4. **容器封装**：`host/release/build-docker.py` 与 `Dockerfile.host` 构建多架构（`amd64`/`arm64`）`rokbot-host` 镜像（含 `15s` 抗高负载 `HEALTHCHECK`），搭配 `sand-box-2bb5e41` 运行。
+4. **容器封装**：`host/release/build-docker.py` 与 `Dockerfile.host` 构建多架构（`amd64`/`arm64`）`rokbot-host` 镜像（含 `15s` 抗高负载 `HEALTHCHECK`），搭配 `sand-box-7891cb0` 运行。
 
 ---
 
@@ -44,7 +44,7 @@
 3. **Hermes 字节码补丁**：
    - 对 React Native 的 Hermes 字节码（`index.android.bundle`）应用确定性补丁，替换内置服务域名/协议路由至本地控制面代理；
    - 注入稳定 `clientDeviceId` 上报逻辑，防止同一设备重复配对产生冗余记录；
-   - 适配 `2bb5e41` Host 的新接口字段与 `needsModel` 引导状态。
+   - 适配 `7891cb0` Host 的新接口字段与 `needsModel` 引导状态。
 4. **原生 Companion DEX 注入（`dev.rokbot.nativeapp`）**：
    - 编译 `android/companion/` 源码为 `classes2.dex` 合入 APK（Multidex），提供：
      - `PairingActivity`：原生配对连接页（支持 6 位配对码、管理员密码与局域网扫描）；
@@ -57,13 +57,13 @@
 
 ---
 
-## 四、macOS / Windows / Linux 桌面端改造流程（`mac/`、`windows/`、`linux/`，基线 `1.3.0`，保留 `1.2.3` / `0.71.2` 回退）
+## 四、macOS / Windows / Linux 桌面端改造流程（`mac/`、`windows/`、`linux/`）
 
 核心目录：`mac/patchers/desktop/`、`mac/clients/desktop/`、`windows/patchers/desktop/`、`linux/patchers/desktop/`、`windows/tools/desktop-recipes/`、`windows/installer/`。
 
-1. **官方包下载与校验**：按 `supported.json` 固定版本与 SHA-256 拉取官方 `1.3.0` `.dmg`（macOS Apple Silicon）、`Setup.exe`（Windows x64）或 Linux x64/arm64 `.deb`。
+1. **官方包下载与校验**：按各平台的 `supported.json` 固定版本与 SHA-256 下载官方安装包：[macOS Apple Silicon `.dmg`](../mac/patchers/desktop/supported.json)、[Windows x64 `Setup.exe`](../windows/patchers/desktop/supported.json)、[Linux x64 `.deb`](../linux/patchers/desktop/x64/supported.json) 或 [Linux arm64 `.deb`](../linux/patchers/desktop/arm64/supported.json)。
 2. **解包与 ASAR 配方补丁**：
-   - 解包 Electron 的 `app.asar`，运行 `1.3.0` 桌面补丁配方（四端各 19 项核心配方）；
+   - 解包 Electron 的 `app.asar`，应用该平台和版本对应的桌面补丁配方；
    - 重定向远端 API 与更新地址至自托管 Host，禁用遥测，注册 `rokbot-local://` 自定义 URL Scheme；
    - 注入 `preload` 桥接对象 `window.localBot`、应用内模型配置面板、`needsModel` 顶部引导横幅、多选批量下载图片（`batch-image-download.js`）以及 `clientDeviceId` 去重。
 3. **内置网络代理与签名增量更新**：
@@ -73,14 +73,14 @@
 
 ---
 
-## 五、Web 网页版改造流程（`web/`，基线 `1.3.0`，保留 `1.2.3` / `0.71.2` 回退）
+## 五、Web 网页版改造流程（`web/`）
 
 核心目录：`web/patchers/patch.mjs`、`web/client/`。
 
-1. **渲染层提取**：从校验通过的 Windows `1.3.0` 安装包提取 Electron 前端渲染资源，剥离桌面原生 IPC 依赖。
+1. **渲染层提取**：从校验通过的 Windows x64 安装包提取 Electron 前端渲染资源，剥离桌面原生 IPC 依赖。推荐版本与回退版本见 [Web `supported.json`](../web/patchers/supported.json)。
 2. **浏览器兼容桥接**：注入 `web/client/` 下的 `gateway.js`、`bridge.js`、`compat.js`、`native.js` 与 `zip-store.mjs`，用浏览器 `fetch` / `EventSource` / `WebSocket` 承接原桌面端能力与批量 ZIP 下载，接入 `rokbot_web` HttpOnly Cookie 会话认证与 `x-rokbot-web: 1` 头校验。
 3. **品牌与模型 UI 集成**：写入 RokBot PWA 清单（`/web/manifest.webmanifest`）、`/rokbot-icon.png` 图标、多选批量下载图片以及应用内模型配置界面。
-4. **托管发布**：打包为 `web/output/RokBotLocal-web-1.3.0.zip`，通过 Host 管理后台或 `PUT /admin/api/web-client` 上传托管。
+4. **托管发布**：默认输出 `web/output/RokBotLocal-web-<版本>.zip`，通过 Host 管理后台或 `PUT /admin/api/web-client` 上传托管。文件名默认使用上游版本，也可通过 `--app-version` 指定版本。
 
 ---
 
@@ -105,5 +105,40 @@
 当官方发布新版本时，可按以下最小步骤跟进：
 1. 运行 `node ci/official-channels.mjs --online` 查看官方各通道最新版本号与下载链接；
 2. 下载官方新原包并在本地计算 SHA-256，更新对应平台的 `supported.json` / `manifest.json`；
-3. 重新生成受影响的字节差分配方（Host `host/recipes/host/`、桌面 `windows/tools/desktop-recipes/`、Android `android/recipes/`）；
-4. 运行各模块单测与全量 E2E 回归（`node tests/e2e/runner.mjs --tier all --repo-check`）确认 100% 通过后发布新版。
+3. **先跑一次离线 HBC 索引，核对所有字节补丁锚点**（见下节，约 1–2 秒）；
+4. 重新生成受影响的字节差分配方（Host `host/recipes/host/`、桌面 `windows/tools/desktop-recipes/`、Android `android/recipes/`）；
+5. 运行各模块单测与全量 E2E 回归（`node tests/e2e/runner.mjs --tier all --repo-check`）确认 100% 通过后发布新版。
+
+---
+
+## 八、Android HBC 离线索引与锚点核对（`android/patchers/hbc-bundle*.mjs`）
+
+安卓 HBC 补丁靠"函数名 + 固定函数大小"定位函数（例如 `SettingsSheet` 1.26.0 是 4376 字节、1.27.0 是 4364 字节），再用手算的相对位移逐字节核对，对不上就 fail-closed 跳过。换版本时想知道"到底哪里变了"，用离线索引看，不需要 163 MB 的反编译产物，也不需要重编回 HBC（包尾 20 字节是 `sha1(前面全部内容)`，本工具只读、绝不写回 bundle）。
+
+```bash
+# 每个 App 版本跑一次（1.27.0 实测约 1.6 秒），产物可 diff、可入库前人工核对
+node android/patchers/hbc-bundle-index.mjs build inputs/android/grok-bot-1.27.0.xapk -o /tmp/hbc-127
+
+# 查一个函数：名字 → 索引/偏移/大小/参数个数 + 它读写的属性、字符串、对象字面量、全局变量
+node android/patchers/hbc-bundle-index.mjs fn /tmp/hbc-127 SettingsSheet
+
+# 只看锚点表；任意 bundle 不落盘直接核对（0 全部命中，3 有不命中）
+node android/patchers/hbc-bundle-index.mjs anchors /tmp/hbc-127
+node android/patchers/hbc-bundle-index.mjs check inputs/android/grok-bot-1.27.0.xapk
+
+# 两个版本的索引对比：哪些同名函数移位、变大变小、新增、消失
+node android/patchers/hbc-bundle-index.mjs diff /tmp/hbc-126 /tmp/hbc-127
+```
+
+产物（确定性 JSON，同样的 bundle 字节级一致）：
+- `functions.json`：每个函数的 `{index, name, offset, end, size, params, regs, nonPtrRegs, frame, overflowed}`；按名汇总的 `names[]`（同名函数个数、出现的大小、命名层级）；`sites[fnIndex]` 记录函数体里读到的属性名（`id`）、字符串（`string`）、对象字面量（`literal`，键为 shape 键）与全局变量。
+- `anchors.json`：`hbc-anchors.mjs` 里所有补丁锚点（SettingsSheet、AboutBlock、feedback onPress、recencyOf、normalize/resolve、toggleSectionCollapsed、SearchButton、HomeScreen）在本 bundle 的解析结果。命中给 `index/offset/size`；对不上给 `size-mismatch` 与诊断，例如
+  `SettingsSheet (current) expected 4364 bytes, found 4352 (-12) at 0x2088641`。
+
+锚点表是**只读核对**：补丁仍然 fail-closed、不自动改写任何字节；`patch-android` 在 pinned 补丁没能应用（`settingsRebrand.applied=false`）时，会在输出的 `settingsRebrand.diagnostics` 里附上同一份诊断，说明是哪个函数变了、期望和实际大小、偏移多少。
+
+实现要点（读 header 容易踩的坑，均已用官方 1.26/1.27 bundle 与 `ios/tools/hbc98/model.py` 交叉验证）：
+- `debugInfoOffset` 是 header 的 u32@108；u32@104 是 `functionSourceCount`（`android/tests/hbc-vm.mjs` 目前仍读 104，属于既有 bug，本次未改）；
+- 小函数头之后，string kind / identifier hash / 小字符串表紧挨着，其后各段按 4 字节对齐；
+- 小字符串表条目是 `(length << 24) | (utf16 << 23) | (offset << 1)`；溢出函数的真实偏移/大小/名字在 40 字节 full header 里，指针 = `(名字低 8 位 << 24) | 偏移`；
+- 操作码宽度用仓库自带的 `ios/tools/hbc98/opcodes-v98.json`（219 条，`Jmp`=174），用它两个官方 bundle 的全部 90,896 / 84,973 个函数体都能逐条解完，失败为 0。

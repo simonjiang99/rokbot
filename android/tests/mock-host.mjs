@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { usageExport, usageReport, UsageReportError } from '../../host/runtime/usage-report.mjs';
+import { createPluginUi } from '../../host/server/plugin-ui.mjs';
+import { HttpError } from '../../host/server/security.mjs';
 import { DEMO_NAMES, writeDemoLedger } from '../../host/tests/fixtures/usage-demo.mjs';
 
 /**
@@ -240,9 +242,317 @@ export class MockHostServer {
 
     // Pre-populate default bots
     this.agents = this._defaultAgents();
+    this._initPluginState();
+    this._pluginUi = createPluginUi({
+      desktopCapabilities: {
+        listPlugins: () => this.pluginMachines,
+        recentPluginEvents: () => [],
+        subscribePluginEvents: () => () => {},
+        sendPluginCommand: ({ machineId, pluginId, command, args }) =>
+          this._handleMockPluginCommand({ machineId, pluginId, command, args }),
+      },
+      authenticateDevice: req => this._authenticate(req),
+    });
 
     this.server = http.createServer((req, res) => this._handleRequest(req, res));
     this.server.on('upgrade', (req, socket, head) => this._handleUpgrade(req, socket, head));
+  }
+
+  _initPluginState() {
+    const now = Date.now();
+    this.pluginMachines = [
+      {
+        machineId: 'mac-studio-e2e',
+        hostname: 'Mac Studio',
+        platform: 'darwin',
+        connected: true,
+        plugins: [
+          {
+            id: 'coding-agents',
+            name: 'Coding Agents',
+            description: 'Local coding workbench (Antigravity / Claude Code / Codex)',
+            icon: 'terminal',
+            category: 'development',
+            version: '0.1.0',
+            experimental: true,
+            enabled: true,
+            running: true,
+            hasUi: true,
+            engines: {
+              antigravity: {
+                available: true,
+                version: '2.0',
+                defaultModel: 'gemini-4-neon-high',
+                models: [
+                  { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+                  { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+                  { id: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+                  { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
+                  { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+                  { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+                  { id: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)' },
+                  { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+                  { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+                  { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+                  { id: 'claude-opus-5-5-medium', name: 'Claude Opus 5.5 (Medium)' },
+                  { id: 'claude-sonnet-5-5-medium', name: 'Claude Sonnet 5.5 (Medium)' },
+                ],
+                tools: {
+                  commands: [
+                    { name: '/plan', description: '先进入规划模式讨论设计方案再实施' },
+                    { name: '/compact', description: '压缩当前对话上下文释放窗口空间' },
+                    { name: '/boost', description: '开启深度推理与多视角严格校验' },
+                  ],
+                  skills: [
+                    { name: 'generative_ui', description: 'How to render rich interactive HTML widgets' },
+                    { name: 'mcp-app-development', description: 'Build, package, and debug MCP Apps' },
+                    { name: 'plugin', description: 'How to manage and create plugins' },
+                    { name: 'run-workflow', description: 'How to write and run a dynamic workflow script' },
+                  ],
+                  mcpServers: [],
+                  capabilities: { groupModelsByFamily: true, supportsEffort: false, effortLevels: [], modes: ['default', 'acceptEdits', 'plan'] },
+                },
+              },
+              claude: {
+                available: true,
+                version: '1.0',
+                defaultModel: 'claude-opus-5-5',
+                models: [
+                  { id: 'claude-opus-5-5', name: 'claude-opus-5-5' },
+                  { id: 'sonnet', name: 'Sonnet (alias)' },
+                  { id: 'opus', name: 'Opus (alias)' },
+                ],
+                tools: {
+                  commands: [
+                    { name: '/compact', description: '压缩会话历史并保留关键工作记忆' },
+                    { name: '/review', description: '审查当前仓库或分支的代码变更' },
+                  ],
+                  skills: [
+                    { name: 'frontend-design', description: 'Create distinctive production interfaces' },
+                  ],
+                  mcpServers: ['github', 'sentry'],
+                  capabilities: { groupModelsByFamily: false, supportsEffort: true, effortLevels: ['low', 'medium', 'high', 'max'], modes: ['default', 'acceptEdits', 'plan'] },
+                },
+              },
+              codex: {
+                available: true,
+                version: '0.9',
+                defaultModel: 'gpt-5.3-codex',
+                defaultEffort: 'xhigh',
+                models: [
+                  { id: 'gpt-5.3-codex', name: 'gpt-5.3-codex' },
+                  { id: 'gpt-5.4', name: 'GPT-5.4' },
+                ],
+                tools: {
+                  commands: [
+                    { name: '/review', description: '审查当前工作区 Git 改动与潜在缺陷' },
+                    { name: '/diff', description: '汇总工作区最新变更明细' },
+                  ],
+                  skills: [
+                    { name: 'codex-audit', description: 'Automated security & diff audit skill' },
+                  ],
+                  mcpServers: [],
+                  capabilities: { groupModelsByFamily: false, supportsEffort: true, effortLevels: ['low', 'medium', 'high', 'xhigh'], modes: ['default', 'acceptEdits', 'plan'] },
+                },
+              },
+            },
+          },
+          {
+            id: 'cua',
+            name: 'CUA GUI Driver',
+            description: 'Cross-platform desktop GUI automation driver',
+            icon: 'desktop',
+            category: 'automation',
+            version: '0.1.0',
+            experimental: true,
+            enabled: true,
+            running: true,
+          },
+        ],
+      },
+    ];
+    this.pluginRepos = [
+      { name: 'rokbot', path: '/Users/dev/rokbot', branch: 'feat/android-plugins' },
+    ];
+    this.pluginSessions = new Map([
+      [
+        'sess-e2e-1',
+        {
+          id: 'sess-e2e-1',
+          machineId: 'mac-studio-e2e',
+          engine: 'antigravity',
+          status: 'needs_approval',
+          repoName: 'rokbot',
+          repoDir: '/Users/dev/rokbot',
+          branch: 'feat/android-plugins',
+          cwd: '/Users/dev/rokbot',
+          title: '安卓端插件 E2E 验证',
+          createdAt: now - 60000,
+          updatedAt: now,
+          events: [
+            { id: 'ev-1', type: 'user_message', text: '验证安卓端 Orca 编码工作台与 Tailcat 远程接入', createdAt: now - 30000 },
+            { id: 'ev-t1', type: 'tool_call', toolName: 'Read', title: 'runtime/local-tool-permission.ts', status: 'completed', input: { file_path: 'runtime/local-tool-permission.ts' }, createdAt: now - 25000 },
+            { id: 'ev-t2', type: 'tool_call', toolName: 'Read', title: 'desktop/local-policy.ts', status: 'completed', input: { file_path: 'desktop/local-policy.ts' }, createdAt: now - 20000 },
+            { id: 'ev-t3', type: 'tool_call', toolName: 'Edit', title: 'runtime/auto-approve.ts', status: 'completed', input: { file_path: 'runtime/auto-approve.ts' }, createdAt: now - 15000 },
+            { id: 'ev-2', type: 'assistant_message', engine: 'antigravity', text: '已完成插件路由与回环代理校验，支持结构化审批与模型自动发现。', createdAt: now - 10000 },
+          ],
+          timeline: [
+            { id: 'ev-1', type: 'user_message', text: '验证安卓端 Orca 编码工作台与 Tailcat 远程接入', createdAt: now - 30000 },
+            { id: 'ev-t1', type: 'tool_call', toolName: 'Read', title: 'runtime/local-tool-permission.ts', status: 'completed', input: { file_path: 'runtime/local-tool-permission.ts' }, createdAt: now - 25000 },
+            { id: 'ev-t2', type: 'tool_call', toolName: 'Read', title: 'desktop/local-policy.ts', status: 'completed', input: { file_path: 'desktop/local-policy.ts' }, createdAt: now - 20000 },
+            { id: 'ev-t3', type: 'tool_call', toolName: 'Edit', title: 'runtime/auto-approve.ts', status: 'completed', input: { file_path: 'runtime/auto-approve.ts' }, createdAt: now - 15000 },
+            { id: 'ev-2', type: 'assistant_message', engine: 'antigravity', text: '已完成插件路由与回环代理校验，支持结构化审批与模型自动发现。', createdAt: now - 10000 },
+          ],
+          pendingApprovals: [
+            {
+              id: 'appr-e2e-1',
+              toolName: 'Run Command',
+              title: 'Run Command',
+              command: 'git grep -n -E "local-tool-permission|requiresApproval" host mac',
+              cwd: '/Users/dev/rokbot',
+              input: {
+                CommandLine: 'git grep -n -E "local-tool-permission|requiresApproval" host mac',
+                Cwd: '/Users/dev/rokbot',
+              },
+            },
+          ],
+          pendingQuestions: [],
+        },
+      ],
+    ]);
+    this.pluginCommands = [];
+  }
+
+  async _handleMockPluginCommand({ machineId, pluginId, command, args = {} }) {
+    this.pluginCommands.push({ machineId, pluginId, command, args });
+    if (pluginId === '__host__') {
+      const m = this.pluginMachines.find(x => x.machineId === machineId) || this.pluginMachines[0];
+      const plugins = m?.plugins || [];
+      if (command === 'plugin.install') {
+        const man = args?.manifest;
+        const pid = String(man?.id || args?.pluginId || '').trim();
+        if (!pid) throw new Error('manifest.id required');
+        const idx = plugins.findIndex(p => p.id === pid);
+        const entry = {
+          id: pid,
+          name: man?.name || pid,
+          description: man?.description || '',
+          icon: man?.icon || 'puzzle',
+          category: man?.category || 'utilities',
+          version: man?.version || '1.0.0',
+          experimental: Boolean(man?.experimental),
+          thirdParty: true,
+          removable: true,
+          enabled: true,
+          available: true,
+          running: true,
+          hasUi: Boolean(man?.ui),
+          ...(man?.ui ? { ui: { path: `/plugin-ui/${pid}/`, title: man?.ui?.title || man?.name || pid } } : {}),
+        };
+        if (idx >= 0) plugins[idx] = entry;
+        else plugins.push(entry);
+        return { ok: true, id: pid };
+      }
+      if (command === 'plugin.uninstall') {
+        const pid = String(args?.pluginId || '').trim();
+        if (m) m.plugins = plugins.filter(p => p.id !== pid);
+        return { ok: true, pluginId: pid };
+      }
+      if (command === 'plugin.toggle') {
+        const pid = String(args?.pluginId || '').trim();
+        const found = plugins.find(p => p.id === pid);
+        if (found) found.enabled = Boolean(args?.enabled);
+        return { ok: true };
+      }
+      if (command === 'plugin.ui.asset') {
+        return {
+          contentType: 'text/html; charset=utf-8',
+          contentBase64: Buffer.from('<!doctype html><html><body><h1>Third Party Plugin UI</h1></body></html>', 'utf8').toString('base64'),
+        };
+      }
+      return { ok: true };
+    }
+    if (command === 'files.attach') {
+      return {
+        path: '/tmp/mock-attach.png',
+        name: args?.name || 'image.png',
+        mime: args?.mime || 'image/png',
+        size: 128,
+      };
+    }
+    if (command === 'engines' || command === 'models.list' || command === 'tools.list') {
+      const m = this.pluginMachines.find(x => x.machineId === machineId) || this.pluginMachines[0];
+      const engines = m?.plugins?.find(p => p.id === 'coding-agents')?.engines || {
+        antigravity: { available: true, version: '2.0', defaultModel: 'gemini-4-neon-high', models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] },
+        claude: { available: true, version: '1.0', defaultModel: 'claude-opus-5-5', models: [{ id: 'claude-opus-5-5', name: 'claude-opus-5-5' }] },
+        codex: { available: true, version: '0.9', defaultModel: 'gpt-5.3-codex', models: [{ id: 'gpt-5.3-codex', name: 'gpt-5.3-codex' }] },
+      };
+      if (command === 'tools.list') {
+        const reqEng = String(args?.engine || 'antigravity').toLowerCase();
+        const tools = engines[reqEng]?.tools || { commands: [], skills: [], mcpServers: [], capabilities: {} };
+        return { engine: reqEng, cwd: args?.cwd || '/Users/dev/rokbot', tools };
+      }
+      if (command === 'models.list') {
+        return { modelsByEngine: engines };
+      }
+      return { engines };
+    }
+    if (command === 'repos.list') {
+      return { repos: this.pluginRepos };
+    }
+    if (command === 'sessions.list') {
+      return { sessions: [...this.pluginSessions.values()] };
+    }
+    if (command === 'sessions.get') {
+      const s = this.pluginSessions.get(args.sessionId) || [...this.pluginSessions.values()][0] || null;
+      return s ? { session: s, events: s.events, timeline: s.timeline } : { session: null, events: [] };
+    }
+    if (command === 'sessions.diff') {
+      const rawDiff = [
+        'diff --git a/PluginModel.java b/PluginModel.java',
+        '--- a/PluginModel.java',
+        '+++ b/PluginModel.java',
+        '@@ -1 +1,2 @@',
+        ' class PluginModel {}',
+        '+// verified on Android emulator',
+      ].join('\n');
+      return {
+        rawDiff,
+        patch: rawDiff,
+        isGitRepo: true,
+        files: [{ path: 'PluginModel.java', additions: 1, deletions: 0, status: 'M' }],
+      };
+    }
+    if (command === 'terminal.state') {
+      return {
+        running: false,
+        cwd: '/Users/dev/rokbot',
+        lines: ['dev@mac-studio:~/rokbot$ git status --short', 'On branch feat/android-plugins'],
+      };
+    }
+    if (command === 'files.list') {
+      return {
+        files: [{ path: 'PluginModel.java', name: 'PluginModel.java', type: 'file', size: 4096 }],
+      };
+    }
+    if (command === 'git.log') {
+      return { commits: [{ hash: 'e2e1234', message: 'feat(android): add plugin workbench', author: 'RokBot' }] };
+    }
+    if (command === 'external.list') {
+      return { sessions: [] };
+    }
+    if (command === 'sessions.send') {
+      const s = this.pluginSessions.get(args.sessionId) || [...this.pluginSessions.values()][0];
+      if (!s) return { ok: false };
+      const now = Date.now();
+      const userEv = { id: `ev-${crypto.randomUUID().slice(0, 8)}`, type: 'user_message', text: String(args.prompt || ''), createdAt: now };
+      const botEv = { id: `ev-${crypto.randomUUID().slice(0, 8)}`, type: 'assistant_message', text: 'Ack from MockHost Orca', createdAt: now + 50 };
+      s.events.push(userEv, botEv);
+      s.timeline.push(userEv, botEv);
+      s.updatedAt = now + 50;
+      return { session: s };
+    }
+    return { ok: true };
   }
 
   _defaultHostSettings() {
@@ -531,6 +841,8 @@ export class MockHostServer {
   }
 
   async stop() {
+    this._pluginUi?.close();
+
     // Terminate all SSE connections
     for (const client of this.eventsClients) {
       if (client.hb) clearInterval(client.hb);
@@ -597,6 +909,7 @@ export class MockHostServer {
     };
     this.androidUpdateManifest = this.options.androidUpdateManifest || null;
     this.androidUpdateArtifacts.clear();
+    this._initPluginState();
   }
 
   _defaultModelConfig() {
@@ -875,7 +1188,7 @@ export class MockHostServer {
         initialized: true,
         needsModel: this.needsModel,
         canConfigureModel: this._isModelConfigAuthorized(req),
-        hostVersion: '2bb5e41',
+        hostVersion: '7891cb0',
         defaultMachineId: '',
       });
     }
@@ -2511,7 +2824,107 @@ export class MockHostServer {
         this.transcripts.delete(id);
         this._broadcastEvent('agent-deleted', { id });
       }
+      this._broadcastEvent('agents', {
+        agents: this.agents.map(a => this._serializeAgent(a, false)),
+        activeAgentId: this.agents[0]?.id || '',
+      });
       return this._json(res, 200, { ok: true, deletedIds: Array.from(ids) });
+    }
+
+    // Chat Message Listing & Deletion: POST /local/messages/list, GET /local/messages, POST /local/messages/delete
+    if ((pathname === '/local/messages/list' && method === 'POST') || (pathname === '/local/messages' && method === 'GET')) {
+      let body = {};
+      if (method === 'POST') {
+        const raw = await this._readBody(req);
+        try { body = JSON.parse(raw.toString('utf-8') || '{}'); } catch (_) {
+          return this._json(res, 400, { error: 'Invalid JSON' });
+        }
+      }
+      const agentId = String((method === 'POST' ? body.agentId : url.searchParams.get('agentId')) || 'agent-default').trim();
+      const limit = Number.isFinite(Number(method === 'POST' ? body.limit : url.searchParams.get('limit')))
+        ? Math.min(500, Math.max(1, Math.trunc(Number(method === 'POST' ? body.limit : url.searchParams.get('limit')))))
+        : 200;
+      const entries = this._getOrSeedTranscript(agentId);
+      const messages = [];
+      for (let i = entries.length - 1; i >= 0 && messages.length < limit; i--) {
+        const e = entries[i];
+        if (!e || !e.id) continue;
+        let role = '';
+        let text = '';
+        if (e.kind === 'message' && (e.role === 'user' || e.role === 'assistant')) {
+          role = e.role;
+          text = String(e.content || '').replace(/\s+/g, ' ').trim();
+        } else if (e.kind === 'send-message') {
+          role = 'assistant';
+          text = String(e.message?.content || e.message?.text || e.content || '').replace(/\s+/g, ' ').trim();
+        } else if (e.kind === 'user-attachment') {
+          role = 'user';
+          text = e.file_name ? `[附件] ${e.file_name}` : '[附件]';
+        } else {
+          continue;
+        }
+        messages.push({
+          id: e.id,
+          kind: e.kind,
+          role,
+          text: text || '[消息]',
+          timestampMs: e.timestampMs || 0,
+        });
+      }
+      return this._json(res, 200, { ok: true, agentId, messages });
+    }
+
+    if (pathname === '/local/messages/delete' && method === 'POST') {
+      const raw = await this._readBody(req);
+      let body = {};
+      try { body = JSON.parse(raw.toString('utf-8') || '{}'); } catch (_) {
+        return this._json(res, 400, { error: 'Invalid JSON' });
+      }
+      const agentId = String(body.agentId || '').trim();
+      const rawIds = Array.isArray(body.ids) ? body.ids : [];
+      const idSet = new Set(rawIds.map(x => String(x || '').trim()).filter(Boolean));
+      if (!agentId || idSet.size === 0) {
+        return this._json(res, 400, { error: 'agentId and ids are required' });
+      }
+      const prev = this._getOrSeedTranscript(agentId);
+      const deletedIds = [];
+      const remaining = [];
+      for (const e of prev) {
+        if (e?.id && idSet.has(e.id)) {
+          deletedIds.push(e.id);
+        } else {
+          remaining.push(e);
+        }
+      }
+      this.transcripts.set(agentId, remaining);
+      const lastMsg = [...remaining].reverse().find(e => e?.kind === 'message' || e?.kind === 'send-message' || e?.kind === 'user-attachment');
+      const targetAgent = this.agents.find(a => a.id === agentId);
+      if (targetAgent) {
+        const previewText = lastMsg
+          ? String(lastMsg.content || lastMsg.message?.content || lastMsg.file_name || '').trim()
+          : '';
+        targetAgent.lastMessagePreview = previewText || null;
+        if (previewText) targetAgent.lastEntry = { kind: 'text', text: previewText };
+        targetAgent.updatedAtMs = Date.now();
+        targetAgent.updatedAt = targetAgent.updatedAtMs;
+      }
+      if (deletedIds.length > 0) {
+        this._broadcastEvent('transcript', {
+          type: 'snapshot',
+          activeAgentId: agentId,
+          entries: remaining,
+        });
+        this._broadcastEvent('agents', {
+          agents: this.agents.map(a => this._serializeAgent(a, false)),
+          activeAgentId: agentId,
+        });
+      }
+      return this._json(res, 200, {
+        ok: true,
+        agentId,
+        deletedIds,
+        remainingCount: remaining.length,
+      });
     }
 
     // Host settings: POST /api/getHostSettings, /api/setHostSettings
@@ -3029,6 +3442,21 @@ export class MockHostServer {
       const wf = this.workflows.find(w => w.id === body.workflowId);
       if (wf) wf.publishedByCurrentUser = pathname !== '/api/unpublishSkill';
       return this._json(res, 200, { ok: true });
+    }
+
+    // Plugins & Orca Workbench UI: /local/plugins*, /plugin-ui/*
+    if (
+      pathname === '/local/plugins' ||
+      pathname.startsWith('/local/plugins/') ||
+      pathname.startsWith('/plugin-ui/')
+    ) {
+      try {
+        const handled = await this._pluginUi.route(req, res, pathname, url, false);
+        if (handled) return;
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        return this._json(res, status, { error: err?.message || 'Plugin UI error' });
+      }
     }
 
     // Default 404

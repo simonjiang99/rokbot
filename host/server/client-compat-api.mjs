@@ -2,6 +2,7 @@
 // gateway RPCs that clients forward to Host and that are not present in the
 // pinned stable sand-host bundle (d0a4baa).
 import { check } from './security.mjs';
+import { appErrorMessage } from './app-error.mjs';
 import { validateAgentId } from './library.mjs';
 import { searchAnswer } from '../runtime/search-answer.mjs';
 
@@ -73,7 +74,7 @@ function automationListFrom(result) {
   return [];
 }
 
-export async function handleClientCompatRpc(method, input, callHost) {
+export async function handleClientCompatRpc(method, input, callHost, { canAccessAgent = null } = {}) {
   if (method === 'resolveSkillPublishTargets') return { targets: [] };
 
   // The interface reads every search reply as { matches, coverage }; a bare match array is
@@ -82,11 +83,19 @@ export async function handleClientCompatRpc(method, input, callHost) {
     const query = typeof input?.query === 'string' ? input.query.trim() : '';
     if (!query) return { matches: [], coverage: { kind: 'complete' } };
     const reply = await callHost(method, { ...input, query });
-    return searchAnswer(reply);
+    const answered = searchAnswer(reply);
+    if (canAccessAgent && Array.isArray(answered?.matches)) {
+      answered.matches = answered.matches.filter(item => {
+        const aid = item?.agentId ?? item?.agent?.id ?? item?.id;
+        return typeof aid === 'string' && canAccessAgent(aid);
+      });
+    }
+    return answered;
   }
 
   if (method === 'rerunAutomationFromCard') {
     const id = validateAgentId(input?.id);
+    if (canAccessAgent) check(canAccessAgent(id), 404, 'Bot 不存在');
     check(typeof input?.automationId === 'string' && input.automationId.trim().length > 0, 400, '缺少自动化 ID');
     const automationId = input.automationId.trim();
     const list = automationListFrom(await callHost('getAgentAutomations', { id }));
@@ -99,7 +108,8 @@ export async function handleClientCompatRpc(method, input, callHost) {
   }
 
   if (method === 'runAutomationWebhook') {
-    validateAgentId(input?.id);
+    const id = validateAgentId(input?.id);
+    if (canAccessAgent) check(canAccessAgent(id), 404, 'Bot 不存在');
     check(typeof input?.automationId === 'string' && input.automationId.trim().length > 0, 400, '缺少自动化 ID');
     // Pinned sand-host (d0a4baa) does not expose webhook payload/context forwarding
     // or a real runId; fail closed with HTTP 501 so clients report failure instead
@@ -109,6 +119,7 @@ export async function handleClientCompatRpc(method, input, callHost) {
 
   if (method === 'searchConversation') {
     const agentId = validateAgentId(input?.agentId);
+    if (canAccessAgent) check(canAccessAgent(agentId), 404, 'Bot 不存在');
     const query = typeof input?.query === 'string' ? input.query.trim() : '';
     const limit = Math.min(Math.max(Number(input?.limit) || 50, 1), 200);
     if (!query) return { matches: [], isComplete: true };
@@ -176,5 +187,6 @@ export async function handleClientCompatRpc(method, input, callHost) {
     };
   }
 
-  check(false, 404, '兼容接口不存在');
+  // Web/desktop callers ignore the body; the apps show `error.error`, not a bare status.
+  check(false, 404, appErrorMessage('not-found'));
 }

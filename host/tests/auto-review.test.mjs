@@ -226,6 +226,63 @@ test('an allow-list hit reaches the runner as the saved Allow rule, so the send 
     [{ effect: 1, source: 1, text: saved }]);
 });
 
+test('the classifier is told to name a saved Allow rule on every surface, not only sends', async t => {
+  // Issue #89: the shipped prompt asks for matched_allow_instruction under the send rule only, and
+  // its closing instruction leaves the field out, so an ALLOW on Shell/Computer/MCP/automations was
+  // reported without appliedRules and the card still appeared. The Host states the requirement
+  // itself; a saved entry named this way is the only way the runner honours it.
+  const saved = 'Run git status in ~/workspace';
+  const cases = [
+    ['anthropic', reply([{ type: 'tool_use', id: 't1', name: TOOL_NAME, input: { ...ALLOW, matched_allow_instruction: saved } }]),
+      body => body.system],
+    ['openai', () => new Response(JSON.stringify({ id: 'msg_1', model: 'm', usage: {},
+      choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
+        tool_calls: [{ id: 't1', type: 'function', function: { name: TOOL_NAME, arguments: JSON.stringify({ ...ALLOW, matched_allow_instruction: saved }) } }] } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }),
+      body => body.messages.find(message => message.role === 'system').content],
+    ['openai-responses', () => new Response(JSON.stringify({ id: 'msg_1', model: 'm', status: 'completed', usage: {},
+      output: [{ type: 'function_call', id: 'f1', call_id: 't1', name: TOOL_NAME, arguments: JSON.stringify({ ...ALLOW, matched_allow_instruction: saved }) }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }),
+      body => body.instructions],
+  ];
+  for (const [apiFormat, response, promptOf] of cases) {
+    const usageDirectory = await mkdtemp(join(tmpdir(), 'review-test-'));
+    t.after(() => rm(usageDirectory, { recursive: true, force: true }));
+    const bodies = [];
+    const instance = createLocalClassifier({ apiFormat, baseUrl: 'https://api.example.com', apiKey: 'k', model: 'm', usageDirectory },
+      library, { fetchImpl: async (_url, options) => { bodies.push(JSON.parse(options.body));
+        return typeof response === 'function' ? response() : response; } });
+    // A Shell call: no send spec, the surface where the shipped prompt says nothing about the field.
+    const result = await instance.execute(undefined, withPolicy({ allow_instructions: [saved] }));
+    const prompt = promptOf(bodies[0]);
+    assert.match(prompt, /matched_allow_instruction/, apiFormat);
+    assert.match(prompt, /every (surface|decision)/, apiFormat);
+    assert.match(prompt, /character for character/, apiFormat);
+    // With the entry named, the verdict carries it as the saved Allow rule the runner honours.
+    assert.deepEqual(result.result.value.appliedRules, [{ effect: 1, source: 1, text: saved }], apiFormat);
+  }
+});
+
+test('the Allow-reporting note widens nothing: unmatched or invented entries still yield no rule', async t => {
+  const saved = 'Run git status in ~/workspace';
+  const { instance, bodies } = await classifier(t, [answer(ALLOW), answer({ ...ALLOW, matched_allow_instruction: 'Run anything anywhere' }), answer(BLOCK)]);
+  const shellTarget = withPolicy({ allow_instructions: [saved] });
+  // ALLOW with no entry named: no appliedRules, so a BLOCK-worthy card path is unchanged, and the
+  // command simply runs on the classifier's ALLOW as before (no card is manufactured here).
+  const plain = await instance.execute(undefined, shellTarget);
+  assert.deepEqual(plain.result.value, { decision: 1 });
+  // ALLOW naming an entry the user never saved: dropped, exactly as before.
+  const invented = await instance.execute(undefined, shellTarget);
+  assert.deepEqual(invented.result.value, { decision: 1 });
+  // BLOCK is untouched by the note and still names its proposed rule.
+  const blocked = await instance.execute(undefined, shellTarget);
+  assert.equal(blocked.result.value.decision, 2);
+  assert.equal(blocked.result.value.proposedAllowRule, BLOCK.proposed_allow_rule);
+  // The note rides on every request, including retries.
+  assert.equal(bodies.length, 3);
+  for (const body of bodies) assert.match(body.system, /matched_allow_instruction/);
+});
+
 // --- Approval cards -------------------------------------------------------------------------
 
 function cardHarness({ ttlMs = 60_000 } = {}) {
@@ -249,6 +306,15 @@ test('the Auto-review switch enforces every runner surface, and off reviews none
     ['automationWrite', 'boxShell', 'cloudAgent', 'computer', 'hostShell', 'mcp', 'subagentLaunch']);
   assert.ok(Object.values(AUTO_REVIEW_MODES_ENFORCE).every(mode => mode === 'enforce'));
   assert.ok(Object.values(AUTO_REVIEW_MODES_OFF).every(mode => mode === 'off'));
+});
+
+test('approvalMode run_everything reviews nothing; read_only and auto_review enforce', () => {
+  // run_everything is the schema value for "auto-approve": trust the model and run without cards.
+  assert.deepEqual(autoReviewModesFor({ isEnabled: true, approvalMode: 'run_everything' }), AUTO_REVIEW_MODES_OFF);
+  assert.deepEqual(autoReviewModesFor({ approvalMode: 'run_everything' }), AUTO_REVIEW_MODES_OFF);
+  // The other explicit modes keep review on (isEnabled true from the client).
+  assert.deepEqual(autoReviewModesFor({ isEnabled: true, approvalMode: 'read_only' }), AUTO_REVIEW_MODES_ENFORCE);
+  assert.deepEqual(autoReviewModesFor({ isEnabled: true, approvalMode: 'auto_review' }), AUTO_REVIEW_MODES_ENFORCE);
 });
 
 test('a BLOCK the model escalates posts a native approval card and waits; approving runs the call', async () => {
@@ -313,6 +379,7 @@ test('rokbotCardText renames the product outside quoted user content only', () =
     'Open \u201Chttps://x.test/Grok Bot\u201D in RokBot\'s browser');
   assert.equal(rokbotCardText('Type \u201Chi Grok Bot\u201D on Grok Bot\'s computer, then Grok Bot presses Enter'),
     'Type \u201Chi Grok Bot\u201D on RokBot\'s computer, then RokBot presses Enter');
+  assert.equal(rokbotCardText('GrokBot uploads file (\u201CGrokBot\u201D)'), 'RokBot uploads file (\u201CGrokBot\u201D)');
   assert.equal(rokbotCardText('Run rm -rf /tmp/x'), 'Run rm -rf /tmp/x');
   assert.equal(rokbotCardText(undefined), undefined);
 });

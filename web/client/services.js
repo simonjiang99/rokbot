@@ -445,9 +445,10 @@ export function createVoiceAvailability({ request, experiments, emit, getPrefere
 }
 
 /** Only a short-lived call ticket reaches the renderer; the socket goes through the shell. */
-export async function mintVoiceCredential({ request }, agentId) {
+export async function mintVoiceCredential({ request }, agentId, voice) {
   if (typeof agentId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(agentId)) throw new Error(rokText('请选择 Bot。', 'Choose a Bot.'));
-  const value = await request('/local/voice/session', { agentId, audioProcessing: 'native-aec-v1' }, timeout(15000));
+  // `voice` is the caller's call setting for this Bot (desktop/voice-call-settings.js requestVoice).
+  const value = await request('/local/voice/session', { agentId, audioProcessing: 'native-aec-v1', ...(voice ? { voice } : {}) }, timeout(15000));
   const expires = value?.expiresAtUnixSeconds;
   if (typeof value?.clientSecret !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value.clientSecret) ||
       typeof value.websocketUrl !== 'string' || new URL(value.websocketUrl).pathname !== '/local/voice/realtime' ||
@@ -510,6 +511,21 @@ function pickImageFile() {
   });
 }
 
+export function localFailureFor(error) {
+  const failure = error?.localFailure;
+  if (!failure || typeof failure.code !== 'string' || !failure.code) return null;
+  return {
+    code: failure.code,
+    detail: typeof failure.detail === 'string' ? failure.detail : (error?.message ?? ''),
+  };
+}
+
+function localUnavailableError(detail, code = 'device-tool/unavailable') {
+  const error = new Error(detail);
+  error.localFailure = { code, detail };
+  return error;
+}
+
 export function createServices(context) {
   const { gateway, server, emit, settings, systemLocale, theme, language, boot, experiments,
     profile, voice, persistence, attachments, onSettingsChanged } = context;
@@ -552,6 +568,14 @@ export function createServices(context) {
       audioBase64: toBase64(audio), mimeType, ...(spoken ? { language: spoken } : {}),
     }, timeout(120000)),
     ...createDictation({ request, emit: value => emit('dictation-text', value) }),
+    synthesizeSpeech: async ({ text, voiceId } = {}) => {
+      const reply = await request('/local/audio/speech', { text, ...(voiceId ? { voiceId } : {}) },
+        timeout(60000), 'POST', { Accept: 'application/json' });
+      if (typeof reply?.audio !== 'string' || typeof reply?.mimeType !== 'string') {
+        throw new Error(rokText('Host 没有返回语音。', 'The Host returned no speech audio.'));
+      }
+      return { audioBase64: reply.audio, mimeType: reply.mimeType };
+    },
     openSelfHostedConnection: () => context.showConnection(),
     loginCursor: () => context.showConnection(),
     addCursorAccount: () => context.showConnection(),
@@ -609,6 +633,13 @@ export function createServices(context) {
     listCursorAccounts: () => ({ accounts: [auth], activeAccountId: auth.authId, corrupt: false }),
     getCursorSelectedTeam: () => ({ selectedTeamId: null, fallback: null }),
     listCursorTeamMemberships: () => [],
+    listCursorTeamMembers: () => ({ members: [] }),
+    getGrokBotInviteByEmailEligibility: () => 'unknown',
+    // 1.7.0 checks SCIM/Okta Bot creation availability before opening the local "+ Create a Bot" flow.
+    // An unimplemented error maps to undefined and blocks creation with "Couldn't check how to create Bots".
+    getOktaBotCreateAvailability: () => ({ kind: 'unavailable' }),
+    createOktaBot: () => ({ kind: 'unserved' }),
+    findOktaCreatedBot: () => ({ agentId: null }),
     getSandAccess: () => access,
     getSandAccessFresh: () => access,
     getGrokBotTermsRecord: () => ({ seenAtMs: Date.now(), version: 1 }),
@@ -690,6 +721,7 @@ export function createServices(context) {
     getCursorBonfireStatus: () => ({ kind: 'ineligible' }),
     getLocalPitmanState: () => ({ isRecorderReady: false, session: null }),
     getPendingRestartToUpdate: () => null,
+    confirmRestartToUpdate: () => null,
     getMicrosoftTeamsAccountLinkStatus: () => ({ links: [], teamEnablement: null }),
     getCurrentMachineMessagesEnabled: () => false,
     listSecrets: () => [],
@@ -697,7 +729,8 @@ export function createServices(context) {
     listMessagesAllowedRecipients: () => [],
     listComputerUseAllowedApps: () => [],
     attachProdBoxStatus: () => ({ enabled: false }),
-    getSandMachines: () => fetchSandMachines({ request, signal: timeout(5000) }),
+    getGrokBotAutomationPurchase: () => null,
+    getSandMachines: () => fetchSandMachines({ request, command, signal: timeout(5000) }),
     getLocalToolPermission: () => 'never',
     setLocalToolPermission: unavailable,
     recordLocalToolApproval: unavailable,
@@ -764,10 +797,59 @@ export function createServices(context) {
     setMacMailSendEnabled: () => { throw new Error(rokText('邮件发送服务不可用。', 'Mail send service unavailable.')); },
     getLocalToolActionGrant: () => ({ granted: false }),
     setLocalToolActionGrant: () => ({ stored: false }),
+    readDeviceToolPermission: () => ({ tools: {}, unavailable: true }),
+    requestDeviceToolPermission: () => { throw localUnavailableError(rokText('本机应用权限服务不可用。', 'Local device tool permission service unavailable.')); },
+    openDeviceToolPermissionSettings: () => { throw localUnavailableError(rokText('本机应用权限设置不可用。', 'Local device tool permission settings unavailable.')); },
+    disconnectDeviceTool: () => { throw localUnavailableError(rokText('本机应用连接服务不可用。', 'Local device tool service unavailable.')); },
+    readObsidianVault: () => ({ vault: null, available: false }),
+    chooseObsidianVault: () => { throw localUnavailableError(rokText('Obsidian 仓库连接不可用。', 'Obsidian vault connection unavailable.')); },
+    clearObsidianVault: () => { throw localUnavailableError(rokText('Obsidian 仓库连接不可用。', 'Obsidian vault connection unavailable.')); },
     getDesktopNotificationPermission: () => ({ status: 'granted', canOpenSettings: false }),
     requestDesktopNotificationPermission: () => ({ status: 'granted', canOpenSettings: false }),
     openDesktopNotificationSettings: () => false,
     getExperimentsSnapshot: () => voice.refresh(),
+    getComputerProxyAccess: () => ({ kind: 'reachable' }),
+    reprobeComputerProxy: () => null,
+    recheckNetworkBlock: () => null,
+    getCursorPrepaidCardCheck: () => null,
+    getGrokBotGlobalPreference: () => null,
+    setGrokBotGlobalPreference: () => null,
+    getGrokBotAgentPreferenceTrialOptIn: () => false,
+    setGrokBotAgentPreferenceTrialOptIn: () => false,
+    getMcpTeamCatalog: () => [],
+    getPersonalTailnetExitNode: () => null,
+    setPersonalTailnetExitNode: () => null,
+    updatePersonalTailnetCas: () => null,
+    getGrokBotPaymentsTeamPlacement: () => null,
+    listCanvasAccessRequests: () => ({ kind: 'ready', requests: [] }),
+    resolveCanvasAccessRequest: () => { throw localUnavailableError(rokText('画布访问请求服务不可用。', 'Canvas access request service unavailable.')); },
+    listGrokBotMeetingAccounts: () => [],
+    listGrokBotVaultNeedsTeamSecrets: () => ({ secrets: [] }),
+    listLibraryOrders: () => [],
+    referenceWirePhotos: () => [],
+    setBotUpdateChoice: () => null,
+    stopLocalPitmanMeeting: () => null,
+    openChangelog: () => null,
+    relayDesktopEdgeFailure: () => null,
+    recordCloudAgentLivePreviewFailure: () => null,
+    wireCall: async ({ route, body } = {}) => {
+      // The renderer still asks Cursor's team roster over wireCall. A local workspace has no
+      // remote team, so an empty roster is the successful result (not an unimplemented RPC).
+      if (route === 'cursor:aiserver.v1.DashboardService/GetTeams') {
+        return { kind: 'reply', json: { teams: [] } };
+      }
+      if (typeof route === 'string' && route.startsWith('box:')) {
+        const method = route.slice('box:'.length);
+        if (!method) return { kind: 'rpc', code: 'invalid_argument', message: 'Missing box wireCall method' };
+        try {
+          const value = await command(method, body ?? {});
+          return { kind: 'reply', json: value ?? null };
+        } catch (error) {
+          return { kind: 'rpc', code: 'unknown', message: error?.message ?? String(error) };
+        }
+      }
+      return { kind: 'rpc', code: 'unimplemented', message: 'Local RokBot Host uses box harness' };
+    },
   };
   const supports = method => typeof method === 'string' && Object.hasOwn(known, method) && typeof known[method] === 'function';
   const missing = new Set();

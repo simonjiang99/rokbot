@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { createModelSession } from './model-session.mjs';
 import { startLocalHostMcp } from './host-mcp.mjs';
 import { decorateLocalHostAutomations } from './host-automations.mjs';
@@ -5,6 +6,8 @@ import { createHarnessModelErrorMapper } from './model-errors.mjs';
 import { observeModelFetch } from './model-observation.mjs';
 import { startLocalNotifications } from './host-notifications.mjs';
 import { startLocalAutoReview } from './host-auto-review.mjs';
+import { startLocalToolPermission } from './host-local-tool-permission.mjs';
+import { createAutoApproveGate, createAutoApproveStore } from './auto-approve-rules.mjs';
 import { localTemplates } from './host-local-profile.mjs';
 import { createModelRouter } from './model-router.mjs';
 import { recordUsage } from './usage-ledger.mjs';
@@ -22,8 +25,10 @@ import { reasoningOptions } from './model-policy.mjs';
 import { contextCacheFilePath } from './model-context-cache.mjs';
 import { createLocalExecBridge } from './local-exec-bridge.mjs';
 import { decorateHostExtensionsFor2bb5e41 } from './local-harness-bridge.mjs';
+import { installOwnWriteSecretStatus } from './agent-bound-cards.mjs';
 import { startLocalContentSearch } from './content-search.mjs';
 import { installLocalGroups } from './local-groups.mjs';
+import { readAgentUserPolicySync } from '../server/tenants.mjs';
 
 const unsubscribe = () => () => {};
 export function unavailable(capability) {
@@ -45,6 +50,7 @@ function localAuth() {
     getUserFullName: () => undefined,
     holdCredentialRenewals: () => () => {},
     setCredentialRenewalTimeoutReader() {},
+    setCredentialRenewalRefusalPolicyReader() {},
     getBoxCredentialMint: () => null,
   };
 }
@@ -96,6 +102,7 @@ export function scenarioForSessionOptions(options) {
   if (options?.isSummarizationSession) return 'summarization';
   if (options?.modelId === 'sand-memory-extraction') return 'memoryExtraction';
   if (options?.isSubagent) return 'subagent';
+  if (options?.isProactiveCheckIn) return 'proactive';
   if (options?.inAutomationRun) return 'automation';
   return null;
 }
@@ -105,13 +112,17 @@ const USAGE_KIND_BY_SCENARIO = {
   memoryExtraction: 'memory',
   subagent: 'subagent',
   automation: 'automation',
+  proactive: 'proactive',
 };
 
 export function createInference(config, library, services, { fetchImpl, sessionFactory = createModelSession } = {}) {
   const modelFetch = fetchImpl ?? globalThis.fetch;
-  const explicitScenarioRoute = (scenario, agentId) => (
+  const hostDataDir = config.hostDataDir
+    || process.env.SAND_DATA_ROOT
+    || (config.dataDirectory ? join(config.dataDirectory, 'host-data') : null);
+  const explicitScenarioRoute = (scenario, agentId, userRoute) => (
     scenario && config.modelRouting?.scenarioRoutes?.[scenario]
-      ? modelRouteForScenario(config.modelRouting, scenario, { agentId })
+      ? modelRouteForScenario(config.modelRouting, scenario, { agentId, userRoute })
       : undefined
   );
   return {
@@ -127,9 +138,12 @@ export function createInference(config, library, services, { fetchImpl, sessionF
         ? services.createVideoSession(options.localMediaKind, onRequestId)
         : (() => {
           const agentId = inferenceAgentId(options);
+          const userPolicy = agentId && hostDataDir ? readAgentUserPolicySync(hostDataDir, agentId) : null;
+          const ownerUserId = userPolicy?.ownerId;
+          const userRoute = userPolicy?.model?.profileId ? userPolicy.model : undefined;
           const scenario = scenarioForSessionOptions(options);
-          const scenarioRoute = explicitScenarioRoute(scenario, agentId);
-          const route = scenarioRoute ?? (config.modelRouting ? modelRouteForAgent(config.modelRouting, agentId) : undefined);
+          const scenarioRoute = explicitScenarioRoute(scenario, agentId, userRoute);
+          const route = scenarioRoute ?? (config.modelRouting ? modelRouteForAgent(config.modelRouting, agentId, { userRoute }) : undefined);
           const sessionConfig = route ? { ...config, ...route } : { ...config, ...contextPolicyFor(config, config.model) };
           const usageKind = (scenario && USAGE_KIND_BY_SCENARIO[scenario]) || 'chat';
           let selectRequest;
@@ -138,7 +152,7 @@ export function createInference(config, library, services, { fetchImpl, sessionF
             const selected = { ...select(scenarioRoute), fallbacks: scenarioRoute.fallbacks.map(select) };
             selectRequest = async ({ signal } = {}) => { signal?.throwIfAborted(); return selected; };
           } else {
-            const disableAdaptive = scenario === 'summarization' || scenario === 'memoryExtraction';
+            const disableAdaptive = scenario === 'summarization' || scenario === 'memoryExtraction' || scenario === 'proactive';
             const routerConfig = disableAdaptive
               ? (config.modelRouting
                 ? (config.modelRouting.adaptiveRouting?.enabled
@@ -146,14 +160,15 @@ export function createInference(config, library, services, { fetchImpl, sessionF
                   : config)
                 : (config.policy ? { ...config, policy: { ...config.policy, mode: 'manual' } } : config))
               : config;
-            selectRequest = createModelRouter(routerConfig, { agentId, fetchImpl: modelFetch, onDecision: decision => console.info('[model-router]', JSON.stringify(decision)) });
+            selectRequest = createModelRouter(routerConfig, { agentId, userId: ownerUserId, userRoute, fetchImpl: modelFetch, onDecision: decision => console.info('[model-router]', JSON.stringify(decision)) });
           }
           return sessionFactory({ ...sessionConfig, onRequestId,
+            voiceStreamEnabled: scenario === null,
             contextCachePath: contextCacheFilePath(config.dataDirectory),
             selectRequest,
             onFallback: event => recordRouting(config.routingDirectory, { kind: 'model-fallback', status: 'fallback', agentId,
               session: usageKind, ...event }),
-            onUsage: usage => recordUsage(config.usageDirectory, { ...usage, kind: usageKind, agentId }),
+            onUsage: usage => recordUsage(config.usageDirectory, { ...usage, kind: usageKind, agentId, ...(ownerUserId ? { userId: ownerUserId } : {}) }),
             fetchImpl: observeModelFetch(modelFetch, options),
             mapError: createHarnessModelErrorMapper(library) });
         })(),
@@ -169,15 +184,17 @@ export function createInference(config, library, services, { fetchImpl, sessionF
 }
 
 /** Keep original stateful extensions; substitute account and inference boundaries. */
-export function createExtensionStarter(library, modelConfig) {
+export function createExtensionStarter(library, modelConfig, { boxRouter = null } = {}) {
   // Group chats are local Bots; the shipped gateway would send createGroup to the official server.
   installLocalGroups(library);
   let capabilities, services;
   const apis = new Map();
+  if (boxRouter) apis.set('box-router', boxRouter);
   const replacements = {
     auth: () => localAuth(),
     'agent-identity': context => localIdentity(context),
     orbit: () => ({}),
+    'desktop-telemetry': () => ({}),
     'identity-socket': () => ({ isEnabled: false }),
     'user-skills-cache': () => ({ isEnabled: false }),
     'team-admin-policy': () => ({
@@ -197,6 +214,8 @@ export function createExtensionStarter(library, modelConfig) {
       gate: {
         blockedReason: id => apis.get('local-tool-permission')?.blockedReason?.(id),
         requiresApproval: id => apis.get('local-tool-permission')?.requiresApproval?.(id) ?? false,
+        authorize: (scope, request) => apis.get('local-tool-permission')?.authorize?.(scope, request),
+        completeScope: scope => apis.get('local-tool-permission')?.completeScope?.(scope),
       },
       logs: context.deps.telemetry?.logs,
       onComputerAttached: () => void context.host.events.emit('local-exec.computer-attached', {}),
@@ -209,11 +228,23 @@ export function createExtensionStarter(library, modelConfig) {
     inference: () => createInference(modelConfig, library, services),
     mcp: context => startLocalHostMcp(context, library, { nativeEnabled: () => capabilities.get().macComputer,
       permission: () => apis.get('local-tool-permission') }),
-    'auto-review': context => startLocalAutoReview(context, library, modelConfig, {
-      auth: apis.get('auth'),
-      settings: apis.get('settings'),
-      telemetry: apis.get('telemetry'),
-    }),
+    'auto-review': context => {
+      // Auto-approve rules (#85): stored in auto-approve-rules.json in the Host data directory,
+      // default mode 'off' — no rule approves anything until the operator turns it on.
+      const dataDir = context.deps?.dataDir
+        ?? process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? '/research/state';
+      const log = message => context.host?.log?.(message);
+      const autoApprove = createAutoApproveGate({
+        store: createAutoApproveStore({ dataDir, log }),
+        log,
+      });
+      return startLocalAutoReview(context, library, modelConfig, {
+        auth: apis.get('auth'),
+        settings: apis.get('settings'),
+        telemetry: apis.get('telemetry'),
+        autoApprove,
+      });
+    },
     ...(process.env.ROKBOT_NOTIFICATION_URL ?? process.env.GROKBOT_NOTIFICATION_URL
       ? { notifications: context => startLocalNotifications(context, library) } : {}),
   };
@@ -236,7 +267,22 @@ export function createExtensionStarter(library, modelConfig) {
         });
       }
       const api = await (replacements[extension.id] ? replacements[extension.id](context) : extension.start(context));
+      if (extension.id === 'forever-box' && boxRouter && !boxRouter.defaultBox && api?.box) {
+        boxRouter.defaultBox = api.box;
+      }
       if (extension.id === 'attachments') return services.decorateAttachments(api);
+      if (extension.id === 'secrets') return installOwnWriteSecretStatus(api, { log: message => host.log(message) });
+      if (extension.id === 'local-tool-permission') {
+        const sandRoot = (typeof library?.getSandRootDir === 'function' ? library.getSandRootDir() : '')
+          || process.env.SAND_DATA_ROOT
+          || join(extensionDir, 'host-data');
+        return startLocalToolPermission(context, api, {
+          getSettings: () => apis.get('settings'),
+          getAutoReview: () => apis.get('auto-review'),
+          settingsFilePath: sandRoot ? join(sandRoot, 'settings.json') : undefined,
+          log: message => host.log(message),
+        });
+      }
       if (extension.id === 'experiments') {
         context.onStop(() => capabilities.close());
         return capabilities.experiments(api);

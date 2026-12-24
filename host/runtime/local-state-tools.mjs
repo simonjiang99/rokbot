@@ -2,10 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { listAgentLibraryFiles } from '../server/library.mjs';
+import { readAgentOwnerSync, VALID_USER_ID_RE } from '../server/tenants.mjs';
+import { rewriteRokBotSettingsGuidance } from './rokbot-settings-catalog.mjs';
 
 const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
 const BOX_TRANSFER_TIMEOUT_MS = 60_000;
-const TRACKED_TASK_STATUSES = ['queued', 'in_progress', 'for_review', 'done', 'canceled'];
+export const TRACKED_TASK_STATUSES = ['queued', 'in_progress', 'for_review', 'done', 'canceled'];
 const EFFORT_LEVELS = ['low', 'high'];
 
 function readJsonFileSync(filePath, fallback) {
@@ -54,10 +56,16 @@ function writeMemoryDirFile(filePath, content) {
   writeFileSync(filePath, content, { mode: 0o600 });
 }
 
-/** Shared user-level memory store at `<sandRoot>/user-memory`. */
-export function createLocalUserMemoryStore(library, sandRoot) {
+/** Shared user-level memory store at `<sandRoot>/user-memory` (or `<sandRoot>/tenants/<userId>/user-memory` in multi-tenant mode). */
+export function createLocalUserMemoryStore(library, sandRoot, { userId, agentId } = {}) {
   if (!sandRoot || typeof library?.MemoryFolderView !== 'function') return undefined;
-  const memoryDir = join(sandRoot, 'user-memory');
+  let resolvedUserId = typeof userId === 'string' && VALID_USER_ID_RE.test(userId) ? userId : null;
+  if (!resolvedUserId && agentId) {
+    resolvedUserId = readAgentOwnerSync(sandRoot, agentId);
+  }
+  const memoryDir = resolvedUserId
+    ? join(sandRoot, 'tenants', resolvedUserId, 'user-memory')
+    : join(sandRoot, 'user-memory');
   const view = new library.MemoryFolderView(
     memoryDir,
     () => readMemoryDirFiles(memoryDir),
@@ -144,10 +152,25 @@ function isSupportedImageBytes(bytes) {
   return false;
 }
 
-function notifyAutomationsChanged(tm, session, automationsExt) {
+/**
+ * Broadcasts routine changes for `session` even when it is not currently the Host's `activeSession`,
+ * because upstream `emitAutomations` drops non-active sessions while clients rely on live SSE updates.
+ */
+export function publishAutomationsForSession(tm, session) {
+  if (!tm || !session) return;
+  try {
+    if (typeof tm.automationRuntime?.publishAutomations === 'function' && session.id && typeof session.automations?.list === 'function') {
+      tm.automationRuntime.publishAutomations(session.id, session.automations.list().slice(0, 50));
+      return;
+    }
+  } catch {}
   try {
     tm.automationRuntime?.emitAutomations?.(session);
   } catch {}
+}
+
+function notifyAutomationsChanged(tm, session, automationsExt) {
+  publishAutomationsForSession(tm, session);
   try {
     void automationsExt?.reconcileNow?.().catch?.(() => {});
   } catch {}
@@ -167,6 +190,9 @@ export function createLocalAgentStatePort({
   userMemory,
   remoteBox,
   automationsExt,
+  // The session whose routines these calls write: the Bot's own, or the group room while the Bot
+  // takes a turn in it (a routine asked for in a group belongs to that group, see local-group-turns.mjs).
+  automationSession = () => session,
 }) {
   const selectMemory = (scope) => (scope === 'user' && userMemory ? userMemory : memoryStore);
 
@@ -197,7 +223,8 @@ export function createLocalAgentStatePort({
     },
 
     async createAutomation({ spec, provenance = 'user' }) {
-      const store = session.automations;
+      const target = automationSession();
+      const store = target.automations;
       if (!store || typeof store.upsert !== 'function') {
         return stateWriteFailed('Routine storage is unavailable for this agent.');
       }
@@ -205,12 +232,13 @@ export function createLocalAgentStatePort({
       if (!created) {
         return stateWriteFailed('Could not create routine (check schedule validity or routine limit).');
       }
-      notifyAutomationsChanged(tm, session, automationsExt);
+      notifyAutomationsChanged(tm, target, automationsExt);
       return stateWriteOk(`Created routine "${created.name}" (id: ${created.id}).`);
     },
 
     async updateAutomation({ id, spec, provenance = 'user' }) {
-      const store = session.automations;
+      const target = automationSession();
+      const store = target.automations;
       if (!store || typeof store.update !== 'function') {
         return stateWriteFailed('Routine storage is unavailable for this agent.');
       }
@@ -218,23 +246,25 @@ export function createLocalAgentStatePort({
       if (!updated) {
         return stateWriteFailed(`Routine "${id}" could not be updated or was not found.`);
       }
-      notifyAutomationsChanged(tm, session, automationsExt);
+      notifyAutomationsChanged(tm, target, automationsExt);
       return stateWriteOk(`Updated routine "${updated.name}" (id: ${updated.id}).`);
     },
 
     async setAutomationEnabled({ id, isEnabled }) {
-      const store = session.automations;
+      const target = automationSession();
+      const store = target.automations;
       if (!store || typeof store.setEnabled !== 'function') {
         return stateWriteFailed('Routine storage is unavailable for this agent.');
       }
       const updated = store.setEnabled(id, Boolean(isEnabled));
       if (!updated) return stateWriteFailed(`Routine "${id}" was not found.`);
-      notifyAutomationsChanged(tm, session, automationsExt);
+      notifyAutomationsChanged(tm, target, automationsExt);
       return stateWriteOk(`${isEnabled ? 'Resumed' : 'Paused'} routine "${updated.name}" (id: ${updated.id}).`);
     },
 
     async deleteAutomation({ id }) {
-      const store = session.automations;
+      const target = automationSession();
+      const store = target.automations;
       const removeFn = store?.remove ?? store?.delete;
       if (!store || typeof removeFn !== 'function') {
         return stateWriteFailed('Routine storage is unavailable for this agent.');
@@ -242,7 +272,7 @@ export function createLocalAgentStatePort({
       const existing = store.get?.(id);
       const deleted = removeFn.call(store, id);
       if (!deleted) return stateWriteFailed(`Routine "${id}" was not found.`);
-      notifyAutomationsChanged(tm, session, automationsExt);
+      notifyAutomationsChanged(tm, target, automationsExt);
       return stateWriteOk(`Deleted routine "${existing?.name ?? id}" (id: ${id}).`);
     },
 
@@ -658,22 +688,51 @@ export function createLocalBotResourcesPorts({ agentId, dataDir, session, tm, mc
   };
 
   const botResourceRemoval = {
-    async prepare({ kind, name }) {
-      const target = String(name ?? '').trim().toLowerCase();
+    async prepare({ kind, name, names }) {
+      const requested = (Array.isArray(names) ? names : name != null ? [name] : [])
+        .map((v) => String(v ?? '').trim())
+        .filter(Boolean);
       const botName = tm.roster?.listAgentsSync?.()?.find((a) => a.id === agentId)?.name ?? 'this bot';
+      if (requested.length === 0) return { kind: 'not_found', missing: [], listed: [] };
       if (kind === 'bot-file') {
         const files = await listFiles();
-        const match = files.find((f) => f.name.toLowerCase() === target);
-        if (!match) return { kind: 'not_found', listed: files.map((f) => f.name) };
-        return { kind: 'ready', botName, removal: { kind: 'bot-file', id: match.name, name: match.name } };
+        const matches = [];
+        const missing = [];
+        for (const reqName of requested) {
+          const lower = reqName.toLowerCase();
+          const match = files.find((f) => f.name.toLowerCase() === lower);
+          if (match) matches.push(match);
+          else missing.push(reqName);
+        }
+        if (missing.length > 0 || matches.length === 0) {
+          return { kind: 'not_found', missing, listed: files.map((f) => f.name) };
+        }
+        if (matches.length === 1) {
+          return { kind: 'ready', botName, removal: { kind: 'bot-file', id: matches[0].name, name: matches[0].name } };
+        }
+        return {
+          kind: 'ready',
+          botName,
+          removal: {
+            kind: 'bot-file',
+            id: matches[0].name,
+            name: matches[0].name,
+            items: matches.map((m) => ({
+              id: m.name,
+              name: m.name,
+              ...(m.sizeBytes != null ? { sizeBytes: m.sizeBytes } : {}),
+            })),
+          },
+        };
       }
       if (kind === 'bot-skill') {
         const skills = listSkills();
-        const match = skills.find((s) => s.name.toLowerCase() === target || s.id.toLowerCase() === target);
-        if (!match) return { kind: 'not_found', listed: skills.map((s) => s.name) };
+        const lower = requested[0].toLowerCase();
+        const match = skills.find((s) => s.name.toLowerCase() === lower || s.id.toLowerCase() === lower);
+        if (!match) return { kind: 'not_found', missing: requested, listed: skills.map((s) => s.name) };
         return { kind: 'ready', botName, removal: { kind: 'bot-skill', id: match.id, name: match.name } };
       }
-      return { kind: 'not_found', listed: [] };
+      return { kind: 'not_found', missing: requested, listed: [] };
     },
   };
 
@@ -792,21 +851,110 @@ export function makeLocalHarnessTool(library, { name, description, schema, conte
   };
 }
 
+export function readTrackedTasksFile(agentDir) {
+  if (!agentDir) return { nextSeq: 1, tags: [], tasks: [] };
+  const filePath = join(agentDir, 'tracked-tasks.json');
+  const data = readJsonFileSync(filePath, { nextSeq: 1, tags: [], tasks: [] });
+  return {
+    nextSeq: Number.isInteger(data?.nextSeq) && data.nextSeq > 0 ? data.nextSeq : 1,
+    tags: Array.isArray(data?.tags) ? data.tags : [],
+    tasks: Array.isArray(data?.tasks) ? data.tasks : [],
+  };
+}
+
+export function mutateTrackedTaskFile(agentDir, payload = {}) {
+  if (!agentDir) throw new Error('Agent directory is required');
+  const filePath = join(agentDir, 'tracked-tasks.json');
+  const data = readTrackedTasksFile(agentDir);
+  const op = String(payload?.op ?? '').trim();
+  const now = Date.now();
+  let changed = false;
+  let affectedTask = null;
+
+  if (op === 'create') {
+    const title = String(payload.title ?? '').trim().slice(0, 240);
+    if (!title) throw new Error('Task title is required');
+    const key = `T-${data.nextSeq++}`;
+    const status = TRACKED_TASK_STATUSES.includes(payload.status) ? payload.status : 'queued';
+    const tags = Array.isArray(payload.tags) ? payload.tags.map((s) => String(s).trim()).filter(Boolean).slice(0, 16) : [];
+    for (const tag of tags) if (!data.tags.includes(tag)) data.tags.push(tag);
+    affectedTask = {
+      key,
+      title,
+      status,
+      version: 1,
+      notes: typeof payload.notes === 'string' ? payload.notes.trim().slice(0, 2000) : '',
+      tags,
+      links: [],
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    data.tasks.push(affectedTask);
+    changed = true;
+  } else if (op === 'update' || op === 'cancel') {
+    const key = String(payload.key ?? payload.task_key ?? '').trim();
+    const task = data.tasks.find((t) => t.key === key);
+    if (!task) throw new Error(`Task ${key || '(empty)'} not found`);
+    if (op === 'cancel') {
+      task.status = 'canceled';
+      changed = true;
+    } else {
+      if (typeof payload.title === 'string' && payload.title.trim()) {
+        task.title = payload.title.trim().slice(0, 240);
+        changed = true;
+      }
+      if (payload.status !== undefined) {
+        if (!TRACKED_TASK_STATUSES.includes(payload.status)) throw new Error('Invalid task status');
+        task.status = payload.status;
+        changed = true;
+      }
+      if (typeof payload.notes === 'string') {
+        task.notes = payload.notes.trim().slice(0, 2000);
+        changed = true;
+      }
+      if (Array.isArray(payload.tags)) {
+        task.tags = payload.tags.map((s) => String(s).trim()).filter(Boolean).slice(0, 16);
+        for (const tag of task.tags) if (!data.tags.includes(tag)) data.tags.push(tag);
+        changed = true;
+      }
+    }
+    if (changed) {
+      task.version = (task.version ?? 1) + 1;
+      task.updatedAtMs = now;
+    }
+    affectedTask = task;
+  } else if (op === 'clear_closed') {
+    const before = data.tasks.length;
+    data.tasks = data.tasks.filter((t) => t.status !== 'done' && t.status !== 'canceled');
+    changed = data.tasks.length !== before;
+  } else if (op === 'clear_open') {
+    for (const task of data.tasks) {
+      if (task && task.status !== 'done' && task.status !== 'canceled') {
+        task.status = 'canceled';
+        task.version = (task.version ?? 1) + 1;
+        task.updatedAtMs = now;
+        changed = true;
+      }
+    }
+  } else {
+    throw new Error(`Unsupported task operation: ${op || '(empty)'}`);
+  }
+
+  if (changed) writeJsonFileSync(filePath, data);
+  return { data, changed, task: affectedTask };
+}
+
 /**
  * Local JSON-backed Tracked Tasks store + tools
  * (ListTrackedTasks, CreateTrackedTasks, UpdateTrackedTasks, UpdateTrackedTaskTags).
  */
-export function createLocalTrackedTasksPort({ library, agentDir }) {
+export function createLocalTrackedTasksPort({ library, agentDir, onChange } = {}) {
   const filePath = join(agentDir, 'tracked-tasks.json');
-  const load = () => {
-    const data = readJsonFileSync(filePath, { nextSeq: 1, tags: [], tasks: [] });
-    return {
-      nextSeq: Number.isInteger(data.nextSeq) && data.nextSeq > 0 ? data.nextSeq : 1,
-      tags: Array.isArray(data.tags) ? data.tags : [],
-      tasks: Array.isArray(data.tasks) ? data.tasks : [],
-    };
+  const load = () => readTrackedTasksFile(agentDir);
+  const save = (data) => {
+    writeJsonFileSync(filePath, data);
+    try { onChange?.(data); } catch {}
   };
-  const save = (data) => writeJsonFileSync(filePath, data);
 
   const formatTaskLine = (t) => {
     const tagStr = Array.isArray(t.tags) && t.tags.length > 0 ? ` [${t.tags.join(', ')}]` : '';
@@ -845,7 +993,7 @@ export function createLocalTrackedTasksPort({ library, agentDir }) {
 
   const createTool = makeLocalHarnessTool(library, {
     name: 'CreateTrackedTasks',
-    description: 'Create one or more tracked tasks to organize work streams and subagent handoffs.',
+    description: 'Create one or more tracked tasks (3-6 brief steps in execution order) to organize multi-step work and keep the user progress card synced.',
     schema: {
       type: 'object',
       properties: {
@@ -901,7 +1049,7 @@ export function createLocalTrackedTasksPort({ library, agentDir }) {
 
   const updateTool = makeLocalHarnessTool(library, {
     name: 'UpdateTrackedTasks',
-    description: 'Update status, title, notes, tags, or worker links on one or more existing tracked tasks.',
+    description: 'Update status, title, notes, tags, or worker links on existing tracked tasks. Always call this before SendToUser whenever a step completes or transitions so the user UI stays in sync.',
     schema: {
       type: 'object',
       properties: {
@@ -1015,14 +1163,21 @@ export function createLocalTrackedTasksPort({ library, agentDir }) {
   };
 }
 
-/** Local `agentManagement` port backing ListSections, CreateAgent, UpdateAgent, SetPrimaryBot. */
-export function createLocalAgentManagementPort({ tm, dataDir }) {
+/**
+ * Local `agentManagement` port backing ListSections, CreateAgent, UpdateAgent, SetPrimaryBot.
+ *
+ * `canReach(agentId)` says whether a Bot belongs to this Bot's user. `hostLists` is false for a
+ * Bot of any user but the primary one: the sidebar sections and the primary Bot are single files
+ * for the whole Host and stay the primary user's, and a Bot created here would get no owner
+ * record (the gateway writes those), which makes it the primary user's too.
+ */
+export function createLocalAgentManagementPort({ tm, dataDir, canReach = () => true, hostLists = true }) {
   const sectionsPath = dataDir ? join(dataDir, 'sidebar-sections.json') : null;
   const primaryBotPath = dataDir ? join(dataDir, 'primary-bot.json') : null;
 
   return {
     async listSections() {
-      if (!sectionsPath) return [];
+      if (!sectionsPath || !hostLists) return [];
       const stored = readJsonFileSync(sectionsPath, []);
       const list = Array.isArray(stored) ? stored : (Array.isArray(stored?.sections) ? stored.sections : []);
       return list
@@ -1030,6 +1185,9 @@ export function createLocalAgentManagementPort({ tm, dataDir }) {
         .map((s) => ({ id: s.id, name: s.name }));
     },
     async create({ name, description, sectionId }) {
+      if (!hostLists) {
+        throw new Error('Creating a Bot from a conversation is not available for this account. Ask the user to create it in the app.');
+      }
       const cleanName = String(name ?? '').trim() || 'Assistant';
       const cleanDesc = String(description ?? '').trim();
       if (typeof tm.sessionStore?.createSession === 'function') {
@@ -1054,13 +1212,14 @@ export function createLocalAgentManagementPort({ tm, dataDir }) {
       return { id: created.agent.id, name: created.agent.name };
     },
     async update(targetId, patch) {
+      if (!canReach(targetId)) return null;
       const updated = await tm.agentLifecycle?.updateAgent?.(targetId, patch);
       if (!updated) return null;
       return { id: updated.id, name: updated.name };
     },
     async setPrimaryBot(targetId) {
       const agents = tm.roster?.listAgentsSync?.() ?? [];
-      const target = agents.find((a) => a.id === targetId && !a.isGroup);
+      const target = hostLists ? agents.find((a) => a.id === targetId && !a.isGroup && canReach(a.id)) : null;
       if (!target) {
         return { kind: 'refused', reason: 'not_owner' };
       }
@@ -1098,8 +1257,9 @@ function isSpokenTranscriptEntry(entry) {
 }
 
 /** Local group chat ports backing ListGroupBots, ReadGroupChat, PostToGroupChat, RemoveGroupBot. */
-export function createLocalGroupChatPorts({ tm, agentId }) {
-  const listGroups = () => (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.isGroup);
+export function createLocalGroupChatPorts({ tm, agentId, canReach = () => true }) {
+  // Every lookup below goes through this list, so a group of another user is simply not found.
+  const listGroups = () => (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.isGroup && canReach(a.id));
   const groupMemberIds = (groupId) => {
     try {
       const dir = tm.sessionStore?.getAgentDir?.(groupId);
@@ -1109,7 +1269,7 @@ export function createLocalGroupChatPorts({ tm, agentId }) {
       return [];
     }
   };
-  const agentNameById = (id) => tm.roster?.listAgentsSync?.()?.find((a) => a.id === id)?.name ?? id;
+  const agentNameById = (id) => tm.roster?.listAgentsSync?.()?.find((a) => a.id === id && canReach(a.id))?.name ?? id;
 
   const messagingGroupBots = {
     async list() {
@@ -1212,8 +1372,11 @@ export function createLocalGroupChatPorts({ tm, agentId }) {
 }
 
 /** Local `transcriptReader` port backing ReadTranscript and SearchTranscripts. */
-export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
-  const listAgents = () => tm.roster?.listAgentsSync?.() ?? [];
+export function createLocalTranscriptReaderPort({ tm, session, agentId, canReach = () => true }) {
+  // The Bots whose transcripts this Bot may read: its user's. A transcript of anyone else's Bot is
+  // answered as one that does not exist, by id as well as by name.
+  const listAgents = () => (tm.roster?.listAgentsSync?.() ?? []).filter((a) => canReach(a.id));
+  const readable = (id) => id === agentId || listAgents().some((a) => a.id === id);
   const resolveAgentId = (target) => {
     if (!target || target.kind === 'self') return agentId;
     if (target.kind === 'session') return target.sessionId;
@@ -1256,7 +1419,7 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
   const openSpoken = async (_ctx, target) => {
     const targetId = resolveAgentId(target);
     if (!targetId) return { kind: 'refused', message: 'Unknown transcript target.' };
-    if (targetId !== agentId && !listAgents().some((a) => a.id === targetId)) {
+    if (!readable(targetId)) {
       return { kind: 'refused', message: `No transcript found for ${targetId}.` };
     }
     return {
@@ -1326,6 +1489,7 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
     async searchTranscript(_ctx, target, req) {
       const targetId = resolveAgentId(target);
       if (!targetId) return { kind: 'refused', message: 'Unknown transcript target.' };
+      if (!readable(targetId)) return { kind: 'refused', message: `No transcript found for ${targetId}.` };
       const { hits, searched } = await searchInAgent(targetId, req);
       return searchOutcome(hits, req.limit ?? 10, searched, labelFor(targetId));
     },
@@ -1346,10 +1510,10 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
 }
 
 /** Local `agentActivity` port backing ReadAgentActivity. */
-export function createLocalAgentActivityPort({ tm, agentId }) {
+export function createLocalAgentActivityPort({ tm, agentId, canReach = () => true }) {
   return {
     async readOwnedAgentActivity({ sinceHours = 24, maxAgents = 10, excerptChars = 600 }) {
-      const others = (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.id !== agentId && !a.isGroup);
+      const others = (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.id !== agentId && !a.isGroup && canReach(a.id));
       if (others.length === 0) return { kind: 'unavailable' };
       const cutoff = Date.now() - sinceHours * 3600 * 1000;
       const summaries = [];
@@ -1588,14 +1752,21 @@ export async function applyLocalBotResourceRemoval({ dataDir, session, tm, remov
     }
     return false;
   }
-  if (removal.kind === 'bot-file' && removal.name && dataDir) {
-    try {
-      const filePath = join(dataDir, 'library', session.id, basename(removal.name));
-      if (existsSync(filePath)) {
-        rmSync(filePath, { force: true });
-        return true;
-      }
-    } catch {}
+  if (removal.kind === 'bot-file' && dataDir) {
+    const targets = Array.isArray(removal.items) && removal.items.length > 0
+      ? removal.items.map((item) => item?.name).filter(Boolean)
+      : (removal.name ? [removal.name] : []);
+    let anyRemoved = false;
+    for (const targetName of targets) {
+      try {
+        const filePath = join(dataDir, 'library', session.id, basename(targetName));
+        if (existsSync(filePath)) {
+          rmSync(filePath, { force: true });
+          anyRemoved = true;
+        }
+      } catch {}
+    }
+    return anyRemoved;
   }
   return false;
 }
@@ -1631,6 +1802,7 @@ export function sanitizeSelfHostedPromptText(text, { offeredTools, installedSkil
   );
   out = out.replace(/, DisconnectChannel/g, '');
   out = out.replace(/, except joining a meeting or saving what to do in one \(JoinMeeting or UpdateMeeting\)/g, '');
+  out = out.replace(/ For joining a meeting or saving what to do in one, use JoinMeeting or UpdateMeeting instead\./g, '');
 
   // 4. Conditional tool copy: only advertise WebSearch / WebFetch / GenerateImage when actually offered.
   if (offeredTools instanceof Set && offeredTools.size > 0) {
@@ -1690,6 +1862,9 @@ export function sanitizeSelfHostedPromptText(text, { offeredTools, installedSkil
       );
     }
   }
+
+  // 6. Rewrite upstream Grok Bot settings deep-link guidance and stale app-ui.md paths to RokBot's catalog.
+  out = rewriteRokBotSettingsGuidance(out);
 
   return out;
 }

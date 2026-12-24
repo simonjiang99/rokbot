@@ -170,30 +170,30 @@ test('Windows 0.71.2 recipe 009 preserves Android pinned target hash while patch
   await assert.rejects(patchDesktopUpdateSettingsUi(dir123), /更新设置模块锚点不唯一/);
 });
 
-test('Windows 1.3.0 pins, notification-policy.json, and desktop local-client bundle contracts are aligned', async () => {
+test('Windows 1.11.1 pins, notification-policy.json, and desktop local-client bundle contracts are aligned', async () => {
   const supported = JSON.parse(await readFile(path.join(winDesktopDir, 'supported.json'), 'utf8'));
-  assert.equal(supported.version, '1.3.0');
+  assert.equal(supported.version, '1.11.1');
   assert.equal(supported.architecture, 'x64');
-  assert.equal(supported.archive.url, 'https://downloads.cursor.com/grokbot/stable/win32-x64/1.3.0/Grok_Bot_1.3.0_Setup.exe');
-  assert.equal(supported.archive.bytes, 128235976);
-  assert.equal(supported.archive.sha256, '0a141fff67a43684e3a70469eb6d5b0455c40241eae34858d065061e7011f1b7');
+  assert.equal(supported.archive.url, 'https://downloads.cursor.com/grokbot/stable/win32-x64/1.11.1/Grok_Bot_1.11.1_Setup.exe');
+  assert.equal(supported.archive.bytes, 130859272);
+  assert.equal(supported.archive.sha256, 'f828e9046dfb9bc29e52d33644f4fd6925d104567a8373722fe3046e3dc4675e');
   assert.equal(supported.payload.name, 'app-64.7z');
-  assert.equal(supported.payload.bytes, 127310975);
-  assert.equal(supported.payload.sha256, 'f56d738f0b5cd119827fdde706568f64a0bf3f021d2c81cf625960a96327cc72');
-  assert.equal(supported.exeSha256, '65ea9f0a12526de97b3c111fbfb9778433c1b260d438872dc78315370f30cd54');
-  assert.equal(supported.asarSha256, '21f191ffb4858d9f4d8a57d56a3ce424b03a19b7d7b901530a50a92628ddd315');
-  assert.equal(supported.asarHeaderSha256, '6db588436982502a5ac83ac5c291b5fbca850f28a0117a2d28db9cda06b61bb0');
-  assert.equal(supported.preloadSha256, 'e85046e06d5dc2834bd478af3f0b2e54d983c0ca847bd6e1636491a6252647d9');
-  assert.equal(supported.vncPreloadSha256, '4875cd8f20c2398f818b43674490bb23c223c9e06031159a57a0ce2f3e2a1487');
+  assert.equal(supported.payload.bytes, 129934254);
+  assert.equal(supported.payload.sha256, '3cdfe392d39920598b32ea69cf7f489fa833241fc641845c56bdf4543b7e7795');
+  assert.equal(supported.exeSha256, '6f1bd5f487a6b82d67c1550db03e592b17daef769375826d720358c2403d09bd');
+  assert.equal(supported.asarSha256, '8d035deba58475aa7f53840948f7d42457ea474998819197059b64b9bf938731');
+  assert.equal(supported.asarHeaderSha256, '4c892f52db649fab1e20b3b84c25b6bfa0745a0cd2af12f0342637a0a425bc45');
+  assert.equal(supported.preloadSha256, '110f214629dfb802a799c42198bf346c0d2033bf7f964eae2127ce1e8e06eee7');
+  assert.equal(supported.vncPreloadSha256, 'b886a3f2750f9a14696c462fffe319823c48fdc91e912ca674212b305e6bd41e');
 
   const policy = JSON.parse(await readFile(path.join(winDesktopDir, 'notification-policy.json'), 'utf8'));
   assert.deepEqual(policy, {
     source: 'dist/electron-main/main-app.cjs',
-    sourceSha256: 'bd525f37f0b9f711115ac906c0e776ba37a7210809d1ffb92229fa855cbc92c0',
-    sha256: '31dfb1354cacd135e4092a80c96e4a903373db6b99cc4b932dbeff2f249620d4',
-    byteOffset: 3191546,
-    byteLength: 4485,
-    exportName: 'SO',
+    sourceSha256: '4b935ad63ad06b181f0d178d070c2dda3c10eac90a8a3c2100f6d398e1fa63d9',
+    sha256: '3e0652e520025be5cd9e342a4d0e8a67f54457b2bb3faf14304e6cbfadcd6d30',
+    byteOffset: 3863248,
+    byteLength: 4522,
+    exportName: 'VU',
   });
 
   for (const rel of [
@@ -209,7 +209,7 @@ test('Windows 1.3.0 pins, notification-policy.json, and desktop local-client bun
     assert.equal(existsSync(path.join(repoRoot, rel)), true, `Missing desktop client file: ${rel}`);
   }
   const preload = await readFile(path.join(repoRoot, 'mac/clients/desktop/preload.cjs'), 'utf8');
-  for (const method of ['getLocalStatus', 'getModelConfig', 'updateModelConfig', 'fetchModelCatalog', 'testModelConfig']) {
+  for (const method of ['getLocalStatus', 'getModelConfig', 'updateModelConfig', 'fetchModelCatalog', 'testModelConfig', 'forceReloadModel']) {
     assert.match(preload, new RegExp(`\\b${method}\\b`), `preload.cjs missing window.localBot.${method}`);
   }
 });

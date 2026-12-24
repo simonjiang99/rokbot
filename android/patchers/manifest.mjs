@@ -665,6 +665,16 @@ export function patchManifest(axmlBuffer, options = {}) {
     data: value >>> 0,
   });
 
+  const makeAttrRef = (name, resId) => ({
+    name,
+    namespace: ANDROID_NS,
+    resourceId: KNOWN_RES_IDS[name],
+    type: 0x01,
+    rawValue: null,
+    value: resId >>> 0,
+    data: resId >>> 0,
+  });
+
   const makeEl = (name, attributes = [], children = [], lineNumber = 10) => ({
     type: 'element',
     name,
@@ -954,6 +964,21 @@ export function patchManifest(axmlBuffer, options = {}) {
     makeAttrBool('exported', false),
   ]);
 
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.TaskProgressActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.TaskProgressActivity'),
+    makeAttrBool('exported', false),
+  ]);
+
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.ProactiveSettingsActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.ProactiveSettingsActivity'),
+    makeAttrBool('exported', false),
+  ]);
+
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.BotContextActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.BotContextActivity'),
+    makeAttrBool('exported', false),
+  ]);
+
   upsertAppChild('activity', 'dev.rokbot.nativeapp.ProfileActivity', [
     makeAttrStr('name', 'dev.rokbot.nativeapp.ProfileActivity'),
     makeAttrBool('exported', false),
@@ -961,6 +986,11 @@ export function patchManifest(axmlBuffer, options = {}) {
 
   upsertAppChild('activity', 'dev.rokbot.nativeapp.UpdateActivity', [
     makeAttrStr('name', 'dev.rokbot.nativeapp.UpdateActivity'),
+    makeAttrBool('exported', false),
+  ]);
+
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.AboutActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.AboutActivity'),
     makeAttrBool('exported', false),
   ]);
 
@@ -988,6 +1018,24 @@ export function patchManifest(axmlBuffer, options = {}) {
   upsertAppChild('activity', 'dev.rokbot.nativeapp.ComputerViewerActivity', [
     makeAttrStr('name', 'dev.rokbot.nativeapp.ComputerViewerActivity'),
     makeAttrBool('exported', false),
+    makeAttrHex('windowSoftInputMode', 0x00000010),
+  ]);
+
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.PluginsActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.PluginsActivity'),
+    makeAttrBool('exported', false),
+  ]);
+
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.PluginWorkbenchActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.PluginWorkbenchActivity'),
+    makeAttrBool('exported', false),
+    makeAttrHex('windowSoftInputMode', 0x00000010),
+  ]);
+
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.PluginWorkbenchSheetActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.PluginWorkbenchSheetActivity'),
+    makeAttrBool('exported', false),
+    makeAttrRef('theme', 0x01030010), // @android:style/Theme.Translucent.NoTitleBar
     makeAttrHex('windowSoftInputMode', 0x00000010),
   ]);
 

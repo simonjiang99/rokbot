@@ -23,10 +23,31 @@
       getViewingAgentId: () => viewingAgentId,
       getAgent: id => ipcRenderer.invoke('rokbot-local:bot-profile-get', { id }),
       getAutomations: id => ipcRenderer.invoke('rokbot-local:bot-automations-get', { id }),
+      listAgents: () => ipcRenderer.invoke('rokbot-local:group-list-agents'),
+      setGroupMembers: (id, memberAgentIds) => ipcRenderer.invoke('rokbot-local:group-members-set', { id, memberAgentIds }),
+      openAgent: id => ipcRenderer.send('rokbot-local:open-agent', id),
       setNotify: (id, isEnabled) => ipcRenderer.invoke('rokbot-local:bot-notify-set', { id, isEnabled }),
       usage: () => ipcRenderer.invoke('rokbot-local:usage', {}),
       modelConfig: () => ipcRenderer.invoke('rokbot-local:model-get'),
       connection: () => ipcRenderer.invoke('rokbot-local:status'),
+      openSettings: () => ipcRenderer.send?.('rokbot-local:open-settings'),
+      getTaskProgress: id => ipcRenderer.invoke('rokbot-local:tasks-get', { agentId: id }),
+      getProactiveSettings: () => ipcRenderer.invoke('rokbot-local:proactive-settings-get'),
+      saveProactiveSettings: payload => ipcRenderer.invoke('rokbot-local:proactive-settings-put', payload),
+      triggerProactive: (id, payload) => ipcRenderer.invoke('rokbot-local:proactive-trigger', { agentId: id, payload }),
+      getContext: (id, opts) => ipcRenderer.invoke('rokbot-local:context-inspect', { agentId: id, ...(opts ?? {}) }),
+      compactContext: (id, payload) => ipcRenderer.invoke('rokbot-local:context-compact', { agentId: id, ...(payload ?? {}) }),
+      openTaskDrawer: id => globalThis.__rokbotTasksProactiveController?.openDrawer?.(id),
+      onTaskProgress: cb => {
+        const listener = (_event, payload) => cb(payload);
+        ipcRenderer.on('rokbot-local:task-progress', listener);
+        return () => ipcRenderer.removeListener('rokbot-local:task-progress', listener);
+      },
+      onAutomations: cb => {
+        const listener = (_event, payload) => cb(payload);
+        ipcRenderer.on('rokbot-local:automations', listener);
+        return () => ipcRenderer.removeListener('rokbot-local:automations', listener);
+      },
     });
     ipcRenderer.on?.('rokbot-local:locale', (_event, next) => { if (typeof next === 'string') ui?.setLocale?.(next); });
   };

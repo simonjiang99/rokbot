@@ -26,7 +26,7 @@ By default the build downloads the originals from pinned sources and verifies th
 python3 deploy.py up --host-archive /path/to/host.tgz --box-archive /path/to/box.tar.gz
 ```
 
-- A verified Box archive is tagged `rokbot-box-input:2bb5e41` and used by Compose directly (you can also set `ROKBOT_HOST_IMAGE=ghcr.io/hongfaqiu/rokbot/host` / `ROKBOT_BOX_IMAGE=ghcr.io/hongfaqiu/rokbot/box` for prebuilt images and `ROKBOT_HOST_ARCHIVE_URL` for archive mirror overrides). Offline archives are checked by their config digest, whatever image store Docker uses.
+- A verified Box archive is tagged `rokbot-box-input:f998b54` and used by Compose directly (image mode needs your own Host and box images, set through `ROKBOT_HOST_IMAGE` / `ROKBOT_BOX_IMAGE`; `ROKBOT_HOST_ARCHIVE_URL` overrides the archive download location). Offline archives are checked by their config digest, whatever image store Docker uses.
 - For an existing instance replace `up` with `update`; to build without starting, `release/build-docker.py` takes the same options.
 - These options only replace the original downloads. A fully offline build also needs the base images, system packages and npm dependencies cached, and a single ARM machine needs amd64 `busybox:1.37`. A standalone ARM Host takes no `--box-archive`.
 - `release/patch-host.py --archive ORIGINAL --output NEW_DIRECTORY` generates the Host files on their own, with fixed byte copies and additions only, no decompilation.
@@ -57,7 +57,7 @@ On one Docker daemon, the deployment tool uses locks so that a project is not ch
 
 ## Separate execution computer
 
-On the Host machine run `python3 deploy.py --host-only init`, then `python3 deploy.py up`. Deploy the execution node from `host/` on a second **amd64 Linux** machine:
+On the Host machine (an ARM64 box, for example) run `python3 deploy.py --host-only doctor` to check, then `python3 deploy.py --host-only init`, then `python3 deploy.py up`. Deploy the execution node from `host/` on a second **amd64 Linux** machine:
 
 ```sh
 python3 release/build-docker.py --box-only

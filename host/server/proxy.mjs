@@ -2,7 +2,47 @@ import http from "node:http";
 import https from "node:https";
 import { Transform, pipeline } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
+import { promisify } from "node:util";
+import { gzip as gzipCallback } from "node:zlib";
 import { sendJson } from "./security.mjs";
+
+const gzipAsync = promisify(gzipCallback);
+export const GZIP_MIN_BYTES = 2048;
+
+export async function sendMaybeGzipped(request, response, statusCode, headers, bodyBuffer, shouldCompress = true) {
+  if (response.headersSent || response.destroyed) return;
+  const buf = Buffer.isBuffer(bodyBuffer) ? bodyBuffer : Buffer.from(String(bodyBuffer), "utf8");
+  const canGzip =
+    shouldCompress &&
+    request.method !== "HEAD" &&
+    statusCode >= 200 &&
+    statusCode < 300 &&
+    buf.length >= GZIP_MIN_BYTES &&
+    /\bgzip\b/i.test(String(request.headers["accept-encoding"] ?? ""));
+  if (canGzip) {
+    try {
+      const compressed = await gzipAsync(buf, { level: 4 });
+      if (response.headersSent || response.destroyed) return;
+      if (compressed.length < buf.length) {
+        response.writeHead(statusCode, {
+          ...headers,
+          "content-encoding": "gzip",
+          vary: "accept-encoding",
+          "content-length": compressed.length,
+        });
+        response.end(compressed);
+        return;
+      }
+    } catch {
+      if (response.headersSent || response.destroyed) return;
+    }
+  }
+  response.writeHead(statusCode, {
+    ...headers,
+    "content-length": buf.length,
+  });
+  response.end(request.method === "HEAD" ? undefined : buf);
+}
 
 export class DeviceConnections {
   constructor() {
@@ -24,7 +64,7 @@ export class DeviceConnections {
     for (const id of this.devices.keys()) this.revoke(id);
   }
 }
-function upstreamHeaders(headers, target, token, upgrade = false) {
+function upstreamHeaders(headers, target, token, upgrade = false, origin, extraHeaders) {
   const excluded = new Set([
     "host",
     "authorization",
@@ -52,10 +92,25 @@ function upstreamHeaders(headers, target, token, upgrade = false) {
   );
   result.host = target.host;
   result["accept-encoding"] = "identity";
+  // Only a caller that names one (the viewer slots' rewritten Origin) forwards an Origin upstream.
+  if (typeof origin === "string" && origin) result.origin = origin;
   if (token) result.authorization = `Bearer ${token}`;
   if (upgrade) {
     result.connection = "Upgrade";
     result.upgrade = "websocket";
+  }
+  // Per-request headers from the caller (the self-hosted proxy's slim-avatar hint). The proxy owns
+  // the transport and identity headers above; an extra header may add to the request but never
+  // rewrite what the proxy set (a device must not smuggle its own Authorization or downgrade the
+  // encoding contract).
+  if (extraHeaders && typeof extraHeaders === "object") {
+    const reserved = new Set(["host", "accept-encoding", "authorization", "proxy-authorization", "connection", "upgrade"]);
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      if (value === undefined || value === null) continue;
+      const lower = String(key).toLowerCase();
+      if (reserved.has(lower)) continue;
+      result[lower] = String(value);
+    }
   }
   return result;
 }
@@ -94,12 +149,14 @@ export function sseRewriter(rewrite) {
       return text;
     }
     let written = false;
+    const rewritten = rewrite(value);
+    if (rewritten === null) return "";
     return lines
       .flatMap((line) => {
         if (!line.startsWith("data:")) return [line];
         if (written) return [];
         written = true;
-        return [`data: ${JSON.stringify(rewrite(value))}`];
+        return [`data: ${JSON.stringify(rewritten)}`];
       })
       .join("\n");
   }
@@ -111,7 +168,8 @@ export function sseRewriter(rewrite) {
           throw new Error("SSE frame exceeds limit");
         let boundary;
         while ((boundary = /\r?\n\r?\n/.exec(buffered))) {
-          this.push(`${block(buffered.slice(0, boundary.index))}\n\n`);
+          const out = block(buffered.slice(0, boundary.index));
+          if (out) this.push(`${out}\n\n`);
           buffered = buffered.slice(boundary.index + boundary[0].length);
         }
         done();
@@ -121,7 +179,69 @@ export function sseRewriter(rewrite) {
     },
     flush(done) {
       buffered += decoder.end();
-      if (buffered) this.push(block(buffered));
+      if (buffered) {
+        const out = block(buffered);
+        if (out) this.push(out);
+      }
+      done();
+    },
+  });
+}
+export function sseEventObserver(onEvent, maxInspectBytes = 64 * 1024) {
+  const decoder = new StringDecoder("utf8");
+  let buffered = "";
+  let inspectedBytes = 0;
+  let doneObserving = false;
+  function inspectBlock(text) {
+    const lines = text.split(/\r?\n/);
+    const data = lines
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart());
+    if (!data.length) return false;
+    let value;
+    try {
+      value = JSON.parse(data.join("\n"));
+    } catch {
+      return false;
+    }
+    return onEvent(value) === true;
+  }
+  return new Transform({
+    transform(chunk, _encoding, done) {
+      if (!doneObserving) {
+        try {
+          inspectedBytes += chunk.length;
+          if (inspectedBytes > maxInspectBytes) {
+            doneObserving = true;
+            buffered = "";
+          } else {
+            buffered += decoder.write(chunk);
+            let boundary;
+            while (!doneObserving && (boundary = /\r?\n\r?\n/.exec(buffered))) {
+              if (inspectBlock(buffered.slice(0, boundary.index))) {
+                doneObserving = true;
+                buffered = "";
+                break;
+              }
+              buffered = buffered.slice(boundary.index + boundary[0].length);
+            }
+          }
+        } catch {
+          doneObserving = true;
+          buffered = "";
+        }
+      }
+      done(null, chunk);
+    },
+    flush(done) {
+      if (!doneObserving) {
+        try {
+          buffered += decoder.end();
+          if (buffered) inspectBlock(buffered);
+        } catch {}
+        doneObserving = true;
+        buffered = "";
+      }
       done();
     },
   });
@@ -193,23 +313,41 @@ export function proxyHttp(
     target,
     path,
     token,
+    body: bufferedBody = null,
+    bodyStream = null,
     rewrite,
+    needsRewriteBuffer = null,
+    compressJson = true,
+    observeSseEvent = null,
     ticketCookie,
     transformHtml,
     sseKeepaliveMs = DEFAULT_SSE_KEEPALIVE_MS,
     headersTimeoutMs = DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
+    extraHeaders,
+    refused,
   },
 ) {
   const transport = target.protocol === "https:" ? https : http;
+  const headers = upstreamHeaders(request.headers, target, token, false, undefined, extraHeaders);
+  let bodyBuffer = null;
+  if (bufferedBody !== null && bufferedBody !== undefined) {
+    bodyBuffer = Buffer.isBuffer(bufferedBody)
+      ? bufferedBody
+      : Buffer.from(String(bufferedBody), "utf8");
+    delete headers["transfer-encoding"];
+    headers["content-length"] = String(bodyBuffer.length);
+  }
   const upstream = transport.request(target, {
     path,
     method: request.method,
-    headers: upstreamHeaders(request.headers, target, token),
+    headers,
   });
   response.on("close", () => upstream.destroy());
   request.on("error", () => upstream.destroy());
+  // Without an upstream answer (connection refused, reset): a caller that needs its own words (the
+  // viewer slots, whose websockify answers 403 to a refused request) passes `refused`.
   upstream.on("error", () =>
-    sendJson(response, 502, { error: "Host 暂不可用，请稍后重试" }),
+    sendJson(response, 502, { error: refused ?? "Host 暂不可用，请稍后重试" }),
   );
   const timer = setTimeout(
     () => upstream.destroy(new Error("Upstream headers timeout")),
@@ -218,6 +356,13 @@ export function proxyHttp(
   upstream.once("close", () => clearTimeout(timer));
   upstream.on("response", (incoming) => {
     clearTimeout(timer);
+    // A refused upgrade is an ordinary response (websockify answers 403 "Origin not allowed") and
+    // carries no page; the caller's `refused` says so in words instead of replaying an empty 403.
+    if (refused && incoming.statusCode >= 400) {
+      incoming.resume();
+      sendJson(response, 502, { error: refused });
+      return;
+    }
     const type = String(incoming.headers["content-type"] ?? "").toLowerCase();
     const encoding = String(incoming.headers["content-encoding"] ?? "").trim().toLowerCase();
     const identity = !encoding || encoding === "identity";
@@ -236,7 +381,16 @@ export function proxyHttp(
       keepaliveDelay <= MAX_TIMEOUT_MS;
     // A small page whose markup changes on the way, such as the web client's computer view.
     const html = transformHtml && incoming.statusCode === 200 && type.includes("text/html");
-    const headers = responseHeaders(incoming.headers, json || sse || keepalive || html);
+    const wantsGzip =
+      compressJson &&
+      !isSse &&
+      !html &&
+      identity &&
+      okStream &&
+      type.includes("application/json") &&
+      request.method !== "HEAD" &&
+      /\bgzip\b/i.test(String(request.headers["accept-encoding"] ?? ""));
+    const headers = responseHeaders(incoming.headers, json || sse || keepalive || html || wantsGzip);
     if (ticketCookie) headers["set-cookie"] = ticketCookie;
     if (isSse) headers["x-accel-buffering"] = "no";
     if (html) {
@@ -256,7 +410,7 @@ export function proxyHttp(
         response.end(body);
       });
       incoming.on("error", () => sendJson(response, 502, { error: "Host 响应中断" }));
-    } else if (json) {
+    } else if (json || wantsGzip) {
       const chunks = [];
       let size = 0;
       incoming.on("data", (chunk) => {
@@ -267,18 +421,19 @@ export function proxyHttp(
         } else chunks.push(chunk);
       });
       incoming.on("end", () => {
-        try {
-          const body = JSON.stringify(
-            rewrite(JSON.parse(Buffer.concat(chunks).toString("utf8"))),
-          );
-          response.writeHead(incoming.statusCode, {
-            ...headers,
-            "content-length": Buffer.byteLength(body),
-          });
-          response.end(body);
-        } catch {
-          sendJson(response, 502, { error: "Host 响应格式错误" });
-        }
+        void (async () => {
+          try {
+            const rawBuf = Buffer.concat(chunks);
+            const skipRewrite =
+              !json || (typeof needsRewriteBuffer === "function" && !needsRewriteBuffer(rawBuf));
+            const outBuf = skipRewrite
+              ? rawBuf
+              : Buffer.from(JSON.stringify(rewrite(JSON.parse(rawBuf.toString("utf8")))), "utf8");
+            await sendMaybeGzipped(request, response, incoming.statusCode, headers, outBuf, compressJson);
+          } catch {
+            sendJson(response, 502, { error: "Host 响应格式错误" });
+          }
+        })();
       });
       incoming.on("error", () =>
         sendJson(response, 502, { error: "Host 响应中断" }),
@@ -288,18 +443,25 @@ export function proxyHttp(
       response.flushHeaders();
       const streams = [incoming];
       if (sse) streams.push(sseRewriter(rewrite));
+      if (isSse && okStream && identity && typeof observeSseEvent === "function") {
+        streams.push(sseEventObserver(observeSseEvent));
+      }
       if (keepalive) streams.push(sseKeepalive(keepaliveDelay));
       streams.push(response);
       pipeline(...streams, () => upstream.destroy());
     }
   });
-  request.pipe(upstream);
+  if (bodyBuffer !== null) {
+    upstream.end(bodyBuffer);
+  } else {
+    (bodyStream ?? request).pipe(upstream);
+  }
 }
-export function proxyWebSocket(request, socket, head, { target, path, token }) {
+export function proxyWebSocket(request, socket, head, { target, path, token, origin, extraHeaders }) {
   const transport = target.protocol === "https:" ? https : http;
   const upstream = transport.request(target, {
     path,
-    headers: upstreamHeaders(request.headers, target, token, true),
+    headers: upstreamHeaders(request.headers, target, token, true, origin, extraHeaders),
   });
   const timer = setTimeout(() => upstream.destroy(), 15_000);
   socket.on("close", () => upstream.destroy());

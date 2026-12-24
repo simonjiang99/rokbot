@@ -1,22 +1,112 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
-import { constants, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { access, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import path from 'node:path';
 import {
   applyDeltaFile,
   canonicalDesktopDeltasPayload,
+  rawFs,
+  rawFsPromises,
   readAsarHeaderInfo,
   sha256File,
 } from '../shared/delta.mjs';
 import { MAC_INSTALL_ERROR_FILENAME } from './mac-install.mjs';
 
+const { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = rawFs;
+const { access, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } = rawFsPromises;
+
 export const DESKTOP_UPDATE_SCHEMA = 'rokbot-desktop-update/v1';
 const SUPPORTED_DESKTOP_UPDATE_SCHEMAS = new Set([DESKTOP_UPDATE_SCHEMA, 'grokbot-desktop-update/v1']);
 
-export function buildWindowsDelayedInstallCommand(installerPath, pid = process.pid) {
-  const escaped = String(installerPath).replace(/'/g, "''");
-  const script = `try { Wait-Process -Id ${Number(pid)} -Timeout 30 -ErrorAction SilentlyContinue } catch {}; Start-Process -FilePath '${escaped}' -ArgumentList '/S','/LAUNCH' -WindowStyle Hidden`;
-  return ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script];
+function escapePowerShellSingleQuoted(value) {
+  return String(value).replace(/'/g, "''");
+}
+
+// Start the setup after this process exits. The app calls app.quit() first, so by the
+// time PowerShell runs the old process is usually already gone; wait bounded on both pid
+// and client process names, pass /D=<installDir>, check ExitCode, record a fallback
+// install-error.json if missing, and relaunch execPath if the app is not already running.
+export function buildWindowsDelayedInstallCommand(
+  installerPath,
+  pid = process.pid,
+  {
+    profileDir = '',
+    installDir = '',
+    execPath = '',
+    processName = 'RokBot',
+    version = '',
+    waitSeconds = 15,
+  } = {},
+) {
+  const escaped = escapePowerShellSingleQuoted(installerPath);
+  const profile = profileDir ? escapePowerShellSingleQuoted(profileDir) : '';
+  const cleanInstallDir = typeof installDir === 'string'
+    ? installDir.trim().replace(/[\\/]+$/, '')
+    : '';
+  const escapedInstallDir = cleanInstallDir ? escapePowerShellSingleQuoted(cleanInstallDir) : '';
+  const escapedExecPath = execPath ? escapePowerShellSingleQuoted(execPath) : '';
+  const escapedVersion = version ? escapePowerShellSingleQuoted(version) : '';
+  const timeoutSec = Math.max(1, Number(waitSeconds) || 15);
+  const processNames = Array.from(new Set([processName, 'RokBot', 'Grok Bot'].filter(Boolean)));
+  const namesList = processNames.map(n => `'${escapePowerShellSingleQuoted(n)}'`).join(',');
+  const wait = Number(pid) > 0
+    ? `try { Wait-Process -Id ${Number(pid)} -Timeout ${timeoutSec} -ErrorAction SilentlyContinue } catch {}; `
+    : '';
+  const byName = `try { $deadline = [DateTime]::UtcNow.AddSeconds(${timeoutSec}); while ((Get-Process -Name ${namesList} -ErrorAction SilentlyContinue) -and ([DateTime]::UtcNow -lt $deadline)) { Start-Sleep -Milliseconds 200 } } catch {}; `;
+  const env = profile
+    ? `$env:ROKBOT_PROFILE_DIR = '${profile}'; $env:RB_PROFILE_DIR = '${profile}'; `
+    : '';
+  const argParts = [`'/S'`, `'/LAUNCH'`];
+  if (escapedInstallDir) {
+    argParts.push(`'/D=${escapedInstallDir}'`);
+  }
+  const argsExpr = `@(${argParts.join(',')})`;
+  const errorFallback = profile
+    ? `$errFile = Join-Path '${profile}' 'updates\\install-error.json'; if (-not (Test-Path -LiteralPath $errFile)) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $errFile) | Out-Null; $msg = if ($startErr) { $startErr } else { 'Installer exited with code ' + $ec }; $payload = (@{version='${escapedVersion}';code=('exit_' + $ec);message=$msg;at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress); [System.IO.File]::WriteAllText($errFile, $payload, [System.Text.UTF8Encoding]::new($false)) }; `
+    : '';
+  const relaunchIfMissing = escapedExecPath
+    ? `if ($p -and $p.ExitCode -eq 0) { Start-Sleep -Milliseconds 1200 }; if (-not (Get-Process -Name ${namesList} -ErrorAction SilentlyContinue)) { if (Test-Path -LiteralPath '${escapedExecPath}') { Start-Process -FilePath '${escapedExecPath}' } }`
+    : '';
+  const script = `${env}${wait}${byName}$p = $null; $startErr = ''; try { $p = Start-Process -FilePath '${escaped}' -ArgumentList ${argsExpr} -Wait -PassThru -WindowStyle Hidden } catch { $startErr = $_.Exception.Message }; if (-not $p -or $p.ExitCode -ne 0) { $ec = if ($p) { $p.ExitCode } else { -1 }; ${errorFallback} }; ${relaunchIfMissing}`;
+  return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', script];
+}
+
+// Write a temporary .cmd wrapper that launches the delayed PowerShell installer via
+// cmd.exe /d /s /c instead of spawning powershell.exe directly with detached: true.
+export async function prepareWindowsDelayedInstall(
+  installerPath,
+  pid = process.pid,
+  options = {},
+) {
+  const psArgs = buildWindowsDelayedInstallCommand(installerPath, pid, options);
+  const psScript = psArgs[psArgs.length - 1];
+  const encodedCommand = Buffer.from(psScript, 'utf16le').toString('base64');
+  const scriptDir = options.scriptDir
+    || (options.profileDir ? path.join(options.profileDir, 'updates') : path.dirname(installerPath));
+  await mkdir(scriptDir, { recursive: true });
+  const safePid = Number.isFinite(Number(pid)) && Number(pid) > 0 ? Math.trunc(Number(pid)) : process.pid;
+  const cmdScript = path.join(scriptDir, `delayed-install-${safePid}.cmd`);
+  const cleanCmdScript = String(cmdScript).replace(/"/g, '');
+  const bat = [
+    '@echo off',
+    'setlocal',
+    'set "PS=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"',
+    'if not exist "%PS%" set "PS=powershell.exe"',
+    `"%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand ${encodedCommand}`,
+    'del /f /q "%~f0" >NUL 2>&1',
+  ].join('\r\n');
+  await writeFile(cmdScript, bat, 'utf8');
+  return {
+    cmdScript,
+    command: 'cmd.exe',
+    // Double-wrap outer quotes so cmd.exe /s strips only the outer pair and keeps spaces quoted.
+    args: ['/d', '/s', '/c', `""${cleanCmdScript}""`],
+    spawnOptions: {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    },
+  };
 }
 
 export function createTailcatUpdateFetch({
@@ -501,6 +591,10 @@ export function createDesktopUpdater({
   let stagedMeta = null;
   let checking = null;
   let checkGeneration = 0;
+  // Re-entrancy guard for quitAndInstall. A second "restart & update" click while the first
+  // install is still staging must not spawn a second installMacAppUpdateAndRestart, otherwise the
+  // two flows fight over stageRoot (each rm -rf's it on error) and over mv-ing the same .app.
+  let installing = false;
 
   const pendingMetaPath = targetTrack =>
     profileDir ? path.join(profileDir, 'updates', `pending-${targetTrack}.json`) : null;
@@ -649,8 +743,11 @@ export function createDesktopUpdater({
     const installFailed = saved.installAttempt && compareVersions(saved.version, appVersion) > 0;
     if (installFailed) {
       console.warn('[updater] update', saved.version, 'was handed to the installer but', appVersion, 'is still running; discarding the staged update');
+      // When the setup recorded why it failed, show that; otherwise point at the file
+      // where it recorded it rather than guessing "check folder permissions".
+      const logPath = installErrorPath();
       const errMsg = installError?.message
-        || `更新至 ${saved.version} 安装失败，当前仍为 ${appVersion}，请检查应用安装目录权限或重新下载安装。`;
+        || `更新至 ${saved.version} 安装失败，当前仍为 ${appVersion}。详细信息见 ${logPath || '安装目录'}，或重新下载安装包手动安装。`;
       state = {
         type: 'idle',
         lastCheck: {
@@ -1094,36 +1191,42 @@ export function createDesktopUpdater({
     },
     async quitAndInstall({ expectedVersion } = {}) {
       if (!enabled || (!stagedFile && !stagedAsarInfo)) throw new Error('No update ready');
-      if (expectedVersion && stagedVersion && expectedVersion !== stagedVersion) {
-        return { status: 'superseded' };
-      }
-      if (stagedAsarInfo) {
-        const actualSha = await sha256File(stagedAsarInfo.asarFile).catch(() => '');
-        if (actualSha !== String(stagedAsarInfo.sha256 || '').toLowerCase()) {
-          await rm(stagedAsarInfo.asarFile, { force: true }).catch(() => {});
-          clearPendingPersistence(track);
-          stagedAsarInfo = null;
-          stagedVersion = null;
-          emit({ type: 'idle', lastCheck: { at: Date.now(), result: 'error', failure: { kind: 'installer_signature_invalid' }, errorMessage: 'Staged ASAR checksum mismatch' } });
-          throw Object.assign(new Error('Staged ASAR checksum mismatch'), { kind: 'installer_signature_invalid' });
+      if (installing) return { status: 'in_progress' };
+      installing = true;
+      try {
+        if (expectedVersion && stagedVersion && expectedVersion !== stagedVersion) {
+          return { status: 'superseded' };
         }
-        await handOver(() => onInstallAsar(stagedAsarInfo));
-      } else {
-        const expectedFileSha = stagedMeta?.sha256;
-        if (expectedFileSha) {
-          const actualSha = await sha256File(stagedFile).catch(() => '');
-          if (actualSha !== expectedFileSha.toLowerCase()) {
-            await rm(stagedFile, { force: true }).catch(() => {});
+        if (stagedAsarInfo) {
+          const actualSha = await sha256File(stagedAsarInfo.asarFile).catch(() => '');
+          if (actualSha !== String(stagedAsarInfo.sha256 || '').toLowerCase()) {
+            await rm(stagedAsarInfo.asarFile, { force: true }).catch(() => {});
             clearPendingPersistence(track);
-            stagedFile = null;
+            stagedAsarInfo = null;
             stagedVersion = null;
-            emit({ type: 'idle', lastCheck: { at: Date.now(), result: 'error', failure: { kind: 'installer_signature_invalid' }, errorMessage: 'Staged installer checksum mismatch' } });
-            throw Object.assign(new Error('Staged installer checksum mismatch'), { kind: 'installer_signature_invalid' });
+            emit({ type: 'idle', lastCheck: { at: Date.now(), result: 'error', failure: { kind: 'installer_signature_invalid' }, errorMessage: 'Staged ASAR checksum mismatch' } });
+            throw Object.assign(new Error('Staged ASAR checksum mismatch'), { kind: 'installer_signature_invalid' });
           }
+          await handOver(() => onInstallAsar(stagedAsarInfo));
+        } else {
+          const expectedFileSha = stagedMeta?.sha256;
+          if (expectedFileSha) {
+            const actualSha = await sha256File(stagedFile).catch(() => '');
+            if (actualSha !== expectedFileSha.toLowerCase()) {
+              await rm(stagedFile, { force: true }).catch(() => {});
+              clearPendingPersistence(track);
+              stagedFile = null;
+              stagedVersion = null;
+              emit({ type: 'idle', lastCheck: { at: Date.now(), result: 'error', failure: { kind: 'installer_signature_invalid' }, errorMessage: 'Staged installer checksum mismatch' } });
+              throw Object.assign(new Error('Staged installer checksum mismatch'), { kind: 'installer_signature_invalid' });
+            }
+          }
+          await handOver(() => onInstallFile(stagedFile, stagedVersion));
         }
-        await handOver(() => onInstallFile(stagedFile, stagedVersion));
+        return { status: 'requested' };
+      } finally {
+        installing = false;
       }
-      return { status: 'requested' };
     },
   };
 }

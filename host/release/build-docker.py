@@ -14,7 +14,7 @@ import time
 import urllib.request
 import zipfile
 from bytepatch import file_digest
-from platforms import BOX as BOX_SPEC, INPUTS, check_box_execution, docker_platform
+from platforms import BOX as BOX_SPEC, INPUTS, check_box_execution, docker_platform, host_platform
 
 ROOT = Path(__file__).resolve().parents[1]
 BOX = BOX_SPEC['repository'] + '@' + BOX_SPEC['manifestDigest']
@@ -113,26 +113,45 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host-archive', type=Path)
     parser.add_argument('--box-archive', type=Path, help='Optional original docker-save tar or tar.gz')
+    parser.add_argument('--box-image', help='Local original desktop image (a docker load of sand-box-f998b54) to use when the Host platform is not the desktop platform')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--box-only', action='store_true', help='Prepare only the verified desktop')
     modes.add_argument('--host-only', action='store_true', help='Build a Host for a separate execution node')
     parser.add_argument('--image', default='rokbot-host:local')
     parser.add_argument('--base-image', default='rokbot-patch-base:local')
+    parser.add_argument('--arm-runtime-image', default=None, help='Override the ARM runtime image tag so local builds are not overwritten')
     web = parser.add_mutually_exclusive_group()
     web.add_argument('--web-source', type=Path,
                      help='Official Grok_Bot_1.2.3_Setup.exe: build the web client bundle into this local-only image')
     web.add_argument('--web-bundle', type=Path, help='A bundle ZIP from web/patchers/patch.mjs to build into this local-only image')
+    parser.add_argument('--with-docker-cli', action='store_true',
+                        help='Install the Docker CLI in the Host image (WITH_DOCKER_CLI=1) so Host can manage Boxes directly when /var/run/docker.sock is mounted')
     args = parser.parse_args()
     manifest = INPUTS
     started = time.monotonic()
     platform = docker_platform()
+    # DOCKER_DEFAULT_PLATFORM selects the target arch, like `docker build` itself; the daemon only has to
+    # support it. An amd64 target runs the original desktop directly (see --box-image) on an emulated daemon.
+    requested = (os.environ.get('DOCKER_DEFAULT_PLATFORM') or '').strip()
+    if requested:
+        platform = host_platform(*requested.split('/', 1)) if '/' in requested else 'linux/' + requested
     arm = platform == 'linux/arm64'
     if arm and args.host_only and args.box_archive:
         raise ValueError('ARM host-only mode does not use a desktop archive.')
     if not args.host_only:
         check_box_execution(platform)
     runtime_image, needs_box = choose_runtime(platform, args.host_only)
-    identity = prepare_box(args.box_archive) if needs_box else None
+    if arm and args.arm_runtime_image:
+        runtime_image = args.arm_runtime_image
+    if needs_box and not arm and args.box_image:
+        # An amd64 Host on an emulated platform runs on the original desktop directly.
+        identity = image_id(args.box_image)
+        if identity not in BOX_IDENTITIES:
+            raise ValueError('Unsupported Box image identity: ' + args.box_image)
+        run('docker', 'tag', args.box_image, BOX_TAG)
+        runtime_image = BOX_TAG
+    else:
+        identity = prepare_box(args.box_archive) if needs_box else None
     box_image = BOX_TAG if identity else None
     if args.box_only:
         print(json.dumps({'boxImage': box_image, 'originalImageId': identity, 'inputSeconds': round(time.monotonic()-started, 3)}))
@@ -159,10 +178,12 @@ def main():
         run('docker', 'build', '--platform', platform, '-f', str(ROOT / 'release/Dockerfile.host'),
             '--build-arg', f'PATCH_IMAGE={args.base_image}', '--build-arg', f'RUNTIME_IMAGE={runtime_image}',
             '--build-arg', f'HOST_REVISION={manifest["archive"]["version"]}',
-            '--build-arg', f'WEB_BUNDLE_SHA256={web_sha256 or ""}', '-t', args.image, str(work))
+            '--build-arg', f'WEB_BUNDLE_SHA256={web_sha256 or ""}',
+            '--build-arg', f'WITH_DOCKER_CLI={"1" if args.with_docker_cli else "0"}',
+            '-t', args.image, str(work))
     print(json.dumps({'image': args.image, 'platform': platform, 'boxImage': box_image, 'inputSeconds': round(input_seconds, 3),
         'baseBuildSeconds': round(base_seconds, 3), 'finalBuildSeconds': round(time.monotonic()-started-input_seconds-base_seconds, 3),
-        'originalImageId': identity, 'webBundleSha256': web_sha256, 'distribution': 'local-only'}))
+        'originalImageId': identity, 'webBundleSha256': web_sha256, 'withDockerCli': bool(args.with_docker_cli), 'distribution': 'local-only'}))
 
 
 if __name__ == '__main__':

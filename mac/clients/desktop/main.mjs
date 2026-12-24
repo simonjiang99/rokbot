@@ -1,12 +1,13 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, MessageChannelMain, Menu, nativeImage, nativeTheme, Notification, protocol, safeStorage, screen, session, shell, Tray } from 'electron';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rokText as localText, setLocaleSource } from './i18n.mjs';
-import { credentialStore, credentialUnavailableText, finishPairingWindow, pair, verifyDevice, openTransport, restoreConnection, savedConnectionMatches } from './connection.mjs';
+import { credentialStore, credentialUnavailableText, finishPairingWindow, isTailcatAddress, normalizeServer, pair, verifyDevice, openTransport, resolveTransportWithFallback, restoreConnection, savedConnectionMatches } from './connection.mjs';
 import { APP_USER_MODEL_ID, canRegisterDesktopIntegration, connectWindowChrome, createTray, ensureStartMenuShortcut, initialLink, isLinux, isWindows,
-  normalizeDesktopWindowTitle, resolveDesktopProfile, windowChrome, windowHandlers, windowIcon } from './platform.mjs';
+  normalizeDesktopWindowTitle, presentWindow, resolveDesktopProfile, windowChrome, windowHandlers, windowIcon } from './platform.mjs';
 import { createGateway } from './gateway.mjs';
 import { createClientPersistence } from './client-persistence.mjs';
 import { createAttachmentHandlers, createAttachmentMediaResolver } from './attachments.mjs';
@@ -18,15 +19,16 @@ import { createLocalExec } from './local-exec.mjs';
 import { createBrowserProviders } from './browser-providers.mjs';
 import { createSounds } from './sounds.mjs';
 import { mintVoiceCredential, createVoiceAvailability } from './voice.mjs';
+import voiceCallSettings from './voice-call-settings.cjs';
 import { externalHttpUrl } from './external-url.mjs';
 import { installExternalLinks } from './external-links.mjs';
 import { CANVAS_SCHEME, canvasAppId, createCanvasBridge } from './canvas-bridge.mjs';
-import { auth, boot, theme, language, experiments, createLocalServices, desktopEdges, probeLocalMethod } from './local-services.mjs';
+import { auth, boot, theme, language, experiments, createLocalServices, desktopEdges, localFailureFor, probeLocalMethod } from './local-services.mjs';
 import { createModelBridge } from './model-bridge.mjs';
 import {
-  buildWindowsDelayedInstallCommand,
   createDesktopUpdater,
   createTailcatUpdateFetch,
+  prepareWindowsDelayedInstall,
   resolveDesktopUpdateSource,
 } from './updater.mjs';
 import { applyAsarUpdateAndRestart, canApplyAsarUpdate } from './asar-install.mjs';
@@ -37,7 +39,7 @@ const clientRoot = path.dirname(fileURLToPath(import.meta.url));
 const payload = path.join(clientRoot, '../dist');
 const { isolatedProfile, profile, debugPort } = resolveDesktopProfile({ appDataDir: app.getPath('appData') });
 app.setPath('userData', profile);
-app.setName('RokBot Local');
+app.setName('RokBot');
 // Windows groups windows and delivers toasts by this ID; it matches the Start menu shortcut.
 if (isWindows) app.setAppUserModelId(APP_USER_MODEL_ID);
 const clientSettings = loadSettings(profile);
@@ -46,6 +48,7 @@ if (!enabledAtLaunch) app.disableHardwareAcceleration();
 process.env.SAND_DISABLE_UPDATES = '1';
 process.env.SAND_DISABLE_TELEMETRY = '1';
 app.commandLine.appendSwitch('disable-breakpad');
+app.commandLine.appendSwitch('enable-features', 'ChromeWideEchoCancellation');
 // Debugging is opt-in and loopback only; packaged clients expose no debug port.
 if (debugPort) {
   app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
@@ -55,6 +58,7 @@ let config, mainWindow, connectWindow, gateway, notifications, connectionError =
 let quitting = false, starting = true;
 let transport, tray;
 const transportBinary = path.join(process.resourcesPath, isWindows ? 'rokbot-tailcat.exe' : 'rokbot-tailcat');
+let voiceCallAgentId = '';
 let methodCall, accountProfile, localExec, browserProviders, voiceAvailability, deepLinksReady = false, pendingAgent = null;
 const ports = new Set();
 const store = credentialStore(profile, safeStorage);
@@ -70,19 +74,28 @@ app.on('open-url', (event, url) => { event.preventDefault(); routeLink(url); });
 // transition, just as closing the regular window keeps the client running
 // (in the menu bar on macOS, in the notification area on Windows).
 app.on('window-all-closed', () => {});
+function serverOrigin(value) {
+  try { return typeof value === 'string' && value ? new URL(value).origin : ''; }
+  catch { return ''; }
+}
+function bringToFront(win) {
+  presentWindow(win, { focusApp: opts => app.focus(opts) });
+}
 /** Bring back the current window, as the Dock icon does on macOS. */
 async function showApp() {
   if (!app.isReady()) return;
   const window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : connectWindow;
   if (window && !window.isDestroyed()) {
-    // Windows may bring a hidden window back iconic when the call comes from the background.
-    window.show();
-    if (window.isMinimized()) window.restore();
-    window.focus(); return;
+    bringToFront(window);
+    return;
   }
   if (!starting) await (transport && config ? showWorkspace() : showConnection());
 }
-function routeLink(url) { const id = agentFromLink(url); if (id) openAgent(id); }
+function routeLink(url) {
+  const id = agentFromLink(url);
+  if (id) openAgent(id);
+  else void showApp();
+}
 // The chat on screen, as the official renderer reports it (setViewingAgent) or a link opens it.
 // The composer suggestions (suggestions-composer.cjs) only show answers for this Bot.
 let suggestionsAgentId = '';
@@ -97,10 +110,10 @@ function openAgent(id) {
   pendingAgent = id;
   if (!mainWindow || mainWindow.isDestroyed()) {
     if (transport && config && app.isReady()) void showWorkspace();
+    else void showApp();
     return;
   }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show(); mainWindow.focus();
+  bringToFront(mainWindow);
   if (deepLinksReady) {
     mainWindow.webContents.send('dune-rpc:main:e:focus-agent', { id });
     pendingAgent = null;
@@ -112,7 +125,15 @@ function trusted(event, window) {
 function requireConnection(event) {
   if (!trusted(event, connectWindow) && !trusted(event, mainWindow)) throw new Error('Unexpected renderer');
 }
+const pluginWindows = new Map();
+function closePluginWindows() {
+  for (const win of [...pluginWindows.values()]) {
+    if (win && !win.isDestroyed()) win.destroy();
+  }
+  pluginWindows.clear();
+}
 function stopConnection() {
+  closePluginWindows();
   voiceAvailability?.close(); voiceAvailability = null;
   browserProviders?.close(); browserProviders = null;
   localExec?.close(); localExec = null;
@@ -127,8 +148,12 @@ function disposeWorkspace() {
   mainWindow = null;
 }
 function connectionStatus() {
-  return { paired: Boolean(config), connected: Boolean(transport && config), server: config?.address ?? config?.server,
+  const role = config?.user?.role ?? null;
+  return { paired: Boolean(config), connected: Boolean(transport && config), server: config?.publicServer || config?.address || config?.server,
+    publicServer: config?.publicServer || (!config?.tailcat ? config?.server || '' : ''),
+    preferTailcat: config ? (config.preferTailcat !== undefined ? config.preferTailcat === true : config.tailcat === true) : true,
     tailcat: config?.tailcat === true, transportPath: transport?.tunnel?.status.path ?? 'direct',
+    ...(role ? { role, hostConfigReadOnly: role === 'member' } : {}),
     state: transport && config ? gateway?.getState() ?? 'connecting' : 'disconnected',
     profile: config ? accountProfile?.current() ?? null : null, error: connectionError };
 }
@@ -149,30 +174,174 @@ async function openBrowser(value) {
 // their frames over sand-canvas:// with this device's credential and calls /local/canvases.
 const canvasBridge = createCanvasBridge({ getConfig: () => config, openExternal: openBrowser,
   request: (...args) => { if (!gateway) throw new Error(localText('未连接 Host。', 'Not connected to a Host.')); return gateway.request(...args); } });
+function pluginUiPathId(value) {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  let url;
+  try { url = new URL(value.trim(), 'https://rokbot.local'); } catch { return null; }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+  const match = /^\/plugin-ui\/([a-z0-9][a-z0-9_-]{0,63})(?:\/.*)?$/i.exec(url.pathname);
+  return match ? match[1].toLowerCase() : null;
+}
+
+async function openPluginWorkbench(pluginId = 'coding-agents', { sessionId = null, machineId = null } = {}) {
+  if (!app.isReady() || !config || !gateway) {
+    throw new Error(localText('尚未连接 Host。', 'Not connected to a Host.'));
+  }
+  const normalizedId = typeof pluginId === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(pluginId.trim())
+    ? pluginId.trim()
+    : '';
+  if (!normalizedId) throw new Error(localText('插件 ID 无效。', 'Invalid plugin ID.'));
+
+  const buildTargetUrl = ticketUrl => {
+    const target = new URL(ticketUrl, config.server);
+    target.searchParams.set('theme', nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
+    target.searchParams.set('lang', clientSettings.language === 'en' ? 'en' : 'zh');
+    target.searchParams.set('chrome', 'desktop');
+    target.searchParams.set('platform', process.platform);
+    if (typeof sessionId === 'string' && sessionId) target.searchParams.set('session', sessionId);
+    if (typeof machineId === 'string' && machineId) target.searchParams.set('machine', machineId);
+    return target;
+  };
+
+  const existing = pluginWindows.get(normalizedId);
+  if (existing && !existing.isDestroyed()) {
+    if ((typeof sessionId === 'string' && sessionId) || (typeof machineId === 'string' && machineId)) {
+      const ticketRes = await gateway.request(
+        '/local/plugins/ui-ticket',
+        { pluginId: normalizedId },
+        AbortSignal.timeout(15000),
+        'POST',
+      );
+      if (ticketRes?.url) {
+        await existing.loadURL(buildTargetUrl(ticketRes.url).href);
+      }
+      bringToFront(existing);
+      return { ok: true, reused: true, navigated: true, pluginId: normalizedId };
+    }
+    bringToFront(existing);
+    return { ok: true, reused: true, pluginId: normalizedId };
+  }
+
+  const ticketRes = await gateway.request(
+    '/local/plugins/ui-ticket',
+    { pluginId: normalizedId },
+    AbortSignal.timeout(15000),
+    'POST',
+  );
+  if (!ticketRes?.url) throw new Error(localText('无法获取插件工作台票据。', 'Failed to obtain plugin UI ticket.'));
+
+  const resolveBg = () => (nativeTheme.shouldUseDarkColors ? '#1c1c1c' : '#f5f5f5');
+  const background = resolveBg();
+  const desktopIcon = windowIcon(clientRoot);
+  const pluginWin = new BrowserWindow({
+    width: 1400,
+    height: 880,
+    minWidth: 900,
+    minHeight: 600,
+    title: normalizedId === 'coding-agents'
+      ? localText('本地编码工作台 - RokBot', 'Coding Agents Workbench - RokBot')
+      : `${normalizedId} - RokBot`,
+    backgroundColor: background,
+    ...(desktopIcon ? { icon: desktopIcon } : {}),
+    ...windowChrome(background),
+    webPreferences: {
+      sandbox: true,
+      nodeIntegration: false,
+      contextIsolation: true,
+    },
+  });
+  pluginWindows.set(normalizedId, pluginWin);
+
+  const onTheme = () => {
+    if (pluginWin.isDestroyed()) return;
+    const nextBg = resolveBg();
+    pluginWin.setBackgroundColor(nextBg);
+    if (isWindows) {
+      pluginWin.setTitleBarOverlay(windowChrome(nextBg, 'win32').titleBarOverlay);
+    }
+    const nextScheme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+    void pluginWin.webContents.executeJavaScript(`window.__rokbotApplySystemTheme?.(${JSON.stringify(nextScheme)})`).catch(() => {});
+  };
+  nativeTheme.on('updated', onTheme);
+  pluginWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  pluginWin.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      const expected = serverOrigin(config?.server);
+      const parsed = new URL(targetUrl);
+      if (!expected || parsed.origin !== expected) event.preventDefault();
+    } catch {
+      event.preventDefault();
+    }
+  });
+  pluginWin.on('closed', () => {
+    nativeTheme.removeListener('updated', onTheme);
+    if (pluginWindows.get(normalizedId) === pluginWin) pluginWindows.delete(normalizedId);
+  });
+
+  const target = buildTargetUrl(ticketRes.url);
+
+  await pluginWin.loadURL(target.href);
+  return { ok: true, pluginId: normalizedId };
+}
+
 // An in-app canvas link that reaches the browser opener (context menu, keyboard) opens in the
-// workspace's canvas view; everything else opens in the browser.
+// workspace's canvas view; plugin UI links open in an in-app Workbench window; everything else opens in the browser.
 async function openExternal(value) {
   const canvasId = canvasAppId(value);
   if (canvasId && mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('rokbot-local:open-canvas', canvasId);
-    mainWindow.show(); mainWindow.focus();
+    bringToFront(mainWindow);
+    return;
+  }
+  const pluginId = pluginUiPathId(value);
+  if (pluginId && config && gateway) {
+    let parsed;
+    try { parsed = new URL(String(value).trim(), config.server); } catch {}
+    await openPluginWorkbench(pluginId, {
+      sessionId: parsed?.searchParams?.get('session') ?? null,
+      machineId: parsed?.searchParams?.get('machine') ?? null,
+    });
     return;
   }
   await openBrowser(value);
 }
 async function showConnection() {
   if (!app.isReady()) return;
-  if (connectWindow && !connectWindow.isDestroyed()) { connectWindow.show(); connectWindow.focus(); return; }
+  if (connectWindow && !connectWindow.isDestroyed()) { bringToFront(connectWindow); return; }
   nativeTheme.themeSource = ['dark', 'light', 'system'].includes(clientSettings.theme) ? clientSettings.theme : 'system';
-  const connectBg = nativeTheme.shouldUseDarkColors ? '#111111' : '#ffffff';
+  const resolveConnectBg = () => (nativeTheme.shouldUseDarkColors ? '#161616' : '#ffffff');
+  const connectBg = resolveConnectBg();
   const desktopIcon = windowIcon(clientRoot);
-  connectWindow = new BrowserWindow({ width: 510, height: 550, resizable: false, maximizable: false,
-    title: localText('连接 RokBot', 'Connect RokBot'), backgroundColor: connectBg,
-    ...(desktopIcon ? { icon: desktopIcon } : {}), ...connectWindowChrome(),
-    webPreferences: { preload: path.join(clientRoot, 'connect-preload.cjs'), sandbox: true, nodeIntegration: false, contextIsolation: true } });
+  const workHeight = screen.getPrimaryDisplay?.().workAreaSize?.height ?? 800;
+  const height = Math.min(680, Math.max(520, workHeight - 48));
+  connectWindow = new BrowserWindow({
+    width: 480,
+    height,
+    minWidth: 420,
+    minHeight: 460,
+    resizable: true,
+    maximizable: false,
+    title: localText('连接 RokBot', 'Connect RokBot'),
+    backgroundColor: connectBg,
+    ...(desktopIcon ? { icon: desktopIcon } : {}),
+    ...connectWindowChrome(process.platform, connectBg),
+    webPreferences: { preload: path.join(clientRoot, 'connect-preload.cjs'), sandbox: true, nodeIntegration: false, contextIsolation: true },
+  });
+  const onConnectTheme = () => {
+    if (!connectWindow || connectWindow.isDestroyed()) return;
+    const nextBg = resolveConnectBg();
+    connectWindow.setBackgroundColor(nextBg);
+    if (isWindows) {
+      connectWindow.setTitleBarOverlay(connectWindowChrome('win32', nextBg).titleBarOverlay);
+    }
+  };
+  nativeTheme.on('updated', onConnectTheme);
   connectWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   connectWindow.webContents.on('will-navigate', event => event.preventDefault());
-  connectWindow.on('closed', () => { connectWindow = null; });
+  connectWindow.on('closed', () => {
+    nativeTheme.removeListener('updated', onConnectTheme);
+    connectWindow = null;
+  });
   await connectWindow.loadFile(path.join(clientRoot, 'connect.html'));
 }
 let migrateWindow = null;
@@ -183,15 +352,28 @@ const migration = createMigration({ getConfig: () => config, request: (...args) 
 /** "Migrate from Grok Bot" window: the shared wizard over the device migration API. */
 async function showMigration() {
   if (!app.isReady() || !config) return;
-  if (migrateWindow && !migrateWindow.isDestroyed()) { migrateWindow.show(); migrateWindow.focus(); return; }
-  const background = nativeTheme.shouldUseDarkColors ? '#1c1c1e' : '#ffffff';
+  if (migrateWindow && !migrateWindow.isDestroyed()) { bringToFront(migrateWindow); return; }
+  const resolveMigrateBg = () => (nativeTheme.shouldUseDarkColors ? '#161616' : '#ffffff');
+  const background = resolveMigrateBg();
   const desktopIcon = windowIcon(clientRoot);
   migrateWindow = new BrowserWindow({ width: 940, height: 780, minWidth: 560, minHeight: 520, title: localText('从 Grok Bot 迁移', 'Migrate from Grok Bot'),
     backgroundColor: background, ...(desktopIcon ? { icon: desktopIcon } : {}), ...windowChrome(background),
     webPreferences: { preload: path.join(clientRoot, 'migrate-preload.cjs'), sandbox: true, nodeIntegration: false, contextIsolation: true } });
+  const onMigrateTheme = () => {
+    if (!migrateWindow || migrateWindow.isDestroyed()) return;
+    const nextBg = resolveMigrateBg();
+    migrateWindow.setBackgroundColor(nextBg);
+    if (isWindows) {
+      migrateWindow.setTitleBarOverlay(windowChrome(nextBg, 'win32').titleBarOverlay);
+    }
+  };
+  nativeTheme.on('updated', onMigrateTheme);
   migrateWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   migrateWindow.webContents.on('will-navigate', event => event.preventDefault());
-  migrateWindow.on('closed', () => { migrateWindow = null; });
+  migrateWindow.on('closed', () => {
+    nativeTheme.removeListener('updated', onMigrateTheme);
+    migrateWindow = null;
+  });
   await migrateWindow.loadFile(path.join(clientRoot, 'migrate.html'));
 }
 for (const [name, handler] of Object.entries({
@@ -231,9 +413,18 @@ async function showWorkspace() {
   const activeConfig = config;
   const reportFocus = () => {
     void gateway.command('setWindowFocused', { isFocused: Boolean(mainWindow?.isFocused()) }).catch(() => {});
-    if (mainWindow?.isFocused()) void accountProfile?.refresh().catch(() => {});
+    if (mainWindow?.isFocused()) {
+      void accountProfile?.refresh().catch(() => {});
+      void modelBridge?.getLocalStatus().catch(() => {});
+    }
   };
-  gateway = createGateway(activeConfig, unauthorized, reportFocus, reportConnection);
+  gateway = createGateway(activeConfig, unauthorized, reportFocus, reportConnection, (channel, payload) => {
+    if (channel === 'task-progress' && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('rokbot-local:task-progress', payload);
+    } else if (channel === 'automations' && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('rokbot-local:automations', payload);
+    }
+  });
   // The Host lists unnamed desktop clients as Macs; Windows and Linux report themselves once per session.
   if (isWindows || isLinux) void gateway.request('/local/device', { kind: 'desktop', clientKind: isWindows ? 'windows' : 'linux', appVersion: app.getVersion() },
     AbortSignal.timeout(15000), 'PUT').catch(() => {});
@@ -248,11 +439,21 @@ async function showWorkspace() {
       nodeIntegration: false, sandbox: false, webviewTag: true } });
   mainWindow = win;
   const chrome = windowHandlers(win, background, { workArea: window => screen.getDisplayMatching(window.getBounds()).workArea });
+  const onModalScrim = (event, active) => {
+    if (trusted(event, win)) chrome.setModalScrim(active === true);
+  };
+  ipcMain.on('rokbot-local:modal-scrim', onModalScrim);
   voiceAvailability = createVoiceAvailability({ request: gateway.request, window: win, experiments, getPreference: () => clientSettings.realtimeVoice });
   void voiceAvailability.refresh();
   accountProfile = createProfile({ request: gateway.request, window: win, auth, server: activeConfig.server, onChange: reportConnection });
   await accountProfile.refresh().catch(() => {});
-  localExec = await createLocalExec({ payload, profile, config: activeConfig, command: gateway.command, request: gateway.request, window: win });
+  void modelBridge.getLocalStatus().catch(() => {});
+  localExec = await createLocalExec({
+    payload, profile, config: activeConfig, command: gateway.command, request: gateway.request, window: win,
+    onPluginsChanged: snapshot => {
+      if (!win.isDestroyed()) win.webContents.send('rokbot-local:plugins-changed', snapshot);
+    },
+  });
   browserProviders = await createBrowserProviders({ payload, profile, config: activeConfig, window: win,
     BrowserWindow, locale: () => language.resolved });
   win.on('focus', reportFocus); win.on('blur', reportFocus);
@@ -271,6 +472,7 @@ async function showWorkspace() {
   notifications = await createNotifications({ config: activeConfig, profile, Notification, openAgent,
     sounds: await createSounds(profile, payload), command: gateway.command, getWindow: () => BrowserWindow.getFocusedWindow() ?? mainWindow,
     reportDecision: item => { if (debugPort) console.log('[notification-decision]', JSON.stringify(item)); },
+    protocolLaunch: () => isWindows && typeof app.isDefaultProtocolClient === 'function' && app.isDefaultProtocolClient('rokbot-local'),
     onUnauthorized: unauthorized });
   const uploads = createAttachmentUploads({ profile, command: gateway.command,
     onProgress: progress => { if (!win.isDestroyed()) win.webContents.send('dune-rpc:main:e:attachment-commit-progress', progress); } });
@@ -313,7 +515,11 @@ async function showWorkspace() {
           ...info,
           errorFile: installErrorFile,
           beforeQuit: prepareBeforeQuit,
-          quitApp: () => { quitting = true; app.quit(); },
+          quitApp: () => {
+            quitting = true;
+            app.quit();
+            if (isWindows) setTimeout(() => app.exit(0), 2500).unref();
+          },
         });
       } catch (err) {
         showInstallErrorDialog(localText('更新安装失败', 'Update installation failed'), err);
@@ -324,16 +530,29 @@ async function showWorkspace() {
       if (isWindows && String(file).toLowerCase().endsWith('.exe')) {
         // Ensure child processes (transport / Tailcat) and tray handles release all install-dir locks before replacing.
         await prepareBeforeQuit();
+        const installDir = path.win32.dirname(process.execPath);
+        const processName = path.win32.basename(process.execPath, '.exe') || 'RokBot';
         try {
-          spawn('powershell.exe', buildWindowsDelayedInstallCommand(file, process.pid), {
+          const { command, args, spawnOptions } = await prepareWindowsDelayedInstall(file, process.pid, {
+            profileDir: profile,
+            installDir,
+            execPath: process.execPath,
+            processName,
+            version: version || app.getVersion(),
+          });
+          spawn(command, args, spawnOptions).unref();
+        } catch {
+          const cleanFile = String(file).replace(/"/g, '');
+          const cleanInstallDir = String(installDir).replace(/"/g, '');
+          spawn('cmd.exe', ['/d', '/s', '/c', `""${cleanFile}" /S /LAUNCH "/D=${cleanInstallDir}""`], {
             detached: true,
             stdio: 'ignore',
             windowsHide: true,
+            windowsVerbatimArguments: true,
           }).unref();
-        } catch {
-          spawn(file, ['/S', '/LAUNCH'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
         }
         app.quit();
+        setTimeout(() => app.exit(0), 2500).unref();
         return;
       }
       if (process.platform === 'darwin') {
@@ -345,7 +564,11 @@ async function showWorkspace() {
             execPath: process.execPath,
             errorFile: installErrorFile,
             beforeQuit: prepareBeforeQuit,
-            quitApp: () => { quitting = true; app.quit(); },
+            quitApp: () => {
+            quitting = true;
+            app.quit();
+            if (isWindows) setTimeout(() => app.exit(0), 2500).unref();
+          },
           });
           return;
         } catch (err) {
@@ -381,6 +604,7 @@ async function showWorkspace() {
     attachmentHandlers: { ...uploads.handlers, ...createAttachmentHandlers({
       command: gateway.command,
       withStaged: uploads.withStaged,
+      clipboard, nativeImage,
       chooseDestination: async name => {
         const result = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('downloads'), name) });
         return result.canceled ? null : result.filePath;
@@ -416,13 +640,24 @@ async function showWorkspace() {
   installExternalLinks(win, { openExternal, clipboard, Menu, text: localText });
   win.webContents.on('will-attach-webview', (event, preferences, params) => {
     try {
+      if (params.src === 'about:blank') {
+        preferences.sandbox = true; preferences.nodeIntegration = false; preferences.contextIsolation = true;
+        preferences.preload = path.join(clientRoot, 'preload-vnc.cjs');
+        return;
+      }
       const url = new URL(params.src);
-      if (url.origin !== activeConfig.server || !['http:', 'https:'].includes(url.protocol)) { event.preventDefault(); return; }
+      const expected = serverOrigin(activeConfig.server);
+      if (!expected || url.origin !== expected || !['http:', 'https:'].includes(url.protocol)) {
+        console.warn('[webview] blocked', url.origin);
+        event.preventDefault();
+        return;
+      }
       preferences.sandbox = true; preferences.nodeIntegration = false; preferences.contextIsolation = true;
       preferences.preload = path.join(clientRoot, 'preload-vnc.cjs');
     } catch { event.preventDefault(); }
   });
   win.on('closed', () => {
+    ipcMain.removeListener('rokbot-local:modal-scrim', onModalScrim);
     localExec?.close(); localExec = null;
     for (const dispose of ports) dispose(); ports.clear();
     deepLinksReady = false;
@@ -453,10 +688,19 @@ async function showWorkspace() {
   }
 }
 
+function syncAccountRoleFromStatus(status) {
+  const nextRole = status?.role === 'admin' || status?.role === 'member' ? status.role : null;
+  if (!nextRole || !config || config.user?.role === nextRole) return;
+  config = { ...config, user: { ...(config.user ?? {}), role: nextRole } };
+  void store.saveAccount(config).catch(() => {});
+  reportConnection();
+}
+
 const modelBridge = createModelBridge({
   getGateway: () => gateway,
   getConnected: () => Boolean(transport && config && gateway),
   text: localText,
+  onLocalStatus: syncAccountRoleFromStatus,
 });
 
 ipcMain.on('rokbot-local:locale', event => { event.returnValue = trusted(event, mainWindow) || trusted(event, connectWindow) ? (clientSettings.language === 'system' ? app.getLocale() : clientSettings.language) : 'en'; });
@@ -469,6 +713,153 @@ ipcMain.handle('rokbot-local:status', async event => {
 ipcMain.handle('rokbot-local:local-status', event => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
   return modelBridge.getLocalStatus();
+});
+ipcMain.handle('rokbot-local:plugins-list', async event => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  return localExec ? localExec.getPlugins() : { platform: process.platform, enabled: true, computerBackendMode: 'auto', activeBackend: 'none', tools: [], plugins: [] };
+});
+ipcMain.handle('rokbot-local:plugin-toggle', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  return await localExec.togglePlugin(String(payload?.pluginId ?? ''), payload?.enabled === true);
+});
+ipcMain.handle('rokbot-local:plugin-config', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  return await localExec.updatePluginConfig(String(payload?.pluginId ?? ''), payload?.patch ?? {});
+});
+ipcMain.handle('rokbot-local:plugin-action', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  return await localExec.runPluginAction(
+    String(payload?.pluginId ?? ''),
+    String(payload?.actionId ?? ''),
+    { ...(payload?.payload ?? {}), openExternal: url => shell.openExternal(url) },
+  );
+});
+ipcMain.handle('rokbot-local:plugins-marketplace', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  const q = typeof payload?.q === 'string' ? payload.q : '';
+  const category = typeof payload?.category === 'string' ? payload.category : 'all';
+  if (gateway) {
+    try {
+      const qs = new URLSearchParams();
+      if (q) qs.set('q', q);
+      if (category) qs.set('category', category);
+      return await gateway.request(`/local/plugins/marketplace?${qs.toString()}`, undefined, AbortSignal.timeout(12000), 'GET');
+    } catch {}
+  }
+  const regCandidates = [
+    path.resolve(clientRoot, '../../plugins/registry/index.json'),
+    path.resolve(clientRoot, '../plugins/registry/index.json'),
+  ];
+  const regPath = regCandidates.find(p => existsSync(p));
+  if (!regPath) return { ok: true, items: [], categories: ['all', 'development', 'automation', 'productivity', 'utilities'], registries: [], errors: [] };
+  const raw = JSON.parse(await readFile(regPath, 'utf8'));
+  const installedIds = new Set((localExec ? localExec.getPlugins()?.plugins : []).map(p => p.id));
+  const ql = q.trim().toLowerCase();
+  const cl = category.trim().toLowerCase();
+  const items = (Array.isArray(raw?.plugins) ? raw.plugins : [])
+    .filter(e => (cl === 'all' || e.category === cl) && (!ql || `${e.id} ${e.name?.zh || ''} ${e.name?.en || ''} ${e.description?.zh || ''} ${e.description?.en || ''} ${(e.tags || []).join(' ')}`.toLowerCase().includes(ql)))
+    .map(e => {
+      const copy = { ...e };
+      delete copy.bundle;
+      return { ...copy, thirdParty: !e.builtin, installed: installedIds.has(e.id), installedOn: installedIds.has(e.id) && localExec ? [localExec.machineId] : [] };
+    });
+  return { ok: true, items, categories: ['all', 'development', 'automation', 'productivity', 'utilities'], registries: [{ id: 'official', name: 'RokBot Official Registry', url: 'builtin://index.json', builtin: true }], errors: [] };
+});
+ipcMain.handle('rokbot-local:plugin-install', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  const pluginId = typeof payload?.pluginId === 'string' ? payload.pluginId.trim() : '';
+  const registryUrl = typeof payload?.registryUrl === 'string' && payload.registryUrl.trim() ? payload.registryUrl.trim() : undefined;
+  const machineId = typeof payload?.machineId === 'string' && payload.machineId.trim() ? payload.machineId.trim() : (localExec?.machineId || undefined);
+  if (gateway && machineId && (!localExec || machineId !== localExec.machineId || !payload?.bundle)) {
+    try {
+      return await gateway.request('/local/plugins/marketplace/install', {
+        machineId,
+        pluginId,
+        ...(registryUrl ? { registryUrl } : {}),
+        ...(payload?.bundle ? { bundle: payload.bundle } : {}),
+      }, AbortSignal.timeout(20000), 'POST');
+    } catch (err) {
+      if (!localExec) throw err;
+    }
+  }
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  if (payload?.bundle?.manifest && Array.isArray(payload?.bundle?.files)) {
+    return await localExec.installPlugin({ manifest: payload.bundle.manifest, files: payload.bundle.files, source: 'inline' });
+  }
+  const modCandidates = [
+    path.resolve(clientRoot, '../../plugins/registry/marketplace.mjs'),
+    path.resolve(clientRoot, '../plugins/registry/marketplace.mjs'),
+  ];
+  const regCandidates = [
+    path.resolve(clientRoot, '../../plugins/registry/index.json'),
+    path.resolve(clientRoot, '../plugins/registry/index.json'),
+  ];
+  const exCandidates = [
+    path.resolve(clientRoot, '../../plugins/examples'),
+    path.resolve(clientRoot, '../plugins/examples'),
+  ];
+  const modPath = modCandidates.find(p => existsSync(p));
+  const regPath = regCandidates.find(p => existsSync(p));
+  if (!modPath || !regPath) throw new Error(localText('本地插件注册表未就绪', 'Local plugin registry unavailable'));
+  const { createMarketplaceManager } = await import(modPath);
+  const mgr = createMarketplaceManager({ builtinCatalogPath: regPath, examplesDir: exCandidates.find(p => existsSync(p)) || null });
+  const resolved = await mgr.resolveBundle({ pluginId, registryUrl });
+  return await localExec.installPlugin(resolved);
+});
+ipcMain.handle('rokbot-local:plugin-uninstall', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  const pluginId = typeof payload?.pluginId === 'string' ? payload.pluginId.trim() : '';
+  const machineId = typeof payload?.machineId === 'string' && payload.machineId.trim() ? payload.machineId.trim() : (localExec?.machineId || undefined);
+  if (gateway && machineId && (!localExec || machineId !== localExec.machineId)) {
+    return await gateway.request('/local/plugins/marketplace/uninstall', { machineId, pluginId }, AbortSignal.timeout(15000), 'POST');
+  }
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  return await localExec.uninstallPlugin(pluginId);
+});
+ipcMain.handle('rokbot-local:plugin-registries', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  if (!gateway) throw new Error(localText('尚未连接 Host。', 'Not connected to a Host.'));
+  const action = payload?.action || 'list';
+  if (action === 'add') {
+    return await gateway.request('/local/plugins/marketplace/registries', { url: payload?.url, name: payload?.name }, AbortSignal.timeout(10000), 'POST');
+  }
+  if (action === 'remove') {
+    return await gateway.request('/local/plugins/marketplace/registries/remove', { url: payload?.url }, AbortSignal.timeout(10000), 'POST');
+  }
+  return await gateway.request('/local/plugins/marketplace/registries', undefined, AbortSignal.timeout(10000), 'GET');
+});
+ipcMain.handle('rokbot-local:plugin-open-ui', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  return await openPluginWorkbench(payload?.pluginId || 'coding-agents', {
+    sessionId: payload?.sessionId ?? null,
+    machineId: payload?.machineId ?? null,
+  });
+});
+ipcMain.handle('rokbot-local:plugin-command', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  const pluginId = typeof payload?.pluginId === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(payload.pluginId.trim())
+    ? payload.pluginId.trim()
+    : 'coding-agents';
+  const command = typeof payload?.command === 'string' ? payload.command.trim() : '';
+  if (!command) throw new Error(localText('插件命令不能为空。', 'Plugin command is required.'));
+  const args = payload?.args && typeof payload.args === 'object' && !Array.isArray(payload.args) ? payload.args : {};
+  const machineId = typeof payload?.machineId === 'string' && payload.machineId.trim() ? payload.machineId.trim() : null;
+  if (localExec && (!machineId || machineId === localExec.machineId)) {
+    return await localExec.handlePluginCommand(pluginId, command, args);
+  }
+  if (!gateway || !machineId) {
+    throw new Error(localText('未指定或未连接目标设备。', 'Target machine is not connected.'));
+  }
+  const res = await gateway.request(
+    `/local/plugins/${encodeURIComponent(machineId)}/${encodeURIComponent(pluginId)}/command`,
+    { command, args },
+    AbortSignal.timeout(10000),
+    'POST',
+  );
+  return res?.result ?? res;
 });
 ipcMain.handle('rokbot-local:model-get', event => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
@@ -493,6 +884,10 @@ ipcMain.handle('rokbot-local:model-catalog', (event, payload) => {
 ipcMain.handle('rokbot-local:model-test', (event, payload) => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
   return modelBridge.testModelConfig(payload);
+});
+ipcMain.handle('rokbot-local:model-force-reload', (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  return modelBridge.forceReloadModel(payload);
 });
 ipcMain.handle('rokbot-local:suggestions-settings-get', event => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
@@ -535,6 +930,65 @@ ipcMain.handle('rokbot-local:suggestions-habits-clear', event => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
   return gateway.request('/local/suggestions/habits', null, AbortSignal.timeout(10000), 'DELETE');
 });
+ipcMain.handle('rokbot-local:tasks-overview', event => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  return gateway.request('/local/tasks/overview', null, AbortSignal.timeout(15000), 'GET');
+});
+ipcMain.handle('rokbot-local:tasks-get', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) return { ok: true, snapshot: null };
+  return gateway.request(`/local/tasks/${encodeURIComponent(agentId)}`, null, AbortSignal.timeout(15000), 'GET');
+});
+ipcMain.handle('rokbot-local:tasks-mutate', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) throw new Error('Invalid agentId');
+  return gateway.request(`/local/tasks/${encodeURIComponent(agentId)}/mutate`, payload?.payload ?? {}, AbortSignal.timeout(15000), 'POST');
+});
+ipcMain.handle('rokbot-local:tasks-nudge', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) throw new Error('Invalid agentId');
+  return gateway.request(`/local/tasks/${encodeURIComponent(agentId)}/nudge`, payload?.payload ?? {}, AbortSignal.timeout(90000), 'POST');
+});
+ipcMain.handle('rokbot-local:proactive-settings-get', event => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  return gateway.request('/local/proactive/settings', null, AbortSignal.timeout(15000), 'GET');
+});
+ipcMain.handle('rokbot-local:proactive-settings-put', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  return gateway.request('/local/proactive/settings', payload ?? {}, AbortSignal.timeout(15000), 'PUT');
+});
+ipcMain.handle('rokbot-local:proactive-history', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const params = new URLSearchParams();
+  if (payload?.agentId) params.set('agentId', String(payload.agentId));
+  if (payload?.limit) params.set('limit', String(payload.limit));
+  const qs = params.toString();
+  return gateway.request(`/local/proactive/history${qs ? `?${qs}` : ''}`, null, AbortSignal.timeout(15000), 'GET');
+});
+ipcMain.handle('rokbot-local:proactive-trigger', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) throw new Error('Invalid agentId');
+  return gateway.request(`/local/proactive/${encodeURIComponent(agentId)}/trigger`, payload?.payload ?? {}, AbortSignal.timeout(90000), 'POST');
+});
+ipcMain.handle('rokbot-local:context-inspect', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) return { ok: false, error: 'missing_agent_id' };
+  const params = new URLSearchParams();
+  params.set('includeItems', payload?.includeItems === false ? '0' : '1');
+  if (payload?.category) params.set('category', String(payload.category));
+  return gateway.request(`/local/context/${encodeURIComponent(agentId)}?${params.toString()}`, null, AbortSignal.timeout(20000), 'GET');
+});
+ipcMain.handle('rokbot-local:context-compact', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) throw new Error('Invalid agentId');
+  return gateway.request(`/local/context/${encodeURIComponent(agentId)}/compact`, { force: payload?.force !== false }, AbortSignal.timeout(300000), 'POST');
+});
 // Composer suggestions and inline completion. Each call carries a renderer request id so a newer
 // keystroke (rokbot-local:suggestions-cancel) aborts the Host request it replaces.
 const suggestionCalls = new Map();
@@ -559,6 +1013,18 @@ ipcMain.handle('rokbot-local:group-list-agents', async event => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
   const reply = await gateway.command('listAgents', {}, AbortSignal.timeout(15000));
   return Array.isArray(reply) ? reply : (Array.isArray(reply?.agents) ? reply.agents : []);
+});
+ipcMain.handle('rokbot-local:group-members-set', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const id = typeof payload?.id === 'string' ? payload.id.trim() : '';
+  if (!id || id.length > 128) throw new Error('Invalid Bot id');
+  const rawMembers = Array.isArray(payload?.memberAgentIds) ? payload.memberAgentIds : null;
+  if (!rawMembers) throw new Error('Invalid member list');
+  const memberAgentIds = [...new Set(rawMembers.map(item => (typeof item === 'string' ? item.trim() : '')).filter(Boolean))];
+  if (memberAgentIds.length < 1 || memberAgentIds.length > 6 || memberAgentIds.some(m => m.length > 128)) {
+    throw new Error('Invalid member list');
+  }
+  return gateway.command('setGroupMembers', { id, memberAgentIds }, AbortSignal.timeout(20000));
 });
 ipcMain.handle('rokbot-local:group-create', (event, payload) => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
@@ -586,6 +1052,10 @@ ipcMain.on('rokbot-local:open-agent', (event, id) => {
   if (!trimmed || trimmed.length > 128) return;
   openAgent(trimmed);
 });
+ipcMain.on('rokbot-local:open-settings', event => {
+  if (!trusted(event, mainWindow) || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('dune-rpc:main:e:open-settings', {});
+});
 ipcMain.handle('rokbot-local:bot-profile-get', (event, payload) => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
   const id = typeof payload?.id === 'string' ? payload.id.trim() : '';
@@ -604,6 +1074,33 @@ ipcMain.handle('rokbot-local:bot-notify-set', (event, payload) => {
   if (!id || id.length > 128) throw new Error('Invalid Bot id');
   return gateway.command('setAgentNotifyOnUpdates', { id, isEnabled: Boolean(payload?.isEnabled) }, AbortSignal.timeout(15000));
 });
+ipcMain.handle('rokbot-local:list-messages', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = typeof payload?.agentId === 'string' ? payload.agentId.trim() : '';
+  if (!agentId || agentId.length > 128) throw new Error('Invalid Bot id');
+  const rawLimit = Number(payload?.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 200;
+  return gateway.request('/local/messages/list', { agentId, limit }, AbortSignal.timeout(20000), 'POST');
+});
+ipcMain.handle('rokbot-local:delete-messages', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = typeof payload?.agentId === 'string' ? payload.agentId.trim() : '';
+  if (!agentId || agentId.length > 128) throw new Error('Invalid Bot id');
+  if (!Array.isArray(payload?.ids)) throw new Error('Invalid message ids');
+  const seen = new Set();
+  const ids = [];
+  for (const item of payload.ids) {
+    if (typeof item !== 'string') throw new Error('Invalid message id');
+    const id = item.trim();
+    if (!id || id.length > 256) throw new Error('Invalid message id');
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  if (ids.length < 1 || ids.length > 200) throw new Error('Select 1 to 200 messages');
+  return gateway.request('/local/messages/delete', { agentId, ids }, AbortSignal.timeout(30000), 'POST');
+});
 ipcMain.handle('rokbot-local:download-attachments-zip', async (event, payload) => {
   if (!trusted(event, mainWindow) || !methodCall) throw new Error('Unexpected renderer');
   return methodCall('downloadAttachmentsZip', payload);
@@ -612,10 +1109,40 @@ ipcMain.handle('rokbot-local:voice-credential', async (event, agentId) => {
   if (!trusted(event, mainWindow) || !config || !gateway) throw new Error('Unexpected renderer');
   try {
     if (clientSettings.realtimeVoice !== true) throw new Error(localText('请启用实时语音。', 'Enable realtime voice.'));
-    return { ok: true, credential: await mintVoiceCredential({ request: gateway.request, server: config.server }, agentId) };
+    const voice = voiceCallSettings.requestVoice(voiceCallSettings.readPreference(clientSettings.voiceCall, agentId));
+    const credential = await mintVoiceCredential({ request: gateway.request, server: config.server }, agentId, voice);
+    voiceCallAgentId = agentId;
+    return { ok: true, credential };
   }
   // 1.1.0 reads a missing usage refusal as a usage limit; this failure is never one.
   catch (error) { return { ok: false, fault: { reason: 'unavailable' }, usageRefusal: null, detail: error.message }; }
+});
+// The gear in the call bar (voice-call-settings.cjs): the Bot of the latest call, the Host's
+// choices and this client's saved choice; a change is kept per Bot and sent to the active call.
+ipcMain.handle('rokbot-local:voice-call-settings', async event => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const options = await gateway.request('/local/voice/options', null, AbortSignal.timeout(10_000), 'GET');
+  return { agentId: voiceCallAgentId, options, preference: voiceCallSettings.readPreference(clientSettings.voiceCall, voiceCallAgentId) };
+});
+ipcMain.handle('rokbot-local:voice-call-preference', async (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway || !methodCall) throw new Error('Unexpected renderer');
+  const agentId = payload?.agentId;
+  const preference = await methodCall('setVoiceCallPreference', { agentId, voice: payload?.voice });
+  const result = await gateway.request('/local/voice/preference', { agentId, voice: voiceCallSettings.requestVoice(preference) ?? {} },
+    AbortSignal.timeout(10_000), 'PUT').catch(() => ({ applied: false }));
+  return { applied: result?.applied === true, preference };
+});
+ipcMain.handle('rokbot-local:voice-call-replay', async (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = typeof payload?.agentId === 'string' && payload.agentId.trim() ? payload.agentId.trim() : voiceCallAgentId;
+  if (!agentId) throw new Error(localText('无法识别当前 Bot。', 'Unable to identify the current Bot.'));
+  const voice = voiceCallSettings.requestVoice(voiceCallSettings.readPreference(clientSettings.voiceCall, agentId));
+  return gateway.request('/local/voice/replay', {
+    agentId,
+    speaker: payload?.speaker,
+    text: payload?.text,
+    ...(voice ? { voice } : {}),
+  }, AbortSignal.timeout(60_000), 'POST');
 });
 ipcMain.handle('rokbot-local:voice-preference', async (event, enabled) => {
   if (!trusted(event, mainWindow) || !methodCall) throw new Error('Unexpected renderer');
@@ -624,27 +1151,95 @@ ipcMain.handle('rokbot-local:voice-preference', async (event, enabled) => {
 ipcMain.handle('rokbot-local:pair', async (event, args) => {
   requireConnection(event);
   try {
-    const saved = config, editing = args.edit === true, tunneled = args.tailcat === true, mode = args.mode === 'password' ? 'password' : 'code';
-    if (editing && !savedConnectionMatches(saved, args.server, tunneled))
-      throw new Error(localText('更改 Host 地址需要新的配对码。', 'Enter a new pairing code to change the Host address.'));
+    const saved = config, editing = args.edit === true;
+    const explicitTailcat = isTailcatAddress(args.server);
+    const preferTailcat = explicitTailcat || args.tailcat !== false;
+    const mode = args.mode === 'password' ? 'password' : 'code';
+    if (editing && !savedConnectionMatches(saved, args.server, preferTailcat))
+      throw new Error(localText('更改 Host 地址需要重新登录或配对。', 'Sign in or enter a new pairing code to change the Host address.'));
     // Check the keychain before consuming a one-use pairing Key.
     if (!safeStorage.isEncryptionAvailable()) throw new Error(credentialUnavailableText());
-    const reuse = editing && tunneled && transport?.tunnel?.status.state === 'ready';
-    const nextTransport = reuse ? transport : await openTransport(args.server, tunneled,
-      { binary: transportBinary, identity: editing && tunneled ? saved.networkIdentity : undefined });
+    const existingAccounts = editing ? [] : await store.listAccounts();
+    const requestedUser = typeof args.username === 'string' ? args.username.trim().toLowerCase() : '';
+    const targetPublicServer = explicitTailcat ? '' : normalizeServer(args.server);
+    const matchingExisting = (!editing && requestedUser)
+      ? existingAccounts.find(acc =>
+          acc?.clientDeviceId
+          && typeof acc?.user?.username === 'string'
+          && acc.user.username.trim().toLowerCase() === requestedUser
+          && (explicitTailcat ? acc.tailcat === true : acc.server === targetPublicServer))
+      : null;
+    const reuseClientDeviceId = matchingExisting?.clientDeviceId ?? '';
+    const keepPrevious = !editing && (args.keepPrevious === true || existingAccounts.length > 0);
+    let nextTransport;
     let next;
-    try {
+    let reuse = false;
+    if (explicitTailcat) {
+      reuse = editing && saved?.tailcat === true && transport?.tunnel?.status.state === 'ready';
+      nextTransport = reuse ? transport : await openTransport(args.server, true,
+        { binary: transportBinary, identity: editing ? saved.networkIdentity : undefined });
+      try {
+        if (editing) {
+          if (config !== saved) throw new Error(localText('连接已更改，请重试。', 'Connection changed. Try again.'));
+          await verifyDevice(nextTransport.server, saved);
+          if (config !== saved) throw new Error(localText('连接已更改，请重试。', 'Connection changed. Try again.'));
+          next = { ...saved, ...nextTransport, preferTailcat: true };
+        } else next = {
+          ...await pair(
+            nextTransport.server,
+            mode === 'password' ? (args.password ?? args.key) : args.key,
+            fetch,
+            {
+              tunneled: true,
+              mode,
+              username: typeof args.username === 'string' ? args.username : '',
+              keepPrevious,
+              clientDeviceId: reuseClientDeviceId,
+            },
+          ),
+          ...nextTransport,
+          preferTailcat: true,
+        };
+        await store.saveAccount(next);
+      } catch (error) { if (!reuse) await nextTransport.close(); throw error; }
+    } else {
+      const publicServer = targetPublicServer;
+      let creds;
       if (editing) {
         if (config !== saved) throw new Error(localText('连接已更改，请重试。', 'Connection changed. Try again.'));
-        await verifyDevice(nextTransport.server, saved);
+        await verifyDevice(publicServer, saved);
         if (config !== saved) throw new Error(localText('连接已更改，请重试。', 'Connection changed. Try again.'));
-        next = { ...saved, ...nextTransport };
-      } else next = { ...await pair(nextTransport.server, mode === 'password' ? (args.password ?? args.key) : args.key, fetch, { tunneled: nextTransport.tailcat, mode }), ...nextTransport };
-      await store.save(next);
-    } catch (error) { if (!reuse) await nextTransport.close(); throw error; }
+        creds = saved;
+      } else {
+        creds = await pair(
+          publicServer,
+          mode === 'password' ? (args.password ?? args.key) : args.key,
+          fetch,
+          {
+            tunneled: false,
+            mode,
+            username: typeof args.username === 'string' ? args.username : '',
+            keepPrevious,
+            clientDeviceId: reuseClientDeviceId,
+          },
+        );
+      }
+      nextTransport = await resolveTransportWithFallback({
+        address: publicServer,
+        tryTailcat: preferTailcat,
+        tailcatLink: creds.tailcatLink ?? '',
+        token: creds.token,
+        identity: editing ? saved?.networkIdentity : undefined,
+        binary: transportBinary,
+      });
+      try {
+        next = { ...creds, ...nextTransport, publicServer, preferTailcat };
+        await store.saveAccount(next);
+      } catch (error) { await nextTransport.close(); throw error; }
+    }
     disposeWorkspace(); if (!reuse) await transport?.close(); transport = nextTransport; config = next; connectionError = '';
     setTimeout(() => { if (config === next && !quitting) void showWorkspace(); }, 200);
-    return { ok: true };
+    return { ok: true, tailcat: next.tailcat === true, fallbackUsed: nextTransport.fallbackUsed === true };
   } catch (error) { return { ok: false, error: error.message }; }
 });
 ipcMain.handle('rokbot-local:disconnect', async event => {
@@ -652,7 +1247,81 @@ ipcMain.handle('rokbot-local:disconnect', async event => {
   stopConnection(); await transport?.close(); transport = null; reportConnection(); updateMenu();
   return { ok: true };
 });
-ipcMain.on('rokbot-local:open-management', event => { if (trusted(event, mainWindow) && config) void shell.openExternal(`${config.server}/admin`); });
+ipcMain.handle('rokbot-local:accounts-list', async event => {
+  requireConnection(event);
+  return { ok: true, accounts: await store.listAccounts(), activeDeviceId: config?.deviceId ?? null };
+});
+ipcMain.handle('rokbot-local:accounts-switch', async (event, payload) => {
+  requireConnection(event);
+  const accountId = typeof payload?.accountId === 'string' ? payload.accountId.trim() : '';
+  if (!accountId) return { ok: false, error: localText('请选择要切换的账号。', 'Select an account to switch to.') };
+  try {
+    const saved = await store.loadAccount(accountId);
+    let nextTransport = saved.publicServer
+      ? await resolveTransportWithFallback({
+          address: saved.publicServer,
+          tryTailcat: saved.preferTailcat !== false,
+          tailcatLink: saved.tailcat ? saved.address : '',
+          token: saved.token,
+          identity: saved.networkIdentity,
+          binary: transportBinary,
+        })
+      : await openTransport(saved.address ?? saved.server, saved.tailcat, { identity: saved.networkIdentity, binary: transportBinary });
+    try {
+      await verifyDevice(nextTransport.server, saved);
+    } catch (error) {
+      const authRejected = error?.statusCode === 401 || error?.statusCode === 403;
+      if (!authRejected && nextTransport.tailcat === true && saved.publicServer) {
+        await nextTransport.close();
+        nextTransport = await openTransport(saved.publicServer, false, { binary: transportBinary });
+        try {
+          await verifyDevice(nextTransport.server, saved);
+        } catch (fallbackError) {
+          await nextTransport.close();
+          throw fallbackError;
+        }
+      } else {
+        await nextTransport.close();
+        throw error;
+      }
+    }
+    await store.switchAccount(accountId);
+    const next = { ...saved, ...nextTransport };
+    disposeWorkspace();
+    await transport?.close();
+    transport = nextTransport;
+    config = next;
+    connectionError = '';
+    reportConnection();
+    updateMenu();
+    setTimeout(() => { if (config === next && !quitting) void showWorkspace(); }, 200);
+    return { ok: true, accountId };
+  } catch (error) {
+    return { ok: false, error: error?.message || localText('切换账号失败，请重新登录。', 'Could not switch account. Sign in again.') };
+  }
+});
+ipcMain.handle('rokbot-local:accounts-remove', async (event, payload) => {
+  requireConnection(event);
+  const accountId = typeof payload?.accountId === 'string' ? payload.accountId.trim() : '';
+  if (!accountId) return { ok: false, error: localText('账号 ID 无效。', 'Invalid account id.') };
+  const result = await store.removeAccount(accountId);
+  if (result.wasActive) {
+    config = null; connectionError = '';
+    stopConnection(); await transport?.close(); transport = null; reportConnection(); updateMenu();
+  }
+  return { ok: true, ...result };
+});
+ipcMain.handle('rokbot-local:change-password', async (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const currentPassword = typeof payload?.currentPassword === 'string' ? payload.currentPassword : '';
+  const newPassword = typeof payload?.newPassword === 'string' ? payload.newPassword : '';
+  return gateway.request('/local/account/password', { currentPassword, newPassword }, AbortSignal.timeout(15000), 'POST');
+});
+ipcMain.on('rokbot-local:open-management', event => {
+  if (!trusted(event, mainWindow) || !config) return;
+  if (config.user?.role === 'member') return;
+  void shell.openExternal(`${config.server}/admin`);
+});
 ipcMain.handle('rokbot-local:update-profile', async (event, args) => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
   if (typeof args?.id !== 'string' || !args.profile || Object.entries(args.profile).some(([key, value]) => !['title', 'description'].includes(key) || typeof value !== 'string')) throw new Error('Invalid Bot profile');
@@ -669,7 +1338,8 @@ ipcMain.handle('sand:coordinator-port-request', event => {
   const { port1, port2 } = new MessageChannelMain();
   const dispose = gateway.attach(port1); ports.add(dispose);
   port1.on('close', () => ports.delete(dispose));
-  event.sender.postMessage('sand:coordinator-port', null, [port2]);
+  // Account-scoped renderer commands require the port to match the signed-in workspace.
+  event.sender.postMessage('sand:coordinator-port', { accountSlot: auth.authId }, [port2]);
 });
 
 // Canvas frames load from sand-canvas:// (admitted by the renderer's frame-src); a standard,
@@ -685,10 +1355,12 @@ if (registerIntegration && (!isWindows || !app.getApplicationNameForProtocol('ro
 // is restricted to the current Host; credentials stay in this main process.
 const restrict = target => target.webRequest.onBeforeRequest((details, callback) => {
   try {
+    if (details.url === 'about:blank') { callback({ cancel: false }); return; }
     const url = new URL(details.url);
     const isAsset = ['file:', 'data:', 'blob:', 'devtools:', `${CANVAS_SCHEME}:`].includes(url.protocol);
     const hostOrigin = ['ws:', 'wss:'].includes(url.protocol) ? url.origin.replace(/^ws/, 'http') : url.origin;
-    callback({ cancel: !(isAsset || (config && hostOrigin === config.server)) });
+    const expected = serverOrigin(config?.server);
+    callback({ cancel: !(isAsset || (expected && hostOrigin === expected)) });
   } catch { callback({ cancel: true }); }
 });
 restrict(session.defaultSession); app.on('session-created', restrict);
@@ -708,13 +1380,17 @@ for (const method of names) ipcMain.handle(`dune-rpc:main:m:${method}`, async (e
       return { ok: true, value: null };
     }
     return { ok: true, value: await methodCall(method, args) };
-  } catch (error) { return { ok: false, failure: { code: 'edge/handler-failed', detail: error.message } }; }
+  } catch (error) {
+    // A method that knows why it cannot run names its own failure (the renderer treats
+    // `edge/handler-failed` as "still checking" and retries forever); anything else stays generic.
+    return { ok: false, failure: localFailureFor(error) ?? { code: 'edge/handler-failed', detail: error.message } };
+  }
 });
 ipcMain.handle('dune-rpc:main:probe', (event, method) => probeLocalMethod(trusted(event, mainWindow), names, methodCall, method));
 updateMenu();
 app.on('activate', () => {
   if (starting) return;
-  if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+  if (mainWindow && !mainWindow.isDestroyed()) bringToFront(mainWindow);
   else if (!connectWindow) void (transport && config ? showWorkspace() : showConnection());
 });
 if (isWindows) {

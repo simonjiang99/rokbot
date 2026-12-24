@@ -9,7 +9,7 @@ import { readFile, writeFile, mkdir, mkdtemp, rm, stat, lstat, cp, rmdir } from 
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { applyReleaseRecipes } from '../../../mac/patchers/desktop/release-recipes.mjs';
@@ -80,11 +80,11 @@ const temporary = await mkdtemp(path.join(os.tmpdir(), 'rokbot-windows-patch-'))
 let stage, createdRoot;
 async function build() {
   const explicitSource = arg('--source');
-  const { directory, supported } = await selectWindowsRelease({ source: explicitSource, version: arg('--version') });
+  const { directory, supported, recipesDir } = await selectWindowsRelease({ source: explicitSource, version: arg('--version') });
   const appVersion = resolveAppVersion(requestedAppVersion, supported.version);
-  const portableZip = path.join(outputRoot, `RokBotLocal-${appVersion}-x64-portable.zip`);
-  const setupExe = path.join(outputRoot, `RokBotLocal-${appVersion}-x64-Setup.exe`);
-  const manifestPath = path.join(outputRoot, `RokBotLocal-${appVersion}-x64.patch.json`);
+  const portableZip = path.join(outputRoot, `RokBot-${appVersion}-x64-portable.zip`);
+  const setupExe = path.join(outputRoot, `RokBot-${appVersion}-x64-Setup.exe`);
+  const manifestPath = path.join(outputRoot, `RokBot-${appVersion}-x64.patch.json`);
   const source = await acquireDesktopSource({ source: explicitSource, cacheDirectory: path.join(windowsRoot, '.cache'), supported,
     onDownload: ({ version }) => console.error(`正在下载 Grok Bot ${version} Windows x64…`) });
   const app = await withInstallerDiagnostic(unpackOriginal(source, temporary, supported), explicitSource && source, supported, releases);
@@ -100,16 +100,21 @@ async function build() {
   const unpacked = path.join(temporary, 'app');
   asar.extractAll(originalAsar, unpacked);
   const originalUnpacked = new Set(unpackedFiles(asar.getRawHeader(originalAsar).header));
-  const notificationPolicy = await extractNotificationPolicy(unpacked, directory);
+  const notificationPolicy = await extractNotificationPolicy(unpacked, directory)
+    .catch(error => {
+      // A release that ships no decider (or renames it) gets the empty policy instead.
+      console.warn(`[notification-policy] ${error.message}`);
+      return null;
+    });
   const pkgPath = path.join(unpacked, 'package.json');
   const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
   if (pkg.version !== supported.version) throw new Error('ASAR 包版本不一致。');
   if (sha(asar.getRawHeader(originalAsar).headerString) !== supported.asarHeaderSha256) throw new Error('ASAR header fingerprint mismatch');
   const patchStarted = performance.now();
-  await applyReleaseRecipes(unpacked, path.join(directory, 'recipes'));
+  if (recipesDir) await applyReleaseRecipes(unpacked, recipesDir);
   await patchDesktopUpdateSettingsUi(unpacked);
   const patchSeconds = Number(((performance.now() - patchStarted) / 1000).toFixed(3));
-  console.log(JSON.stringify({ verified: true, recipesVerified: true, version: supported.version, appVersion, recommended: supported.version === releases[0],
+  console.log(JSON.stringify({ verified: true, recipesVerified: Boolean(recipesDir), version: supported.version, appVersion, recommended: supported.version === releases[0],
     architecture: supported.architecture, asarSha256 }));
   if (args.includes('--verify-only')) return;
   await checkOutputLocation(source, outputRoot, targets);
@@ -126,9 +131,16 @@ async function build() {
   await writeFile(pkgPath, JSON.stringify(pkg, null, 2));
   const clients = path.join(repo, 'mac/clients');
   await cp(path.join(clients, 'desktop'), path.join(unpacked, 'local-client'), { recursive: true,
-    filter: filename => path.basename(filename) !== 'notification-policy.mjs' });
-  await writeFile(path.join(unpacked, 'local-client/notification-policy.mjs'), notificationPolicy);
+    filter: filename => !['notification-policy.mjs', 'notification-decider.mjs'].includes(path.basename(filename)) });
+  await writeFile(path.join(unpacked, 'local-client/notification-policy.mjs'),
+    notificationPolicy ?? await readFile(path.join(clients, 'desktop/notification-decider.mjs')));
   await cp(path.join(clients, 'shared'), path.join(unpacked, 'shared'), { recursive: true });
+  for (const sub of ['sdk', 'registry', 'examples']) {
+    const srcSub = path.join(repo, 'plugins', sub);
+    if (existsSync(srcSub)) {
+      await cp(srcSub, path.join(unpacked, 'plugins', sub), { recursive: true });
+    }
+  }
   const { icoPath, iconPngPath, rendererIconPngPath } = resolveRokBotWindowsLogoPaths(repo);
   await stageLocalClientWindowsIcons({ unpackedDir: unpacked, icoPath, iconPngPath, rendererIconPngPath });
 

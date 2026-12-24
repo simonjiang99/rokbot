@@ -5,10 +5,14 @@ import { ModelRequestError } from './model-common.mjs';
 import { isInputTokenLimitError, parseContextLimitDetailsFromError } from './model-errors.mjs';
 import { clampSupportedEffort, summaryThresholdFor } from './model-policy.mjs';
 import { contextEntryKey, persistObservedCeiling, readContextCacheSync, resolveEffectiveContext, resolveEffectiveEfforts } from './model-context-cache.mjs';
+import { ContextCacheTracker, estimateMessagesSize, messageDigest, rebuildPaysOff } from './context-cache-tracker.mjs';
+import { pruneHistoricalToolResults } from './context-pruning.mjs';
 import { optimizeMessageImages } from './image-context.mjs';
 import { chatEndpoint, chatTurn, convertChatMessages, convertChatTools } from './openai-chat.mjs';
 import { responsesEndpoint, responsesTurn } from './openai-responses.mjs';
 import { anthropicEndpoint, anthropicTurn } from './anthropic-messages.mjs';
+import { emitActiveVoiceCallDelta } from './local-voice-call.mjs';
+import { buildSessionContextSnapshot } from './context-inspector.mjs';
 
 export const OBSERVED_CEILING_TTL_MS = 6 * 60 * 60 * 1000;
 export const MAX_OBSERVED_CEILINGS = 256;
@@ -16,6 +20,37 @@ const DEFAULT_OBSERVED_CEILINGS = new Map();
 
 export function clearObservedContextCeilings() {
   DEFAULT_OBSERVED_CEILINGS.clear();
+}
+
+// Routes that answered a rate limit or overload with Retry-After, by candidateKey: the time
+// until which later turns of this Host try their other routes first. Shared like the observed
+// ceilings, because every turn opens its own session.
+export const MAX_ROUTE_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_ROUTE_COOLDOWNS = 256;
+const DEFAULT_ROUTE_COOLDOWNS = new Map();
+const DEFAULT_CONTEXT_CACHE_TRACKER = new ContextCacheTracker();
+
+export function clearRouteCooldowns() {
+  DEFAULT_ROUTE_COOLDOWNS.clear();
+}
+
+export function clearContextCacheTracker() {
+  DEFAULT_CONTEXT_CACHE_TRACKER.clear();
+}
+
+/** How long the provider asked callers of this route to wait, or 0 when it did not say. */
+function cooldownMs(error) {
+  const busy = error?.status === 429 || error?.status === 503 || error?.status === 529 || error?.code === 'overloaded_error';
+  const wait = error?.retryAfterMs;
+  return busy && Number.isFinite(wait) && wait > 0 ? Math.min(wait, MAX_ROUTE_COOLDOWN_MS) : 0;
+}
+
+function coolDown(cooldowns, key, ms, now = Date.now()) {
+  if (!cooldowns.has(key) && cooldowns.size >= MAX_ROUTE_COOLDOWNS) {
+    for (const [entryKey, until] of cooldowns) if (until <= now) cooldowns.delete(entryKey);
+    while (cooldowns.size >= MAX_ROUTE_COOLDOWNS) cooldowns.delete(cooldowns.keys().next().value);
+  }
+  cooldowns.set(key, Math.max(cooldowns.get(key) ?? 0, now + ms));
 }
 
 function readCacheOnce(contextCachePath) {
@@ -138,6 +173,8 @@ const FORMATS = {
   'openai-responses': { endpoint: responsesEndpoint, turn: responsesTurn },
   anthropic: { endpoint: baseUrl => anthropicEndpoint(baseUrl), turn: anthropicTurn },
 };
+// Stream parts the user never sees. Every other part (text, tool calls) is visible output.
+const HIDDEN_PARTS = new Set(['reasoning', 'reasoning-signature', 'redacted-reasoning']);
 
 function deferred() {
   let resolve, reject;
@@ -236,7 +273,8 @@ function compactionCapabilities({ contextWindowTokens, summaryThresholdTokens })
 /** Usage arrives normalized to OpenAI Chat fields from every format. */
 function usageValues(raw = {}, contextWindowTokens = 0) {
   const count = value => Number.isFinite(value) && value >= 0 ? value : 0;
-  const inputTokens = count(raw.prompt_tokens), outputTokens = count(raw.completion_tokens);
+  const rawInputTokens = count(raw.prompt_tokens), outputTokens = count(raw.completion_tokens);
+  const cacheReadTokens = count(raw.prompt_cache_hit_tokens ?? raw.prompt_tokens_details?.cached_tokens);
   const cacheCreationBreakdown = count(raw.cache_creation?.ephemeral_5m_input_tokens)
     + count(raw.cache_creation?.ephemeral_1h_input_tokens);
   const cacheWriteTokens = Math.max(
@@ -244,20 +282,24 @@ function usageValues(raw = {}, contextWindowTokens = 0) {
       ?? raw.prompt_tokens_details?.cache_write_tokens ?? raw.input_tokens_details?.cache_write_tokens),
     cacheCreationBreakdown,
   );
+  // Some OpenAI-compatible gateways report uncached-only prompt_tokens alongside a larger
+  // cached token count; normalize back to total prompt tokens so compaction thresholds see the real context size.
+  const inputTokens = cacheReadTokens > rawInputTokens
+    ? rawInputTokens + cacheReadTokens + cacheWriteTokens
+    : rawInputTokens;
+  const totalTokens = Math.max(count(raw.total_tokens ?? inputTokens + outputTokens), inputTokens + outputTokens);
   return {
-    usage: { promptTokens: inputTokens, completionTokens: outputTokens,
-      totalTokens: count(raw.total_tokens ?? inputTokens + outputTokens) },
-    extendedUsage: { inputTokens, outputTokens,
-      cacheReadTokens: count(raw.prompt_cache_hit_tokens ?? raw.prompt_tokens_details?.cached_tokens),
-      cacheWriteTokens, maxTokens: count(contextWindowTokens) },
+    usage: { promptTokens: inputTokens, completionTokens: outputTokens, totalTokens },
+    extendedUsage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, maxTokens: count(contextWindowTokens) },
   };
 }
 
 export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFormat = 'openai', policy,
   fetchImpl = globalThis.fetch, headers = {}, requestOptions = {}, contextWindowTokens = 0,
   summaryThresholdTokens = 0, contextMode, effortsMode, mapError = error => error, onUsage = async () => {}, selectRequest,
-  onFallback = async () => {}, idleTimeoutMs = 300_000, profileId, providerId, effort, efforts, imageContext,
-  observedCeilings = DEFAULT_OBSERVED_CEILINGS, contextCachePath } = {}) {
+  onFallback = async () => {}, onContextSnapshot = null, idleTimeoutMs = 300_000, profileId, providerId, effort, efforts, imageContext, contextPruning,
+  observedCeilings = DEFAULT_OBSERVED_CEILINGS, routeCooldowns = DEFAULT_ROUTE_COOLDOWNS,
+  contextCacheTracker = DEFAULT_CONTEXT_CACHE_TRACKER, contextCachePath, voiceStreamEnabled = true } = {}) {
   if (typeof model !== 'string' || !model.trim() || model !== model.trim() || model.length > 256 || /[\r\n\0]/.test(model)) {
     throw new TypeError('model must be an explicitly selected, nonempty model ID');
   }
@@ -286,17 +328,25 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
   let selectedContext = { contextWindowTokens, summaryThresholdTokens };
   let earlyCompaction;
   let lastContextObservation;
+  let lastContextSnapshot;
+  let contextSnapshotObserver = typeof onContextSnapshot === 'function' ? onContextSnapshot : null;
+  const emitContextSnapshot = snapshot => {
+    lastContextSnapshot = snapshot;
+    try { contextSnapshotObserver?.(snapshot); } catch { /* Observers do not control model execution. */ }
+  };
 
   class Executor {
     constructor(initialMessages, trackModel) {
       this.messages = initialMessages ? [...(Array.isArray(initialMessages) ? initialMessages : [initialMessages])] : [];
       this.trackModel = trackModel;
+      this.sentState = null;
     }
     appendMessages(value) { this.messages.push(...(Array.isArray(value) ? value : [value])); return this; }
     getState() { return [...this.messages]; }
     getMessages() { return [...this.messages]; }
-    clearMessages() { this.messages = []; }
+    clearMessages() { this.messages = []; this.sentState = null; }
     stream(ctx, invocationId, tools, options = {}) {
+      const executor = this;
       const slots = Object.fromEntries(['response', 'usage', 'extendedUsage', 'providerMetadata', 'invocationId'].map(key => [key, deferred()]));
       const controller = new AbortController();
       const signal = ctx?.signal;
@@ -313,13 +363,20 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
         let notified = false;
         let recordedUsage, reportedModel = model, reportedId, selectedEffort, reportedCandidate;
         let usageWrite, usagePending = false;
-        // The open attempt: its start (for durationMs) until its usage is taken with a status.
-        let attemptStartedAt;
+        // The open attempt: its start (for durationMs), first token (ttftMs), and stream end (generationMs).
+        let attemptStartedAt, firstTokenAt, streamFinishedAt, tokenChunkCount = 0;
         const attemptUsages = [];
         const snapshotUsage = (status, error) => {
           if (attemptStartedAt === undefined) return;
-          const durationMs = Date.now() - attemptStartedAt;
+          const endAt = status === 'ok' && streamFinishedAt !== undefined ? streamFinishedAt : Date.now();
+          const durationMs = Math.max(0, endAt - attemptStartedAt);
+          const ttftMs = firstTokenAt !== undefined ? Math.max(0, firstTokenAt - attemptStartedAt) : undefined;
+          const rawGenMs = firstTokenAt !== undefined ? Math.max(0, endAt - firstTokenAt) : undefined;
+          const generationMs = status === 'ok' && tokenChunkCount >= 2 && rawGenMs >= 5 ? rawGenMs : undefined;
           attemptStartedAt = undefined;
+          firstTokenAt = undefined;
+          streamFinishedAt = undefined;
+          tokenChunkCount = 0;
           // A finished attempt without usage (a provider that reports none) is not a request to count.
           if (!recordedUsage && status === 'ok') return;
           attemptUsages.push({
@@ -329,7 +386,10 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
             effort: selectedEffort,
             profileId: reportedCandidate?.profileId,
             providerId: reportedCandidate?.providerId,
-            durationMs, status,
+            durationMs,
+            ...(ttftMs !== undefined ? { ttftMs } : {}),
+            ...(generationMs !== undefined ? { generationMs } : {}),
+            status,
             ...(status === 'error' ? { error: usageErrorCode(error) } : {}),
           });
           recordedUsage = undefined;
@@ -364,15 +424,83 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
           const configured = [requested,
             ...((selected?.fallbacks ?? []).map(candidate => requestCandidate(candidate, defaults)))];
           const preferredIndex = preferredKey ? configured.findIndex(candidate => candidateKey(candidate) === preferredKey) : -1;
-          const ordered = preferredIndex > 0
+          const preferred = preferredIndex > 0
             ? [configured[preferredIndex], ...configured.filter((_, index) => index !== preferredIndex)]
             : configured;
+          // Routes still cooling down go last, so a turn does not pay for a request the provider
+          // already declined; when every route is cooling the order stays.
+          const now = Date.now(), cooling = candidate => (routeCooldowns.get(candidateKey(candidate)) ?? 0) > now;
+          const ready = preferred.filter(candidate => !cooling(candidate));
+          const ordered = ready.length && ready.length < preferred.length ? [...ready, ...preferred.filter(cooling)] : preferred;
+          if (ordered[0] !== preferred[0]) {
+            try {
+              await onFallback({ from: publicCandidate(preferred[0]), to: publicCandidate(ordered[0]), attempt: 0, reason: 'cooldown' });
+            } catch (logError) {
+              console.warn(`[model-session] Unable to record model fallback: ${logError.code ?? logError.name}`);
+            }
+            controller.signal.throwIfAborted();
+          }
           const primary = ordered[0];
           let candidates = ordered;
           const initialCache = readCacheOnce(contextCachePath);
           let requestContext = resolveCandidateContext(primary, observedCeilings, initialCache, { maxTokens: options.maxTokens });
           if (trackModel) { selectedContext = requestContext; earlyCompaction = undefined; lastContextObservation = undefined; }
-          const requestMessages = await optimizeMessageImages(messages, { ...imageContext, signal: controller.signal });
+          const freshPruned = pruneHistoricalToolResults(messages, contextPruning);
+          const freshMessages = await optimizeMessageImages(freshPruned, { ...imageContext, signal: controller.signal });
+          const sourceHashes = messages.map(messageDigest);
+          const prevSent = executor.sentState;
+          let requestMessages = freshMessages;
+          let nextSentState;
+          const strictPrefix = Boolean(
+            prevSent &&
+            prevSent.sourceHashes.length <= sourceHashes.length &&
+            prevSent.sourceHashes.every((hash, idx) => hash === sourceHashes[idx]),
+          );
+          if (strictPrefix) {
+            const tail = messages.slice(prevSent.sourceHashes.length);
+            const compressedTail = tail.length
+              ? await optimizeMessageImages(tail, { ...imageContext, prune: false, signal: controller.signal })
+              : [];
+            const appended = [...prevSent.messages, ...compressedTail];
+            const keptSize = estimateMessagesSize(appended);
+            const freshSize = estimateMessagesSize(freshMessages);
+            const windowLimit = requestContext.contextWindowTokens > 0 ? requestContext.contextWindowTokens : Infinity;
+            const overTokens = keptSize.tokens > windowLimit && freshSize.tokens <= windowLimit;
+            if (!overTokens && !rebuildPaysOff(keptSize, freshSize, prevSent.rebuiltTokens, prevSent.appends)) {
+              requestMessages = appended;
+              nextSentState = {
+                sourceHashes,
+                messages: appended,
+                rebuiltTokens: prevSent.rebuiltTokens,
+                appends: prevSent.appends + 1,
+              };
+            } else {
+              nextSentState = {
+                sourceHashes,
+                messages: freshMessages,
+                rebuiltTokens: freshSize.tokens,
+                appends: 0,
+              };
+            }
+          } else {
+            nextSentState = {
+              sourceHashes,
+              messages: freshMessages,
+              rebuiltTokens: estimateMessagesSize(freshMessages).tokens,
+              appends: 0,
+            };
+          }
+          if (trackModel) {
+            emitContextSnapshot(buildSessionContextSnapshot({
+              messages: requestMessages,
+              tools,
+              candidate: primary,
+              requestContext,
+              usage: lastContextSnapshot?.usage ?? null,
+              inFlight: true,
+              observedAt: Date.now(),
+            }));
+          }
           let turn;
           let activeIterator;
           for (let attempt = 0; attempt < candidates.length; attempt++) {
@@ -408,6 +536,9 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
             }
             selectedEffort = resolvedEffort;
             reportedCandidate = candidate;
+            firstTokenAt = undefined;
+            streamFinishedAt = undefined;
+            tokenChunkCount = 0;
             attemptStartedAt = Date.now();
             try {
               const iterator = format.turn({ fetchImpl, endpoint: format.endpoint(candidate.baseUrl), apiKey: candidate.apiKey,
@@ -418,13 +549,18 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
                 state: adaptations.get(adaptationKey), notifyRequest,
                 providerId: candidate.providerId,
                 onModel: value => { reportedModel = value; }, onId: value => { reportedId = value; },
-                onUsage: value => { recordedUsage = value; } });
+                onUsage: value => { recordedUsage = value; },
+                onToken: () => { if (firstTokenAt === undefined) firstTokenAt = Date.now(); tokenChunkCount += 1; } });
               activeIterator = iterator;
               while (true) {
                 const next = await iterator.next();
-                if (next.done) { turn = next.value; break; }
-                // Reasoning is hidden. A fallback is still safe until text or a tool call escapes.
-                if (next.value?.type !== 'reasoning') emittedVisibleOutput = true;
+                if (next.done) { streamFinishedAt = Date.now(); turn = next.value; break; }
+                // Reasoning, its signature and redacted reasoning are hidden. A fallback is still safe
+                // until text or a tool call escapes.
+                if (!HIDDEN_PARTS.has(next.value?.type)) emittedVisibleOutput = true;
+                if (trackModel && voiceStreamEnabled && next.value?.type === 'text-delta' && typeof next.value.textDelta === 'string' && next.value.textDelta) {
+                  emitActiveVoiceCallDelta(next.value.textDelta);
+                }
                 yield next.value;
               }
               activeIterator = undefined;
@@ -434,6 +570,8 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
               // not attach another request to an already-canceled controller.
               controller.signal.throwIfAborted();
               snapshotUsage('error', idleTimedOut ? { name: 'TimeoutError' } : error);
+              const wait = cooldownMs(error);
+              if (wait) coolDown(routeCooldowns, adaptationKey, wait);
               if (isInputTokenLimitError(error)) {
                 const parsedLimit = parseContextLimitDetailsFromError(error.message);
                 const recorded = recordObservedCeiling(candidate, parsedLimit, observedCeilings, contextCachePath, { maxTokens: options.maxTokens });
@@ -489,6 +627,15 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
           const values = usageValues(turn.usage, requestContext.contextWindowTokens);
           const compaction = compactionCapabilities(requestContext);
           const servedCandidate = reportedCandidate ?? primary;
+          executor.sentState = nextSentState;
+          contextCacheTracker?.record(
+            { scope: candidateKey(servedCandidate), prefixMessages: requestMessages },
+            values.extendedUsage.cacheReadTokens,
+          );
+          routeCooldowns.delete(candidateKey(servedCandidate));
+          // A turn that started on another route while its primary cooled down stays there, like a
+          // turn that fell back.
+          if (candidateKey(servedCandidate) !== candidateKey(requested)) preferredKey = candidateKey(servedCandidate);
           servedModel = { ...publicCandidate(servedCandidate),
             reportedModel: typeof turn.model === 'string' ? turn.model : undefined,
             primaryModel: requested.model, primaryProviderName: requested.providerName,
@@ -516,6 +663,16 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
               maxTokens: Number.isSafeInteger(options.maxTokens) && options.maxTokens > 0 ? options.maxTokens : undefined,
               observedAt: Date.now(),
             };
+            emitContextSnapshot(buildSessionContextSnapshot({
+              messages: requestMessages,
+              tools,
+              candidate: servedCandidate,
+              reportedModel: typeof turn.model === 'string' ? turn.model : undefined,
+              requestContext,
+              usage: values.extendedUsage,
+              inFlight: false,
+              observedAt: lastContextObservation.observedAt,
+            }));
           }
           slots.response.resolve({ id: responseId, timestamp, modelId: turn.model,
             messages: [{ id: responseId, role: 'assistant', content: turn.content }], ...compaction });
@@ -537,7 +694,12 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
           throw mapped;
         } finally {
           signal?.removeEventListener('abort', onAbort);
-          if (!settled) fail(abortError());
+          if (!settled) {
+            fail(abortError());
+            if (trackModel && lastContextSnapshot?.inFlight) {
+              emitContextSnapshot({ ...lastContextSnapshot, inFlight: false });
+            }
+          }
           await recordUsage();
         }
       }
@@ -545,7 +707,13 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
       let closing;
       const cancel = error => {
         signal?.removeEventListener('abort', onAbort);
-        if (!settled) { controller.abort(error); fail(controller.signal.reason); }
+        if (!settled) {
+          controller.abort(error);
+          fail(controller.signal.reason);
+          if (trackModel && lastContextSnapshot?.inFlight) {
+            emitContextSnapshot({ ...lastContextSnapshot, inFlight: false });
+          }
+        }
       };
       const onAbort = () => {
         cancel(abortError(signal.reason));
@@ -577,6 +745,8 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
     getServedModel: () => servedModel && { ...servedModel },
     getEarlyCompaction: () => earlyCompaction && { ...earlyCompaction },
     getContextObservation: () => lastContextObservation && { ...lastContextObservation },
+    getContextSnapshot: () => lastContextSnapshot,
+    setContextSnapshotObserver: fn => { contextSnapshotObserver = typeof fn === 'function' ? fn : null; },
     getLocalContextPolicy: () => ({ ...selectedContext }),
     getExecutor: state => new Executor(state, true),
     getExecutorWithoutResolvedModelTracking: state => new Executor(state, false),

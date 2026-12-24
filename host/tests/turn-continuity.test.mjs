@@ -222,7 +222,7 @@ test('hasTrailingNonDeliveryToolResult and hasVisibilityReminderSinceLastWork tr
   const reminder = createSendToUserVisibilityReminder(() => ({ providerOptions: { cursor: { projectSendMessageReminder: true } } }));
   assert.match(reminder.content, /SendToUser/);
 
-  // Explicit sender-reply / conditional content from 2bb5e41 is preserved alongside kind.
+  // Explicit sender-reply / conditional content from 7891cb0 is preserved alongside kind.
   const customReminder = createSendToUserVisibilityReminder(
     (content, kind) => ({
       role: 'user',
@@ -389,7 +389,7 @@ test('wrapActionHandler avoids full-history unwrapping, bounds empty/length retr
   assert.equal(truncationCalls, MAX_OUTPUT_TOKEN_RETRIES_PER_STEP + 1);
 });
 
-test('wrapCreateTurnAgentComposition + wrapAnysphereAgent enable empty-response retry ONLY for normal user turns (direct and 2bb5e41 wrapped shapes)', () => {
+test('wrapCreateTurnAgentComposition + wrapAnysphereAgent enable empty-response retry ONLY for normal user turns (direct and 7891cb0 wrapped shapes)', () => {
   class FakeAgent {
     constructor(config, extra) {
       this.config = config;
@@ -426,7 +426,16 @@ test('wrapCreateTurnAgentComposition + wrapAnysphereAgent enable empty-response 
   assert.equal(userComp.buildAgentForRun({}, {}, { isSilenceAllowed: false, isGroupMemberTurn: true }).config.featureFlags.enableEmptyResponseRetry, false);
   assert.equal(userComp.buildAgentForRun({}, {}, { explicit: false }).config.featureFlags.enableEmptyResponseRetry, false);
 
-  // Also test 2bb5e41 { agent, outOfStepToolCallRecorder } return shape.
+  // Voice-call turn answers in plain text for speech -> disabled; other sources keep the retry.
+  let source = 'voice-call';
+  const voiceComp = createComposition({ isSubagentRunner: false, activeTurnRequestSource: () => source });
+  assert.equal(voiceComp.buildAgentForRun({}, {}, { isSilenceAllowed: false, isGroupMemberTurn: false }).config.featureFlags.enableEmptyResponseRetry, false);
+  source = 'turn';
+  assert.equal(voiceComp.buildAgentForRun({}, {}, { isSilenceAllowed: false, isGroupMemberTurn: false }).config.featureFlags.enableEmptyResponseRetry, true);
+  const throwingComp = createComposition({ isSubagentRunner: false, activeTurnRequestSource: () => { throw new Error('not started'); } });
+  assert.equal(throwingComp.buildAgentForRun({}, {}, { isSilenceAllowed: false, isGroupMemberTurn: false }).config.featureFlags.enableEmptyResponseRetry, true);
+
+  // Also test 7891cb0 { agent, outOfStepToolCallRecorder } return shape.
   const wrappedComposition = wrapCreateTurnAgentComposition(() => ({
     buildAgentForRun() {
       return {
@@ -866,7 +875,7 @@ test('recovered host-flow, engine, and harness constructors apply turn-continuit
 
 const hostSeedDir = process.env.ROKBOT_TEST_HOST_SEED || process.env.PROKBOT_TEST_HOST_SEED || '';
 
-test('pinned 2bb5e41 Host core installs turn-continuity wrappers cleanly and handles update_state / retry caps / isSilenceAllowed', { skip: !hostSeedDir && 'set ROKBOT_TEST_HOST_SEED to run the Host integration check' }, async () => {
+test('pinned 7891cb0 Host core installs turn-continuity wrappers cleanly and handles update_state / retry caps / isSilenceAllowed', { skip: !hostSeedDir && 'set ROKBOT_TEST_HOST_SEED to run the Host integration check' }, async () => {
   const { cp } = await import('node:fs/promises');
   const tmpDir = await mkdtemp(join(tmpdir(), 'rokbot-continuity-seed-'));
   const prevRuntimeDir = process.env.ROKBOT_RUNTIME_DIR;
@@ -877,6 +886,7 @@ test('pinned 2bb5e41 Host core installs turn-continuity wrappers cleanly and han
     const reliableDir = join(workSeed, 'reliable-core', 'v1');
     await cp(join(workSeed, 'release-reliability'), reliableDir, { recursive: true });
     await cp(join(workSeed, 'release-reliability', 'host-library-reliable.cjs'), join(workSeed, 'host-library-reliable.cjs'));
+    await cp(join(workSeed, 'release-reliability', 'sand-eval-library-reliable.cjs'), join(workSeed, 'sand-eval-library-reliable.cjs'));
     const require = createRequire(import.meta.url);
     const library = require(join(workSeed, 'host-library-reliable.cjs'));
     const core = await loadRecoveredHostCore(library, reliableDir);

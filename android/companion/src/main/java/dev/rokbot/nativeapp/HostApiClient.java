@@ -37,6 +37,8 @@ import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
+import dev.grokbot.local.TailcatBridge;
+
 public class HostApiClient {
     public static final int CHUNK_BYTES = 4 * 1024 * 1024;
     public static final long REGULAR_FILE_LIMIT = 25L * 1024 * 1024;
@@ -60,18 +62,29 @@ public class HostApiClient {
         public final String canonicalAddress;
         public final String networkIdentity;
         public final String reportedGatewayUrl;
+        public final String userId;
+        public final String username;
+        public final String userDisplayName;
+        public final String userRole;
+        public final String clientDeviceId;
 
         public PairResult(String deviceId, String token, String gatewayUrl, String notificationUrl) {
-            this(deviceId, token, gatewayUrl, notificationUrl, false, gatewayUrl, "", "");
+            this(deviceId, token, gatewayUrl, notificationUrl, false, gatewayUrl, "", "", "", "", "", "", "");
         }
 
         public PairResult(String deviceId, String token, String gatewayUrl, String notificationUrl,
                           boolean tailcat, String canonicalAddress, String networkIdentity) {
-            this(deviceId, token, gatewayUrl, notificationUrl, tailcat, canonicalAddress, networkIdentity, "");
+            this(deviceId, token, gatewayUrl, notificationUrl, tailcat, canonicalAddress, networkIdentity, "", "", "", "", "", "");
         }
 
         public PairResult(String deviceId, String token, String gatewayUrl, String notificationUrl,
                           boolean tailcat, String canonicalAddress, String networkIdentity, String reportedGatewayUrl) {
+            this(deviceId, token, gatewayUrl, notificationUrl, tailcat, canonicalAddress, networkIdentity, reportedGatewayUrl, "", "", "", "", "");
+        }
+
+        public PairResult(String deviceId, String token, String gatewayUrl, String notificationUrl,
+                          boolean tailcat, String canonicalAddress, String networkIdentity, String reportedGatewayUrl,
+                          String userId, String username, String userDisplayName, String userRole, String clientDeviceId) {
             this.deviceId = deviceId;
             this.token = token;
             this.gatewayUrl = gatewayUrl;
@@ -80,6 +93,11 @@ public class HostApiClient {
             this.canonicalAddress = canonicalAddress;
             this.networkIdentity = networkIdentity != null ? networkIdentity : "";
             this.reportedGatewayUrl = reportedGatewayUrl != null ? reportedGatewayUrl : "";
+            this.userId = userId != null ? userId : "";
+            this.username = username != null ? username : "";
+            this.userDisplayName = userDisplayName != null ? userDisplayName : "";
+            this.userRole = userRole != null ? userRole : "";
+            this.clientDeviceId = clientDeviceId != null ? clientDeviceId : "";
         }
     }
 
@@ -182,28 +200,50 @@ public class HostApiClient {
         return Storage.getOrCreateClientDeviceId(context);
     }
 
+    public static String generateAccountClientDeviceId() {
+        return "android-acct-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
+    }
+
     public static PairResult pair(Context context, String rawAddress, String pairingKey, String password) throws Exception {
-        return pair(context, rawAddress, pairingKey, password, TailcatManager.looksLikeTailcatInput(rawAddress));
+        return pair(context, rawAddress, pairingKey, "", password, TailcatManager.looksLikeTailcatInput(rawAddress), null);
     }
 
     public static PairResult pair(Context context, String rawAddress, String pairingKey, String password, boolean isTailcat) throws Exception {
+        return pair(context, rawAddress, pairingKey, "", password, isTailcat, null);
+    }
+
+    public static PairResult pair(Context context, String rawAddress, String pairingKey, String username, String password, boolean isTailcat) throws Exception {
+        return pair(context, rawAddress, pairingKey, username, password, isTailcat, null);
+    }
+
+    public static PairResult pair(Context context, String rawAddress, String pairingKey, String username, String password, boolean isTailcat, String explicitClientDeviceId) throws Exception {
         String trimmedKey = halfWidth(pairingKey).toUpperCase(Locale.US);
+        String trimmedUsername = username != null ? username.trim() : "";
         boolean byPassword = password != null && !password.isEmpty();
 
         if (byPassword && !trimmedKey.isEmpty()) {
             throw new ApiException(400, Localize.t(context,
-                    "请只填写配对码或管理员密码其中之一。",
-                    "Provide either a pairing code or admin password, not both."));
+                    "请只填写配对码或账号密码其中之一。",
+                    "Provide either a pairing code or account password, not both."));
         }
+        String effectiveCid = (explicitClientDeviceId != null && !explicitClientDeviceId.trim().isEmpty())
+                ? explicitClientDeviceId.trim()
+                : clientDeviceId(context);
         JSONObject payload = new JSONObject();
         payload.put("deviceName", deviceName(context));
         payload.put("platform", "desktop");
         payload.put("clientKind", "android");
-        payload.put("clientDeviceId", clientDeviceId(context));
+        payload.put("clientDeviceId", effectiveCid);
         payload.put("bundleId", context.getPackageName());
         if (byPassword) {
+            if (trimmedUsername.length() > 64) {
+                throw new ApiException(400, Localize.t(context, "用户名过长。", "Username is too long."));
+            }
             if (password.length() > 128) {
-                throw new ApiException(400, Localize.t(context, "管理员密码过长。", "Admin password too long."));
+                throw new ApiException(400, Localize.t(context, "密码过长。", "Password is too long."));
+            }
+            if (!trimmedUsername.isEmpty()) {
+                payload.put("username", trimmedUsername);
             }
             payload.put("password", password);
         } else {
@@ -213,11 +253,13 @@ public class HostApiClient {
             payload.put("pairingKey", trimmedKey);
         }
 
+        boolean explicitTailcat = TailcatManager.looksLikeTailcatInput(rawAddress);
+        boolean tryTailcat = isTailcat || explicitTailcat;
         TailcatManager.TunnelSession pending = null;
         boolean committed = false;
         String server;
         String canonicalAddress;
-        if (isTailcat) {
+        if (explicitTailcat) {
             canonicalAddress = TailcatManager.normalizeLink(context, rawAddress);
             String existingId = Storage.getTailcatIdentity(context);
             pending = TailcatManager.get().startPending(context, canonicalAddress, existingId);
@@ -244,7 +286,9 @@ public class HostApiClient {
                 if (msg.isEmpty()) {
                     if (res.code == 401) {
                         msg = byPassword
-                                ? Localize.t(context, "管理员密码不正确。", "Admin password is incorrect.")
+                                ? (!trimmedUsername.isEmpty()
+                                    ? Localize.t(context, "用户名或密码不正确。", "Username or password is incorrect.")
+                                    : Localize.t(context, "密码不正确。", "Password is incorrect."))
                                 : Localize.t(context, "配对码无效或已过期。", "Pairing code is invalid or expired.");
                     } else if (res.code == 429) {
                         msg = Localize.t(context, "尝试次数过多，请稍后再试。", "Too many attempts. Try again later.");
@@ -265,12 +309,37 @@ public class HostApiClient {
                 throw new ApiException(502, Localize.t(context, "Host 返回了无效的设备凭证。", "Host returned invalid device credentials."));
             }
             String reportedGatewayUrl = !gatewayRaw.isEmpty() ? normalizeServerUrl(gatewayRaw) : "";
-            if (isTailcat) {
+            JSONObject userObj = json.optJSONObject("user");
+            String userId = userObj != null ? UiChrome.jsonStr(userObj, "id").trim() : "";
+            String parsedUsername = userObj != null ? UiChrome.jsonStr(userObj, "username").trim() : "";
+            if (parsedUsername.isEmpty()) parsedUsername = trimmedUsername;
+            String userDisplayName = userObj != null ? UiChrome.jsonStr(userObj, "displayName").trim() : "";
+            String userRole = userObj != null ? UiChrome.jsonStr(userObj, "role").trim() : "";
+            if (explicitTailcat) {
                 TailcatManager.get().commitPending(pending);
                 committed = true;
-                return new PairResult(deviceId, token, canonicalAddress, notificationUrl, true, canonicalAddress, pending.identityJson, reportedGatewayUrl);
+                return new PairResult(deviceId, token, canonicalAddress, notificationUrl, true, canonicalAddress, pending.identityJson, reportedGatewayUrl,
+                        userId, parsedUsername, userDisplayName, userRole, effectiveCid);
             } else {
-                return new PairResult(deviceId, token, server, notificationUrl, false, server, "", reportedGatewayUrl);
+                String discoveredTailcat = UiChrome.jsonStr(json, "tailcatLink").trim();
+                if (tryTailcat && !discoveredTailcat.isEmpty() && TailcatBridge.isAvailable()) {
+                    TailcatManager.TunnelSession autoTunnel = null;
+                    try {
+                        String tcLink = TailcatManager.normalizeLink(context, discoveredTailcat);
+                        String existingId = Storage.getTailcatIdentity(context);
+                        autoTunnel = TailcatManager.get().startPending(context, tcLink, existingId);
+                        checkStatus(autoTunnel.localUrl, token);
+                        TailcatManager.get().commitPending(autoTunnel);
+                        return new PairResult(deviceId, token, tcLink, notificationUrl, true, tcLink, autoTunnel.identityJson, server,
+                                userId, parsedUsername, userDisplayName, userRole, effectiveCid);
+                    } catch (Throwable ignored) {
+                        if (autoTunnel != null) {
+                            try { TailcatManager.get().dropPending(autoTunnel); } catch (Throwable ignoredDrop) {}
+                        }
+                    }
+                }
+                return new PairResult(deviceId, token, server, notificationUrl, false, server, "", reportedGatewayUrl,
+                        userId, parsedUsername, userDisplayName, userRole, effectiveCid);
             }
         } finally {
             if (pending != null && !committed) {
@@ -280,14 +349,33 @@ public class HostApiClient {
     }
 
     public static JSONObject checkStatus(String server, String token) throws Exception {
+        return checkStatus(server, token, 10000, 20000);
+    }
+
+    public static JSONObject checkStatus(String server, String token, int connectTimeoutMs, int readTimeoutMs) throws Exception {
         String normalized = normalizeServerUrl(server);
-        HttpResult res = rawRequest(normalized + "/connect/status", "GET", token, null, null, 10000, 20000, false);
+        HttpResult res = rawRequest(normalized + "/connect/status", "GET", token, null, null, connectTimeoutMs, readTimeoutMs, false);
         return requireJsonObject(res);
     }
 
     public static JSONObject getHostStatus(Context context) throws Exception {
         HttpResult res = authedRequest(context, "GET", "/local/status", null, 8000, null);
-        return requireJsonObject(res);
+        JSONObject out = requireJsonObject(res);
+        try {
+            String role = UiChrome.jsonStr(out, "role").trim();
+            if (role.isEmpty()) {
+                JSONObject u = out.optJSONObject("user");
+                if (u != null) role = UiChrome.jsonStr(u, "role").trim();
+            }
+            if (!role.isEmpty()) {
+                String normalized = role.toLowerCase(java.util.Locale.US);
+                if ("admin".equals(normalized) || "member".equals(normalized)) {
+                    Storage.setAccountRole(context, normalized);
+                    ConnectionHistory.noteRole(context, normalized);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     private static Map<String, String> adminStepUpHeaders(String adminPassword) {
@@ -333,6 +421,34 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONObject forceReloadModel(Context context, String adminPassword) throws Exception {
+        HttpResult res = authedRequest(
+                context,
+                "POST",
+                "/local/model/reload/force",
+                new JSONObject(),
+                15000,
+                adminStepUpHeaders(adminPassword));
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject getAgentContext(Context context, String agentId, boolean includeItems) throws Exception {
+        String path = "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "")
+                + "?includeItems=" + (includeItems ? "1" : "0");
+        return requireJsonObject(authedRequest(context, "GET", path, null, 20000));
+    }
+
+    public static JSONObject compactAgentContext(Context context, String agentId, boolean force) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("force", force);
+        return requireJsonObject(authedRequest(
+                context,
+                "POST",
+                "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "") + "/compact",
+                body,
+                300000));
+    }
+
     public static JSONArray listAgents(Context context) throws Exception {
         HttpResult res = authedPost(context, "/api/listAgents", new JSONObject());
         if (res.code < 200 || res.code >= 300) throw toException(res);
@@ -341,6 +457,73 @@ public class HostApiClient {
         JSONObject obj = parseJsonObject(res.body);
         if (obj != null && obj.has("agents")) return obj.getJSONArray("agents");
         throw new ApiException(502, "Unexpected listAgents response");
+    }
+
+    /**
+     * Fetches a Bot's custom avatar image when /api/listAgents returned a slim payload (stripped
+     * avatarDataUrl) carrying avatarUrl or avatarVersion. Returns a data:image/*;base64 URL or null.
+     */
+    public static String fetchAvatarDataUrl(Context context, String avatarUrl, String agentId, String avatarVersion) {
+        if (context == null || !Storage.isPaired(context)) return null;
+        String path = resolveAvatarRequestPath(context, avatarUrl, agentId, avatarVersion);
+        if (path == null) return null;
+        try {
+            HttpResult res = authedRequest(context, "GET", path, null, 15000);
+            if (res.code < 200 || res.code >= 300 || res.body == null || res.body.length == 0 || res.body.length > 4 * 1024 * 1024) {
+                return null;
+            }
+            String mime = detectImageMime(res.body);
+            if (mime == null) return null;
+            return "data:" + mime + ";base64," + Base64.encodeToString(res.body, Base64.NO_WRAP);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String resolveAvatarRequestPath(Context context, String avatarUrl, String agentId, String avatarVersion) {
+        String raw = avatarUrl != null ? avatarUrl.trim() : "";
+        if (!raw.isEmpty()) {
+            if (raw.startsWith("/avatars/")) return raw;
+            try {
+                URI u = URI.create(raw);
+                String p = u.getRawPath();
+                if (p != null && p.startsWith("/avatars/")) {
+                    String server = resolveServer(context);
+                    if (server != null && !server.isEmpty()) {
+                        URI su = URI.create(server);
+                        if (u.getHost() != null && u.getHost().equalsIgnoreCase(su.getHost())) {
+                            return u.getRawQuery() != null ? p + "?" + u.getRawQuery() : p;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        String id = agentId != null ? agentId.trim() : "";
+        String ver = avatarVersion != null ? avatarVersion.trim() : "";
+        if (id.isEmpty() || ver.isEmpty() || "0".equals(ver)) return null;
+        try {
+            return "/avatars/" + URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+                    + "?v=" + URLEncoder.encode(ver, "UTF-8").replace("+", "%20");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String detectImageMime(byte[] bytes) {
+        if (bytes.length >= 4 && (bytes[0] & 0xFF) == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) {
+            return "image/png";
+        }
+        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8 && (bytes[2] & 0xFF) == 0xFF) {
+            return "image/jpeg";
+        }
+        if (bytes.length >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+            return "image/webp";
+        }
+        if (bytes.length >= 4 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8') {
+            return "image/gif";
+        }
+        return null;
     }
 
     public static JSONObject getTranscriptTail(Context context, String agentId, Long beforeSeq, int limit) throws Exception {
@@ -756,6 +939,30 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONObject getVoiceOptions(Context context) throws Exception {
+        HttpResult res = authedGet(context, "/local/voice/options");
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject putVoicePreference(Context context, String agentId, JSONObject voicePref) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("agentId", agentId);
+        req.put("voice", voicePref != null ? voicePref : new JSONObject());
+        HttpResult res = authedRequest(context, "PUT", "/local/voice/preference", req, 15000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject fetchVoiceReplay(
+            Context context, String agentId, String speaker, String text, JSONObject voicePref) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("agentId", agentId);
+        req.put("speaker", speaker);
+        req.put("text", text);
+        if (voicePref != null) req.put("voice", voicePref);
+        HttpResult res = authedPost(context, "/local/voice/replay", req, 60000);
+        return requireJsonObject(res);
+    }
+
     public static JSONObject getProfile(Context context) throws Exception {
         HttpResult res = authedGet(context, "/local/profile");
         return requireJsonObject(res);
@@ -800,6 +1007,13 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONObject getUsageReport(Context context, String range, String from, String to,
+                                            Map<String, String> filters, int offset, int limit, String scope) throws Exception {
+        String tz = TimeZone.getDefault().getID();
+        HttpResult res = authedGet(context, UsageReport.query(tz, range, from, to, filters, offset, limit, false, scope));
+        return requireJsonObject(res);
+    }
+
     /** The same report as CSV (export=csv): { filename, csv, count }, every filtered request of the range. */
     public static JSONObject exportUsageCsv(Context context, String range, String from, String to,
                                             Map<String, String> filters) throws Exception {
@@ -808,8 +1022,85 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONObject exportUsageCsv(Context context, String range, String from, String to,
+                                            Map<String, String> filters, String scope) throws Exception {
+        String tz = TimeZone.getDefault().getID();
+        HttpResult res = authedRequest(context, "GET", UsageReport.query(tz, range, from, to, filters, 0, 0, true, scope), null, 60000);
+        return requireJsonObject(res);
+    }
+
     public static JSONObject getComputers(Context context) throws Exception {
         HttpResult res = authedGet(context, "/local/computers");
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject getPlugins(Context context) throws Exception {
+        HttpResult res = authedGet(context, "/local/plugins");
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject searchPluginMarketplace(Context context, String query, String category) throws Exception {
+        StringBuilder path = new StringBuilder("/local/plugins/marketplace");
+        String sep = "?";
+        if (query != null && !query.trim().isEmpty()) {
+            path.append(sep).append("q=").append(PluginModel.urlEncode(query.trim()));
+            sep = "&";
+        }
+        if (category != null && !category.trim().isEmpty() && !"all".equalsIgnoreCase(category.trim())) {
+            path.append(sep).append("category=").append(PluginModel.urlEncode(category.trim()));
+        }
+        HttpResult res = authedGet(context, path.toString());
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject installMarketplacePlugin(Context context, String machineId, String pluginId, String registryUrl) throws Exception {
+        JSONObject req = new JSONObject();
+        if (machineId != null && !machineId.trim().isEmpty()) req.put("machineId", machineId.trim());
+        req.put("pluginId", PluginModel.normalizePluginId(pluginId));
+        if (registryUrl != null && !registryUrl.trim().isEmpty()) req.put("registryUrl", registryUrl.trim());
+        HttpResult res = authedPost(context, "/local/plugins/marketplace/install", req, 30000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject uninstallMarketplacePlugin(Context context, String machineId, String pluginId) throws Exception {
+        JSONObject req = new JSONObject();
+        if (machineId != null && !machineId.trim().isEmpty()) req.put("machineId", machineId.trim());
+        req.put("pluginId", PluginModel.normalizePluginId(pluginId));
+        HttpResult res = authedPost(context, "/local/plugins/marketplace/uninstall", req, 20000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject togglePlugin(Context context, String machineId, String pluginId, boolean enabled) throws Exception {
+        JSONObject req = new JSONObject();
+        if (machineId != null && !machineId.trim().isEmpty()) req.put("machineId", machineId.trim());
+        req.put("pluginId", PluginModel.normalizePluginId(pluginId));
+        req.put("enabled", enabled);
+        HttpResult res = authedPost(context, "/local/plugins/marketplace/toggle", req, 20000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject addPluginRegistry(Context context, String url, String name) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("url", url != null ? url.trim() : "");
+        if (name != null && !name.trim().isEmpty()) req.put("name", name.trim());
+        HttpResult res = authedPost(context, "/local/plugins/marketplace/registries", req, 15000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject sendPluginCommand(Context context, String machineId, String pluginId,
+                                               String command, JSONObject args) throws Exception {
+        String cleanMachine = PluginModel.sanitizeMachineId(machineId);
+        String cleanPlugin = PluginModel.normalizePluginId(pluginId);
+        String cleanCommand = command != null ? command.trim() : "";
+        if (cleanMachine.isEmpty() || cleanPlugin.isEmpty() || cleanCommand.isEmpty()) {
+            throw new ApiException(400, "Invalid plugin command parameters.");
+        }
+        JSONObject req = new JSONObject();
+        req.put("command", cleanCommand);
+        req.put("args", args != null ? args : new JSONObject());
+        String path = "/local/plugins/" + PluginModel.urlEncode(cleanMachine)
+                + "/" + PluginModel.urlEncode(cleanPlugin) + "/command";
+        HttpResult res = authedPost(context, path, req, 30000);
         return requireJsonObject(res);
     }
 
@@ -838,6 +1129,24 @@ public class HostApiClient {
         JSONObject req = new JSONObject();
         req.put("ids", ids != null ? new JSONArray(ids) : new JSONArray());
         HttpResult res = authedPost(context, "/api/deleteAgents", req, 30000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONArray listMessages(Context context, String agentId, int limit) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("agentId", agentId != null ? agentId : "");
+        req.put("limit", Math.max(1, Math.min(500, limit)));
+        HttpResult res = authedPost(context, "/local/messages/list", req, 20000);
+        JSONObject obj = requireJsonObject(res);
+        JSONArray arr = obj != null ? obj.optJSONArray("messages") : null;
+        return arr != null ? arr : new JSONArray();
+    }
+
+    public static JSONObject deleteMessages(Context context, String agentId, List<String> ids) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("agentId", agentId != null ? agentId : "");
+        req.put("ids", ids != null ? new JSONArray(ids) : new JSONArray());
+        HttpResult res = authedPost(context, "/local/messages/delete", req, 30000);
         return requireJsonObject(res);
     }
 
@@ -1638,5 +1947,49 @@ public class HostApiClient {
         } catch (Exception e) {
             return "";
         }
+    }
+
+    public static JSONObject getTasksOverview(Context context) throws Exception {
+        return requireJsonObject(authedRequest(context, "GET", "/local/tasks/overview", null, 15000));
+    }
+
+    public static JSONObject getAgentTaskProgress(Context context, String agentId) throws Exception {
+        return requireJsonObject(authedRequest(context, "GET", "/local/tasks/" + encodeQuery(agentId), null, 15000));
+    }
+
+    public static JSONObject mutateAgentTask(Context context, String agentId, JSONObject body) throws Exception {
+        return requireJsonObject(authedRequest(context, "POST", "/local/tasks/" + encodeQuery(agentId) + "/mutate",
+                body != null ? body : new JSONObject(), 15000));
+    }
+
+    public static JSONObject nudgeAgentTask(Context context, String agentId, JSONObject body) throws Exception {
+        return requireJsonObject(authedRequest(context, "POST", "/local/tasks/" + encodeQuery(agentId) + "/nudge",
+                body != null ? body : new JSONObject(), 90000));
+    }
+
+    public static JSONObject getProactiveSettings(Context context) throws Exception {
+        return requireJsonObject(authedRequest(context, "GET", "/local/proactive/settings", null, 15000));
+    }
+
+    public static JSONObject updateProactiveSettings(Context context, JSONObject body) throws Exception {
+        return requireJsonObject(authedRequest(context, "PUT", "/local/proactive/settings",
+                body != null ? body : new JSONObject(), 15000));
+    }
+
+    public static JSONObject getProactiveHistory(Context context, String agentId, int limit) throws Exception {
+        StringBuilder q = new StringBuilder("/local/proactive/history?limit=").append(Math.max(1, limit));
+        if (agentId != null && !agentId.trim().isEmpty()) {
+            q.append("&agentId=").append(encodeQuery(agentId.trim()));
+        }
+        return requireJsonObject(authedRequest(context, "GET", q.toString(), null, 15000));
+    }
+
+    public static JSONObject triggerProactiveCheckIn(Context context, String agentId, String promptHint) throws Exception {
+        JSONObject body = new JSONObject();
+        if (promptHint != null && !promptHint.trim().isEmpty()) {
+            body.put("promptHint", promptHint.trim());
+        }
+        return requireJsonObject(authedRequest(context, "POST",
+                "/local/proactive/" + encodeQuery(agentId) + "/trigger", body, 90000));
     }
 }

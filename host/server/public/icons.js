@@ -19,7 +19,12 @@ const paths = {
   share: '<path d="M12 14.5V4M8 7.5l4-4 4 4"/><path d="M5.5 11.5V18a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-6.5"/>',
   settings: '<circle cx="12" cy="12" r="3"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6 18 18M6 18l1.4-1.4M16.6 7.4 18 6"/>',
   chart: '<path d="M4 4.5v15h16"/><path d="M8 15.5v-4M12 15.5V8M16 15.5v-6"/>',
+  tasks: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6l1.2 1.2L7 5.2M4 12l1.2 1.2L7 10.2M4 18l1.2 1.2L7 16.2"/>',
   shield: '<path d="M12 3.5 5 6.2v5.3c0 4.3 2.9 7.6 7 9 4.1-1.4 7-4.7 7-9V6.2Z"/><path d="m9 12 2.2 2.2L15.5 10"/>',
+  bell: '<path d="M6.5 10a5.5 5.5 0 0 1 11 0c0 4 1.5 5.5 2 6H4.5c.5-.5 2-2 2-6Z"/><path d="M9.8 19a2.4 2.4 0 0 0 4.4 0"/>',
+  window: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M7 7h.01M10 7h.01"/>',
+  users: '<circle cx="9.5" cy="8.5" r="3"/><path d="M3.5 19a6 6 0 0 1 12 0"/><circle cx="16.5" cy="9.5" r="2.2"/><path d="M16.5 14a4.5 4.5 0 0 1 4 4.5"/>',
+  log: '<path d="M5.5 4.5h13a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18V6a1.5 1.5 0 0 1 1.5-1.5Z"/><path d="M8 9h8M8 12.5h8M8 16h5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   archive: '<rect x="4" y="5.5" width="16" height="14" rx="2"/><path d="M3 5.5h18v3H3zM9.5 12h5"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
@@ -34,6 +39,8 @@ const paths = {
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   more: '<circle cx="6" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.4" fill="currentColor" stroke="none"/>',
   external: '<path d="M13.5 4.5h6v6M19.5 4.5l-8 8M18 14v4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18V7.5A1.5 1.5 0 0 1 5.5 6h4"/>',
+  play: '<path d="M8 5.5v13l11-6.5Z"/>',
+  stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="1.8"/>',
 };
 
 export function icon(name, size = 16) {

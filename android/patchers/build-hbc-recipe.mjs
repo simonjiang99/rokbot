@@ -19,6 +19,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { applyBytepatch, synthesizeHermesBytecode } from './hermes.mjs';
+import {
+  TAG_FALSE, TAG_TRUE, decodeLiteralValues, opcodeIndex, readAllStrings, readFunction, readLayout, shapeKeys,
+  walkInstructions,
+} from './hbc-bundle.mjs';
 
 const HBC_MAGIC = 0x1f1903c103bc1fc6n;
 const HBC_VERSION = 98;
@@ -37,6 +41,7 @@ export const HBC98_OPCODES = {
   Mov: 16,
   TypeOf: 21,
   Add: 30,
+  Sub: 38,
   GetParentEnvironment: 52,
   StoreToEnvironment: 55,
   LoadFromEnvironment: 59,
@@ -54,6 +59,7 @@ export const HBC98_OPCODES = {
   DefineOwnInDenseArray: 90,
   GetByVal: 93,
   GetByIndex: 94,
+  PutByValStrict: 97,
   Call1: 108,
   Call2: 110,
   Call3: 111,
@@ -77,7 +83,10 @@ export const HBC98_OPCODES = {
   JmpTrueLong: 177,
   JmpFalseLong: 179,
   JmpUndefinedLong: 181,
+  JLessLong: 184,
   JNotLessLong: 186,
+  JGreaterLong: 200,
+  JNotGreaterLong: 202,
   JStrictEqual: 211,
   JStrictEqualLong: 212,
   JStrictNotEqualLong: 214,
@@ -119,6 +128,8 @@ export const BACKEND_LOCAL_BYPASS_RPCS = [
   'aiserver.v1.GrokBotService/ListGrokBotAgents',
   'aiserver.v1.GrokBotService/UpdateGrokBotAgent',
   'aiserver.v1.GrokBotService/MintSandVoiceCallSecret',
+  'aiserver.v1.GrokBotService/RecordGrokBotVoiceCall',
+  'aiserver.v1.GrokBotService/GetGrokBotVoiceCall',
   'aiserver.v1.DashboardService/ListMarketplacePlugins',
   'aiserver.v1.GrokBotService/ListPublicGrokBotMarketplaceListings',
   'aiserver.v1.DashboardService/GetTeamPluginPopularity',
@@ -136,6 +147,52 @@ export const BACKEND_LOCAL_BYPASS_RPCS = [
   'aiserver.v1.DashboardService/CompleteMcpOAuth',
   'aiserver.v1.GrokBotService/GetGrokBotMcpToolPermissions',
   'aiserver.v1.GrokBotService/SetGrokBotMcpToolPermissions',
+  'aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam',
+  'aiserver.v1.BackgroundComposerService/GetBackgroundComposerUserSettings',
+  'aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings',
+  'aiserver.v1.GrokBotService/UpdateGrokBotUserRuntimeSettings',
+];
+
+// RPCs whose un-slashed servicePath is absent from the official HBC string table, so we compare
+// "/" + servicePath against the existing slashed path string (e.g., RPCVoiceCallHarness slices "/").
+export const BACKEND_LOCAL_BYPASS_SLASHED_RPCS = [
+  '/aiserver.v1.GrokBotService/VoiceCallHarnessSession',
+  '/aiserver.v1.GrokBotService/VoiceCallHarnessTool',
+];
+
+// Optional voice & upstream 1.31.0 takeover RPCs (skipped cleanly on older bundles).
+export const OPTIONAL_BACKEND_LOCAL_BYPASS_RPCS = [
+  'aiserver.v1.GrokBotService/ReportGrokBotClientPresence',
+  'aiserver.v1.GrokBotService/SuggestGrokBotReplies',
+  'aiserver.v1.DashboardService/UploadUserProfilePicture',
+  'aiserver.v1.GrokBotService/AcceptGrokBotAutomationSuggestion',
+  'aiserver.v1.GrokBotService/ListGrokBotSkillRevisions',
+  'aiserver.v1.GrokBotService/RevertGrokBotSkill',
+  'aiserver.v1.GrokBotService/ListGrokBotAgentSkills',
+  'aiserver.v1.GrokBotService/ListGrokBotUserSkills',
+  'aiserver.v1.GrokBotService/AddGrokBotAgentSkill',
+  'aiserver.v1.GrokBotService/UpdateGrokBotAgentSkill',
+  'aiserver.v1.GrokBotService/RemoveGrokBotAgentSkill',
+  'aiserver.v1.GrokBotService/RemoveGrokBotAgentReferenceItem',
+  'aiserver.v1.GrokBotService/SearchGrokBotTranscripts',
+  'aiserver.v1.DashboardService/ResolvePageAddress',
+  'aiserver.v1.DashboardService/SetPageAddress',
+  'aiserver.v1.DashboardService/GetCanvasMetadata',
+  'aiserver.v1.DashboardService/GetCanvasPayload',
+  'aiserver.v1.DashboardService/ListUserCanvases',
+  'aiserver.v1.DashboardService/SetCanvasVisibility',
+  'aiserver.v1.DashboardService/RefreshCanvasSources',
+  'aiserver.v1.DashboardService/RunCanvasConnectorAction',
+  'aiserver.v1.GrokBotService/RunGrokBotAgentAutomationFromPage',
+  'aiserver.v1.GrokBotService/ReportGrokBotPageOpened',
+  'aiserver.v1.AppPublishService/PublishApp',
+  'aiserver.v1.AppPublishService/ListApps',
+  'aiserver.v1.AppPublishService/UpdateApp',
+  'aiserver.v1.AppPublishService/GetPublishStatus',
+  'aiserver.v1.AppPublishService/ListPublishProposals',
+  'aiserver.v1.AppPublishService/ConfirmPublishProposal',
+  'aiserver.v1.AppPublishService/DismissPublishProposal',
+  'aiserver.v1.BidiService/BidiAppend',
 ];
 
 const align4 = n => (n + 3) & ~3;
@@ -550,7 +607,12 @@ function buildPromiseResolveFalse(hbc) {
 export function buildBackendCallBody(hbc, innerClosureFnIdx) {
   const sidPost = requireStringId(hbc, 'post');
   const sidApply = requireStringId(hbc, 'apply');
-  const rpcSids = BACKEND_LOCAL_BYPASS_RPCS.map(r => requireStringId(hbc, r));
+  const sidSlash = requireStringId(hbc, '/');
+  const rpcSids = [
+    ...BACKEND_LOCAL_BYPASS_RPCS.map(r => requireStringId(hbc, r)),
+    ...OPTIONAL_BACKEND_LOCAL_BYPASS_RPCS.map(r => hbc.stringFirstId.get(r)).filter(id => id !== undefined),
+  ];
+  const slashedSids = BACKEND_LOCAL_BYPASS_SLASHED_RPCS.map(r => requireStringId(hbc, r));
 
   // Fallback original async dispatch:
   //   LoadConstUndefined r0; LoadConstUndefined r1; ReifyArgumentsStrict r1; Mov r4, r1;
@@ -589,12 +651,20 @@ export function buildBackendCallBody(hbc, innerClosureFnIdx) {
   );
 
   // Prefix: LoadParam r0, 1; for each rpcSid: LoadConstString[Long] r1, sid; JStrictEqualLong bypass, r0, r1
+  // Then r2 = "/" + r0; for each slashedSid: LoadConstString[Long] r1, sid; JStrictEqualLong bypass, r2, r1
   const prefix = [HBC98_OPCODES.LoadParam, 0, 1];
   const jmpPositions = [];
   for (const sid of rpcSids) {
     emitLoadConstString(prefix, 1, sid);
     jmpPositions.push(prefix.length);
     prefix.push(HBC98_OPCODES.JStrictEqualLong, 0, 0, 0, 0, 0, 1);
+  }
+  emitLoadConstString(prefix, 2, sidSlash);
+  prefix.push(HBC98_OPCODES.Add, 2, 2, 0);
+  for (const sid of slashedSids) {
+    emitLoadConstString(prefix, 1, sid);
+    jmpPositions.push(prefix.length);
+    prefix.push(HBC98_OPCODES.JStrictEqualLong, 0, 0, 0, 0, 2, 1);
   }
   const bypassOffset = prefix.length + fallback.length;
   for (const pos of jmpPositions) {
@@ -683,6 +753,7 @@ class HbcAsm {
   mov(dst, src) { this.u8(HBC98_OPCODES.Mov); this.u8(this.r(dst)); this.u8(this.r(src)); }
   typeOf(dst, src) { this.u8(HBC98_OPCODES.TypeOf); this.u8(this.r(dst)); this.u8(this.r(src)); }
   add(dst, lhs, rhs) { this.u8(HBC98_OPCODES.Add); this.u8(this.r(dst)); this.u8(this.r(lhs)); this.u8(this.r(rhs)); }
+  sub(dst, lhs, rhs) { this.u8(HBC98_OPCODES.Sub); this.u8(this.r(dst)); this.u8(this.r(lhs)); this.u8(this.r(rhs)); }
   getParentEnvironment(dst, depth = 0) { this.u8(HBC98_OPCODES.GetParentEnvironment); this.u8(this.r(dst)); this.u8(depth); }
   storeToEnvironment(envReg, slot, valReg) { this.u8(HBC98_OPCODES.StoreToEnvironment); this.u8(this.r(envReg)); this.u8(slot); this.u8(this.r(valReg)); }
   loadFromEnvironment(dst, envReg, slot) { this.u8(HBC98_OPCODES.LoadFromEnvironment); this.u8(this.r(dst)); this.u8(this.r(envReg)); this.u8(slot); }
@@ -695,6 +766,7 @@ class HbcAsm {
   defineOwnInDenseArray(arr, val, idx) { this.u8(HBC98_OPCODES.DefineOwnInDenseArray); this.u8(this.r(arr)); this.u8(this.r(val)); this.u8(idx); }
   getByVal(dst, obj, keyReg) { this.u8(HBC98_OPCODES.GetByVal); this.u8(this.r(dst)); this.u8(this.r(obj)); this.u8(this.r(keyReg)); }
   getByIndex(dst, arr, idx) { this.u8(HBC98_OPCODES.GetByIndex); this.u8(this.r(dst)); this.u8(this.r(arr)); this.u8(idx); }
+  putByValStrict(obj, keyReg, val) { this.u8(HBC98_OPCODES.PutByValStrict); this.u8(this.r(obj)); this.u8(this.r(keyReg)); this.u8(this.r(val)); }
   call1(dst, fn, a0) { this.u8(HBC98_OPCODES.Call1); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); }
   call2(dst, fn, a0, a1) { this.u8(HBC98_OPCODES.Call2); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); this.u8(this.r(a1)); }
   call3(dst, fn, a0, a1, a2) { this.u8(HBC98_OPCODES.Call3); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); this.u8(this.r(a1)); this.u8(this.r(a2)); }
@@ -716,7 +788,10 @@ class HbcAsm {
   jmpTrueLong(target, reg) { this._emitJump1(HBC98_OPCODES.JmpTrueLong, target, reg); }
   jmpFalseLong(target, reg) { this._emitJump1(HBC98_OPCODES.JmpFalseLong, target, reg); }
   jmpUndefinedLong(target, reg) { this._emitJump1(HBC98_OPCODES.JmpUndefinedLong, target, reg); }
+  jLessLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JLessLong, target, ra, rb); }
   jNotLessLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JNotLessLong, target, ra, rb); }
+  jGreaterLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JGreaterLong, target, ra, rb); }
+  jNotGreaterLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JNotGreaterLong, target, ra, rb); }
   jStrictEqualLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JStrictEqualLong, target, ra, rb); }
   jStrictNotEqualLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JStrictNotEqualLong, target, ra, rb); }
 
@@ -1016,6 +1091,312 @@ export function buildBotProfileCardBodies(hbc, anchors) {
   };
 }
 
+/**
+ * Rewrites `useRosterLookup` so it invokes `React.useContext(RosterLookupContext)` using the
+ * enclosing module's env slots, caches non-empty roster Maps on `globalThis.roster`, and returns
+ * the roster unmodified.
+ */
+function buildRosterLookupCaptureBody(hbc, anchor) {
+  const a = new HbcAsm(hbc);
+  a.loadConstUndefined(0);
+  a.getParentEnvironment(1, 0);
+  a.loadFromEnvironment(2, 1, anchor.reactEnvSlot);
+  a.getById(3, 2, 'useContext');
+  a.loadFromEnvironment(4, 1, anchor.ctxEnvSlot);
+  a.call2(5, 3, 2, 4);
+  a.jmpFalseLong('done', 5);
+  a.getById(6, 5, 'values');
+  a.typeOf(7, 6);
+  a.loadConstString(8, 'function');
+  a.jStrictNotEqualLong('done', 7, 8);
+  a.getGlobalObject(6);
+  a.getById(7, 5, 'size');
+  a.loadConstNumber(8, 0);
+  a.jGreaterLong('save', 7, 8);
+  a.getById(7, 6, 'roster');
+  a.jmpTrueLong('done', 7);
+  a.label('save');
+  a.putByIdStrict(6, 5, 'roster');
+  a.label('done');
+  a.ret(5);
+  return a.finish();
+}
+
+/**
+ * Replaces `ProfileIndexRows` so `subject.kind === 'group'` renders `NotificationsToggle`
+ * right under `IndexSections` (matching `BotIndexRows`), while keeping `bot`/`team-bot` unchanged.
+ */
+function buildProfileIndexRowsBody(hbc, anchors) {
+  const a = new HbcAsm(hbc);
+  a.loadConstUndefined(0);
+  a.loadParam(1, 1);
+  a.getById(2, 1, 'agent');
+  a.getById(3, 1, 'subject');
+  a.getParentEnvironment(4, 0);
+  a.loadFromEnvironment(5, 4, anchors.pirJsxEnvSlot);
+  a.getById(6, 5, 'jsx');
+  a.getById(7, 3, 'kind');
+  a.loadConstString(8, 'group');
+  a.jStrictEqualLong('isGroup', 7, 8);
+
+  // Non-group: <BotIndexRows agent={agent} subject={subject} />
+  a.loadFromEnvironment(9, 4, anchors.pirBotIndexRowsEnvSlot);
+  a.newObject(10);
+  a.defineOwnById(10, 2, 'agent');
+  a.defineOwnById(10, 3, 'subject');
+  a.call3(11, 6, 0, 9, 10);
+  a.ret(11);
+
+  // Group: <IndexSections sections={ProfileIndex.sections({ subject })} agent={agent} subject={subject}>
+  //          <NotificationsToggle agent={agent} />
+  //        </IndexSections>
+  a.label('isGroup');
+  a.loadFromEnvironment(9, 4, anchors.pirProfileIndexEnvSlot);
+  a.getById(10, 9, 'ProfileIndex');
+  a.getById(11, 10, 'sections');
+  a.newObject(12);
+  a.defineOwnById(12, 3, 'subject');
+  a.call2(12, 11, 10, 12);
+
+  a.loadFromEnvironment(13, 4, anchors.pirNotificationsToggleEnvSlot);
+  a.getById(14, 13, 'NotificationsToggle');
+  a.newObject(15);
+  a.defineOwnById(15, 2, 'agent');
+  a.call3(15, 6, 0, 14, 15);
+
+  a.loadFromEnvironment(9, 4, anchors.pirIndexSectionsEnvSlot);
+  a.newObject(10);
+  a.defineOwnById(10, 12, 'sections');
+  a.defineOwnById(10, 2, 'agent');
+  a.defineOwnById(10, 3, 'subject');
+  a.defineOwnById(10, 15, 'children');
+  a.call3(11, 6, 0, 9, 10);
+  a.ret(11);
+  return a.finish();
+}
+
+function emitIsAsciiWord(a, rCode, rCmp, isWordLabel, notWordLabel, includeUnderscore) {
+  a.loadConstNumber(rCmp, 48);
+  a.jLessLong(notWordLabel, rCode, rCmp);
+  a.loadConstNumber(rCmp, 57);
+  a.jNotGreaterLong(isWordLabel, rCode, rCmp);
+  a.loadConstNumber(rCmp, 65);
+  a.jLessLong(notWordLabel, rCode, rCmp);
+  a.loadConstNumber(rCmp, 90);
+  a.jNotGreaterLong(isWordLabel, rCode, rCmp);
+  if (includeUnderscore) {
+    a.loadConstNumber(rCmp, 95);
+    a.jStrictEqualLong(isWordLabel, rCode, rCmp);
+  }
+  a.loadConstNumber(rCmp, 97);
+  a.jLessLong(notWordLabel, rCode, rCmp);
+  a.loadConstNumber(rCmp, 122);
+  a.jNotGreaterLong(isWordLabel, rCode, rCmp);
+  a.jmpLong(notWordLabel);
+}
+
+/**
+ * Replaces `AgentMentions.splitPlain` so `@name` mentions support Unicode/CJK and multi-word
+ * agent names captured on `globalThis.roster` plus `@everyone`/`@all`, while keeping ASCII fallback.
+ */
+function buildAgentMentionsSplitPlainBody(hbc) {
+  const a = new HbcAsm(hbc);
+  // r0=undefined, r1=text, r2=out, r3=textLen, r4=names, r5=textLower,
+  // r6=cursor, r7=atPos, r8=bestLen, r9=matchEnd, r10=candIdx, r11=namesLen, r13=afterAt
+  a.loadConstUndefined(0);
+  a.newArray(2, 0);
+  a.loadParam(1, 1);
+  a.typeOf(12, 1);
+  a.loadConstString(13, 'string');
+  a.jStrictNotEqualLong('retOut', 12, 13);
+  a.getById(3, 1, 'length');
+  a.loadConstNumber(12, 0);
+  a.jStrictEqualLong('retOut', 3, 12);
+
+  a.getById(12, 1, 'indexOf');
+  a.loadConstString(13, '@');
+  a.call2(7, 12, 1, 13);
+  a.loadConstNumber(12, 0);
+  a.jLessLong('pushAllPlain', 7, 12);
+
+  a.newArray(4, 0);
+  a.getById(12, 4, 'push');
+  a.loadConstString(13, 'everyone');
+  a.call2(14, 12, 4, 13);
+  a.getById(12, 4, 'push');
+  a.loadConstString(13, 'all');
+  a.call2(14, 12, 4, 13);
+
+  a.getGlobalObject(12);
+  a.getById(13, 12, 'roster');
+  a.jmpFalseLong('afterRoster', 13);
+  a.getById(14, 13, 'values');
+  a.typeOf(15, 14);
+  a.loadConstString(16, 'function');
+  a.jStrictNotEqualLong('afterRoster', 15, 16);
+  a.call1(14, 14, 13);
+  a.tryGetById(15, 12, 'Array');
+  a.getById(16, 15, 'from');
+  a.call2(15, 16, 15, 14);
+  a.getById(16, 15, 'length');
+  a.loadConstNumber(17, 0);
+
+  a.label('rosterLoop');
+  a.jNotLessLong('afterRoster', 17, 16);
+  a.getByVal(18, 15, 17);
+  a.jmpFalseLong('rosterNext', 18);
+  a.getById(19, 18, 'isGroup');
+  a.jmpTrueLong('rosterNext', 19);
+  a.getById(19, 18, 'name');
+  a.typeOf(20, 19);
+  a.loadConstString(21, 'string');
+  a.jStrictNotEqualLong('rosterNext', 20, 21);
+  a.getById(20, 19, 'trim');
+  a.call1(19, 20, 19);
+  a.getById(20, 19, 'length');
+  a.loadConstNumber(21, 0);
+  a.jNotGreaterLong('rosterNext', 20, 21);
+  a.getById(20, 19, 'toLowerCase');
+  a.call1(19, 20, 19);
+  a.getById(20, 4, 'push');
+  a.call2(21, 20, 4, 19);
+  a.label('rosterNext');
+  a.loadConstNumber(19, 1);
+  a.add(17, 17, 19);
+  a.jmpLong('rosterLoop');
+
+  a.label('afterRoster');
+  a.getById(12, 1, 'toLowerCase');
+  a.call1(5, 12, 1);
+  a.getById(11, 4, 'length');
+  a.loadConstNumber(6, 0);
+
+  a.label('mainLoopCheck');
+  a.loadConstNumber(12, 0);
+  a.jLessLong('afterMainLoop', 7, 12);
+  a.loadConstNumber(12, 1);
+  a.add(13, 7, 12);
+  a.jNotLessLong('afterMainLoop', 13, 3);
+
+  a.loadConstNumber(12, 0);
+  a.jNotGreaterLong('leadOk', 7, 12);
+  a.loadConstNumber(12, 1);
+  a.sub(14, 7, 12);
+  a.getById(15, 1, 'charCodeAt');
+  a.call2(14, 15, 1, 14);
+  emitIsAsciiWord(a, 14, 15, 'advancePastAt', 'leadOk', true);
+
+  a.label('leadOk');
+  a.loadConstNumber(8, 0);
+  a.loadConstNumber(10, 0);
+
+  a.label('candLoop');
+  a.jNotLessLong('afterCandLoop', 10, 11);
+  a.getByVal(14, 4, 10);
+  a.getById(15, 14, 'length');
+  a.jNotGreaterLong('candNext', 15, 8);
+  a.add(16, 13, 15);
+  a.jGreaterLong('candNext', 16, 3);
+  a.jNotLessLong('candCmp', 16, 3);
+  a.getById(17, 1, 'charCodeAt');
+  a.call2(17, 17, 1, 16);
+  emitIsAsciiWord(a, 17, 18, 'candNext', 'candCmp', true);
+
+  a.label('candCmp');
+  a.getById(17, 5, 'slice');
+  a.call3(17, 17, 5, 13, 16);
+  a.jStrictNotEqualLong('candNext', 17, 14);
+  a.mov(8, 15);
+
+  a.label('candNext');
+  a.loadConstNumber(17, 1);
+  a.add(10, 10, 17);
+  a.jmpLong('candLoop');
+
+  a.label('afterCandLoop');
+  a.loadConstNumber(12, 0);
+  a.jGreaterLong('gotNameMatch', 8, 12);
+
+  a.mov(9, 13);
+  a.label('asciiLoop');
+  a.jNotLessLong('afterAsciiLoop', 9, 3);
+  a.getById(14, 1, 'charCodeAt');
+  a.call2(14, 14, 1, 9);
+  emitIsAsciiWord(a, 14, 15, 'asciiNextChar', 'afterAsciiLoop', false);
+  a.label('asciiNextChar');
+  a.loadConstNumber(14, 1);
+  a.add(9, 9, 14);
+  a.jmpLong('asciiLoop');
+
+  a.label('afterAsciiLoop');
+  a.jGreaterLong('gotMatchEnd', 9, 13);
+
+  a.label('advancePastAt');
+  a.loadConstNumber(12, 1);
+  a.add(13, 7, 12);
+  a.getById(14, 1, 'indexOf');
+  a.loadConstString(15, '@');
+  a.call3(7, 14, 1, 15, 13);
+  a.jmpLong('mainLoopCheck');
+
+  a.label('gotNameMatch');
+  a.add(9, 13, 8);
+
+  a.label('gotMatchEnd');
+  a.jNotLessLong('pushMention', 6, 7);
+  a.getById(14, 1, 'slice');
+  a.call3(15, 14, 1, 6, 7);
+  a.newObject(16);
+  a.loadConstString(17, 'plain');
+  a.defineOwnById(16, 17, 'kind');
+  a.defineOwnById(16, 15, 'text');
+  a.getById(17, 2, 'push');
+  a.call2(18, 17, 2, 16);
+
+  a.label('pushMention');
+  a.getById(14, 1, 'slice');
+  a.call3(15, 14, 1, 7, 9);
+  a.getById(14, 1, 'slice');
+  a.call3(16, 14, 1, 13, 9);
+  a.newObject(17);
+  a.loadConstString(18, 'mention');
+  a.defineOwnById(17, 18, 'kind');
+  a.defineOwnById(17, 15, 'text');
+  a.defineOwnById(17, 16, 'label');
+  a.getById(18, 2, 'push');
+  a.call2(19, 18, 2, 17);
+
+  a.mov(6, 9);
+  a.getById(14, 1, 'indexOf');
+  a.loadConstString(15, '@');
+  a.call3(7, 14, 1, 15, 6);
+  a.jmpLong('mainLoopCheck');
+
+  a.label('afterMainLoop');
+  a.jNotLessLong('retOut', 6, 3);
+  a.getById(14, 1, 'slice');
+  a.call2(15, 14, 1, 6);
+  a.newObject(16);
+  a.loadConstString(17, 'plain');
+  a.defineOwnById(16, 17, 'kind');
+  a.defineOwnById(16, 15, 'text');
+  a.getById(17, 2, 'push');
+  a.call2(18, 17, 2, 16);
+  a.jmpLong('retOut');
+
+  a.label('pushAllPlain');
+  a.newObject(16);
+  a.loadConstString(17, 'plain');
+  a.defineOwnById(16, 17, 'kind');
+  a.defineOwnById(16, 1, 'text');
+  a.getById(17, 2, 'push');
+  a.call2(18, 17, 2, 16);
+
+  a.label('retOut');
+  a.ret(2);
+  return a.finish();
+}
+
 function encodeLargeFuncHeader({
   offset, paramCount, loopDepth = 0, bytecodeSize, nameId,
   numberRegCount = 0, nonPointerRegCount = 1, frameSize,
@@ -1155,8 +1536,8 @@ export function discoverHbcAnchors(origBuf) {
 
   const devGatewayMod = findModuleOwnedFunctions(hbc, ['DevGatewayOverride', 'dev-gateway@localhost'], ['read']);
   const readFn = devGatewayMod.children.read[0];
-  if (readFn.bytecodeSize !== 4) {
-    throw new Error(`Expected DevGatewayOverride.read bytecodeSize=4, got ${readFn.bytecodeSize}`);
+  if (readFn.bytecodeSize < 4 || readFn.bytecodeSize > 256) {
+    throw new Error(`Expected DevGatewayOverride.read bytecodeSize in [4..256], got ${readFn.bytecodeSize}`);
   }
 
   const backendClientMod = findModuleOwnedFunctions(
@@ -1261,6 +1642,288 @@ export function discoverHbcAnchors(origBuf) {
   const reactModuleId = resolveMetroModuleId(reactFactoryFn.index, 'react');
   const rnModuleId = resolveMetroModuleId(rnFactoryFn.index, 'react-native');
 
+  // Optional 1.27.0+ FirstRun / HomeGate onboarding traps (null on older bundles).
+  let firstRunPhaseSeen = null;
+  if (hbc.stringFirstId.has('FirstRunPhase')) {
+    firstRunPhaseSeen = findUniqueFunction(
+      hbc,
+      'seen',
+      fn => {
+        const s = functionStrings(hbc, fn);
+        return ['device', 'server', 'answered', 'noServer', 'isSeen'].every(k => s.has(k));
+      },
+      'FirstRunPhase.seen'
+    );
+    if (firstRunPhaseSeen.bytecodeSize < 4) {
+      throw new Error(`FirstRunPhase.seen too small (${firstRunPhaseSeen.bytecodeSize}B)`);
+    }
+  }
+
+  let homeGateNoAgentsJump = null;
+  if (hbc.stringFirstId.has('MeetFirstTeammateScreen')) {
+    const decideFn = findUniqueFunction(
+      hbc,
+      'decide',
+      fn => {
+        const s = functionStrings(hbc, fn);
+        return ['firstRun', 'hasConfirmedNoAgents', 'meetFirstTeammate', 'home'].every(k => s.has(k));
+      },
+      'HomeGate.decide'
+    );
+    const decideInsns = decodeFunction(hbc.buf, decideFn);
+    for (let i = 0; i + 1 < decideInsns.length; i++) {
+      const getInsn = decideInsns[i];
+      const jmpInsn = decideInsns[i + 1];
+      if ((getInsn.name !== 'GetById' && getInsn.name !== 'GetByIdLong')
+          || hbc.strings[getInsn.operands[3]] !== 'hasConfirmedNoAgents') {
+        continue;
+      }
+      if (jmpInsn.name !== 'JmpTrue' && jmpInsn.name !== 'JmpTrueLong') continue;
+      if (jmpInsn.operands[1] !== getInsn.operands[0] || jmpInsn.operands[0] <= 0) continue;
+      const targetRel = jmpInsn.rel + jmpInsn.operands[0];
+      const targetInsn = decideInsns.find(x => x.rel === targetRel);
+      if (!targetInsn
+          || (targetInsn.name !== 'LoadConstString' && targetInsn.name !== 'LoadConstStringLongIndex')
+          || hbc.strings[targetInsn.operands[1]] !== 'meetFirstTeammate') {
+        continue;
+      }
+      homeGateNoAgentsJump = {
+        index: decideFn.index,
+        name: decideFn.name,
+        offset: decideFn.offset,
+        bytecodeSize: decideFn.bytecodeSize,
+        abs: jmpInsn.abs,
+        opcodeName: jmpInsn.name,
+        insnLength: jmpInsn.size,
+      };
+      break;
+    }
+    if (!homeGateNoAgentsJump) {
+      throw new Error('Could not find hasConfirmedNoAgents -> meetFirstTeammate jump in HomeGate.decide');
+    }
+  }
+
+  const useRosterLookupBase = findUniqueFunction(
+    hbc,
+    'useRosterLookup',
+    fn => functionStrings(hbc, fn).has('useContext'),
+    'useRosterLookup'
+  );
+  const useRosterInsns = decodeFunction(hbc.buf, useRosterLookupBase);
+  const rosterEnvLoads = useRosterInsns.filter(i => i.name === 'LoadFromEnvironment');
+  if (rosterEnvLoads.length < 2) {
+    throw new Error(`Expected >= 2 LoadFromEnvironment in useRosterLookup, got ${rosterEnvLoads.length}`);
+  }
+  const useRosterLookup = {
+    ...useRosterLookupBase,
+    reactEnvSlot: rosterEnvLoads[0].operands[2],
+    ctxEnvSlot: rosterEnvLoads[1].operands[2],
+  };
+
+  const agentMentionsSplitPlain = findUniqueFunction(
+    hbc,
+    'splitPlain',
+    fn => functionStrings(hbc, fn).has('matchAll'),
+    'AgentMentions.splitPlain'
+  );
+
+  const linkifiedCandidates = (hbc.functionsByName.get('LinkifiedText') || [])
+    .filter(fn => functionStrings(hbc, fn).has('AgentMentions'));
+  const linkifiedTextFn = linkifiedCandidates.length === 1
+    ? linkifiedCandidates[0]
+    : findUniqueFunction(
+        hbc,
+        'LinkifiedSegments',
+        fn => functionStrings(hbc, fn).has('AgentMentions'),
+        'LinkifiedSegments'
+      );
+  const linkifiedInsns = decodeFunction(hbc.buf, linkifiedTextFn);
+  let linkifiedTextMentionGateJump = null;
+  for (let i = 0; i + 2 < linkifiedInsns.length; i++) {
+    const jmpInsn = linkifiedInsns[i];
+    if (jmpInsn.name !== 'JmpFalse' && jmpInsn.name !== 'JmpFalseLong') continue;
+    const windowInsns = linkifiedInsns.slice(i + 1, i + 4);
+    const hasAgentMentions = windowInsns.some(x =>
+      (x.name === 'GetById' || x.name === 'GetByIdLong' || x.name === 'GetByIdShort')
+      && hbc.strings[x.operands[x.operands.length - 1]] === 'AgentMentions'
+    );
+    if (!hasAgentMentions) continue;
+    linkifiedTextMentionGateJump = {
+      index: linkifiedTextFn.index,
+      name: linkifiedTextFn.name,
+      offset: linkifiedTextFn.offset,
+      bytecodeSize: linkifiedTextFn.bytecodeSize,
+      abs: jmpInsn.abs,
+      opcodeName: jmpInsn.name,
+      insnLength: jmpInsn.size,
+    };
+    break;
+  }
+  if (!linkifiedTextMentionGateJump) {
+    throw new Error('Could not find AgentMentions JmpFalse gate in LinkifiedText');
+  }
+
+  const mentionMenu = findUniqueFunction(
+    hbc,
+    'MentionMenu',
+    fn => functionStrings(hbc, fn).has('ComposerMentions'),
+    'MentionMenu'
+  );
+
+  // Rewrite `?anon_0_setGroupMembers` from identity.setGrokBotRoomMembers({ agentId, memberAgentIds })
+  // to gateway.setGroupMembers(id, memberAgentIds) so adding/removing Bots in a Group Chat routes to Host.
+  const setGroupMembersAnon = findUniqueFunction(
+    hbc,
+    '?anon_0_setGroupMembers',
+    fn => {
+      const s = functionStrings(hbc, fn);
+      return s.has('identity') && s.has('setGrokBotRoomMembers');
+    },
+    '?anon_0_setGroupMembers'
+  );
+  const sgmInsns = decodeFunction(hbc.buf, setGroupMembersAnon);
+  const isPropRead = (ins, prop) =>
+    (ins.name === 'GetById' || ins.name === 'GetByIdLong' || ins.name === 'GetByIdShort')
+    && hbc.strings[ins.operands[ins.operands.length - 1]] === prop;
+  let setGroupMembersPatch = null;
+  for (let i = 0; i + 5 < sgmInsns.length; i++) {
+    const i0 = sgmInsns[i];
+    const i1 = sgmInsns[i + 1];
+    const i2 = sgmInsns[i + 2];
+    const i3 = sgmInsns[i + 3];
+    const i4 = sgmInsns[i + 4];
+    const i5 = sgmInsns[i + 5];
+    if (!isPropRead(i0, 'identity') || !isPropRead(i1, 'setGrokBotRoomMembers')) continue;
+    if (!i2.name.startsWith('NewObjectWithBuffer')) continue;
+    if (i3.name !== 'PutOwnBySlotIdx' || i4.name !== 'PutOwnBySlotIdx' || i5.name !== 'Call2') continue;
+    if (i1.operands[1] !== i0.operands[0] || i3.operands[0] !== i2.operands[0] || i4.operands[0] !== i2.operands[0]) continue;
+    if (i5.operands[1] !== i1.operands[0] || i5.operands[2] !== i0.operands[0] || i5.operands[3] !== i2.operands[0]) continue;
+    const span = (i5.abs + i5.size) - i0.abs;
+    const gatewaySid = requireStringId(hbc, 'gateway');
+    const setGroupSid = requireStringId(hbc, 'setGroupMembers');
+    const encodeIdOp = (dst, obj, cache, sid) => {
+      const b = Buffer.alloc(sid < 65536 ? 6 : 8);
+      b[0] = sid < 65536 ? HBC98_OPCODES.GetById : HBC98_OPCODES.GetByIdLong;
+      b[1] = dst; b[2] = obj; b[3] = cache;
+      if (sid < 65536) b.writeUInt16LE(sid, 4); else b.writeUInt32LE(sid, 4);
+      return b;
+    };
+    const core = Buffer.concat([
+      encodeIdOp(i0.operands[0], i0.operands[1], i0.operands[2], gatewaySid),
+      encodeIdOp(i1.operands[0], i1.operands[1], i1.operands[2], setGroupSid),
+      Buffer.from([
+        HBC98_OPCODES.Call3,
+        i5.operands[0],
+        i1.operands[0],
+        i0.operands[0],
+        i3.operands[1],
+        i4.operands[1],
+      ]),
+    ]);
+    const rem = span - core.length;
+    if (rem < 0 || rem === 1) {
+      throw new Error(`Cannot fit gateway.setGroupMembers call (${core.length}B) into ${span}B`);
+    }
+    const nopReg = Math.max(i0.operands[0], i0.operands[1], i1.operands[0], i3.operands[1], i4.operands[1], i5.operands[0]) + 1;
+    const pads = [];
+    if (rem % 2 === 1) pads.push(Buffer.from([HBC98_OPCODES.Mov, nopReg, nopReg]));
+    const undefPairs = Math.floor((rem - (rem % 2 === 1 ? 3 : 0)) / 2);
+    for (let k = 0; k < undefPairs; k++) pads.push(Buffer.from([HBC98_OPCODES.LoadConstUndefined, nopReg]));
+    const patchBytes = Buffer.concat([core, ...pads]);
+    if (patchBytes.length !== span) throw new Error(`setGroupMembers patch length ${patchBytes.length} !== ${span}`);
+    setGroupMembersPatch = {
+      index: setGroupMembersAnon.index,
+      name: setGroupMembersAnon.name,
+      offset: setGroupMembersAnon.offset,
+      bytecodeSize: setGroupMembersAnon.bytecodeSize,
+      abs: i0.abs,
+      span,
+      bytes: patchBytes,
+    };
+    break;
+  }
+  if (!setGroupMembersPatch) {
+    throw new Error('Could not locate identity.setGrokBotRoomMembers call sequence in ?anon_0_setGroupMembers');
+  }
+
+  // Group Chat notifications toggle in `ProfileIndexRows`
+  const profileIndexRows = findUniqueFunction(
+    hbc,
+    'ProfileIndexRows',
+    fn => {
+      const s = functionStrings(hbc, fn);
+      return ['group', 'ProfileIndex', 'sections'].every(k => s.has(k));
+    },
+    'ProfileIndexRows'
+  );
+  const botIndexRows = findUniqueFunction(
+    hbc,
+    'BotIndexRows',
+    fn => {
+      const s = functionStrings(hbc, fn);
+      return ['BotApprovalsGroup', 'NotificationsToggle'].every(k => s.has(k));
+    },
+    'BotIndexRows'
+  );
+  const pirInsns = decodeFunction(hbc.buf, profileIndexRows);
+  const pirGetParent = pirInsns.find(i => i.name === 'GetParentEnvironment');
+  if (!pirGetParent) throw new Error('Could not find GetParentEnvironment in ProfileIndexRows');
+  const pirEnvReg = pirGetParent.operands[0];
+  let pirJsxEnvSlot = null;
+  let pirProfileIndexEnvSlot = null;
+  let pirBotIndexRowsEnvSlot = null;
+  let pirIndexSectionsEnvSlot = null;
+  for (let i = 0; i + 1 < pirInsns.length; i++) {
+    const ins = pirInsns[i];
+    if (ins.name === 'LoadFromEnvironment' && ins.operands[1] === pirEnvReg) {
+      const next = pirInsns[i + 1];
+      if (isPropRead(next, 'jsx') && next.operands[1] === ins.operands[0]) {
+        pirJsxEnvSlot = ins.operands[2];
+      } else if (isPropRead(next, 'ProfileIndex') && next.operands[1] === ins.operands[0]) {
+        pirProfileIndexEnvSlot = ins.operands[2];
+      }
+    }
+    if (ins.name === 'Call3') {
+      const compReg = ins.operands[3];
+      for (let j = i - 1; j >= 0; j--) {
+        const prev = pirInsns[j];
+        if (prev.operands[0] === compReg) {
+          if (prev.name === 'LoadFromEnvironment' && prev.operands[1] === pirEnvReg) {
+            if (pirBotIndexRowsEnvSlot === null) pirBotIndexRowsEnvSlot = prev.operands[2];
+            else pirIndexSectionsEnvSlot = prev.operands[2];
+          }
+          break;
+        }
+      }
+    }
+  }
+  const birInsns = decodeFunction(hbc.buf, botIndexRows);
+  const birGetParent = birInsns.find(i => i.name === 'GetParentEnvironment');
+  if (!birGetParent) throw new Error('Could not find GetParentEnvironment in BotIndexRows');
+  const birEnvReg = birGetParent.operands[0];
+  let pirNotificationsToggleEnvSlot = null;
+  for (let i = 0; i + 1 < birInsns.length; i++) {
+    const ins = birInsns[i];
+    if (ins.name === 'LoadFromEnvironment' && ins.operands[1] === birEnvReg) {
+      const next = birInsns[i + 1];
+      if (isPropRead(next, 'NotificationsToggle') && next.operands[1] === ins.operands[0]) {
+        pirNotificationsToggleEnvSlot = ins.operands[2];
+        break;
+      }
+    }
+  }
+  if (
+    pirJsxEnvSlot === null || pirProfileIndexEnvSlot === null
+    || pirBotIndexRowsEnvSlot === null || pirIndexSectionsEnvSlot === null
+    || pirNotificationsToggleEnvSlot === null
+  ) {
+    throw new Error(
+      `Missing ProfileIndexRows/BotIndexRows env slots (jsx=${pirJsxEnvSlot}, `
+      + `ProfileIndex=${pirProfileIndexEnvSlot}, BotIndexRows=${pirBotIndexRowsEnvSlot}, `
+      + `IndexSections=${pirIndexSectionsEnvSlot}, NotificationsToggle=${pirNotificationsToggleEnvSlot})`
+    );
+  }
+
   const anchors = {
     canRecord: findUniqueFunction(hbc, 'canRecord', fn => functionStrings(hbc, fn).has('identity'), 'canRecord'),
     record: findUniqueFunction(hbc, 'record', fn => {
@@ -1277,6 +1940,15 @@ export function discoverHbcAnchors(origBuf) {
       return s.has('baseMetadata') && s.has('flushScheduled');
     }, 'log'),
     isStatsigDisabled: findUniqueFunction(hbc, 'isStatsigDisabled', () => true, 'isStatsigDisabled'),
+    servedDynamicConfig: (() => {
+      const matches = hbc.functions.filter(
+        (fn) => fn.name === 'servedDynamicConfig' && functionStrings(hbc, fn).has('dynamicConfigOverrides'),
+      );
+      if (matches.length > 1) {
+        throw new Error(`Ambiguous servedDynamicConfig (${matches.length} matches)`);
+      }
+      return matches[0] ?? null;
+    })(),
     shouldFetch: findUniqueFunction(hbc, 'shouldFetch', fn => functionStrings(hbc, fn).has('realIdentityOf'), 'shouldFetch'),
     sandStatsigNetworkUrlAllowed: findUniqueFunction(hbc, 'sandStatsigNetworkUrlAllowed', () => true, 'sandStatsigNetworkUrlAllowed'),
     sandSentryInit: findUniqueFunction(hbc, 'init', fn => {
@@ -1302,9 +1974,286 @@ export function discoverHbcAnchors(origBuf) {
     pssJsxEnvSlot,
     reactModuleId,
     rnModuleId,
+    firstRunPhaseSeen,
+    homeGateNoAgentsJump,
+    useRosterLookup,
+    agentMentionsSplitPlain,
+    linkifiedTextMentionGateJump,
+    mentionMenu,
+    setGroupMembersPatch,
+    profileIndexRows,
+    pirJsxEnvSlot,
+    pirProfileIndexEnvSlot,
+    pirBotIndexRowsEnvSlot,
+    pirIndexSectionsEnvSlot,
+    pirNotificationsToggleEnvSlot,
   };
 
   return { hbc, anchors };
+}
+
+// Feature gates whose SandFeatureFlags default is switched to true in the paired (gateway-template)
+// bundle. Statsig is stubbed off (isStatsigDisabled -> true), so resolveFeatureGate returns each flag's
+// `default` once buildPinnedGate/overrideOf have nothing for it. The official 1.26/1.27 bundles declare
+// `voiceCall: { name: "sand_voice_call", default: false }`, and every Voice Call entry
+// (useSeatsVoiceCallEntry, useStartChatVoiceCall, isVoiceCallEnabled -> VoiceCallDial.canOfferStart)
+// reads that gate, so without this edit the app never shows the call button. The call itself is
+// already redirected (MintSandVoiceCallSecret -> /local/voice/session, realtime -> /local/voice/realtime).
+export const ENABLED_DEFAULT_FEATURE_GATES = ['sand_voice_call'];
+
+export const OPTIONAL_ENABLED_DEFAULT_FEATURE_GATES = [
+  'sand_mobile_menu_reply_suggestions',
+  'sand_mobile_double_tap_like',
+  'sand_mobile_back_unread_chip',
+  'sand_mobile_expand_composer',
+  'sand_mobile_paste_as_document',
+  'sand_mobile_inline_text_selection',
+  'sand_mobile_find_in_chat_full_history',
+  'sand_mobile_chat_header_call_button',
+  'sand_mobile_voice_call_android_bluetooth_fallback',
+  'sand_mobile_voice_call_hold_through_interruption',
+  'sand_mobile_voice_mic_watchdog',
+  'sand_mobile_unified_lightbox',
+  'sand_mobile_lightbox_thumbnail_scrub',
+  'sand_mobile_lightbox_media_actions',
+  'sand_mobile_lightbox_composer',
+  'sand_mobile_composer_recent_photos',
+  'sand_mobile_composer_live_camera',
+  'sand_mobile_card_reactions',
+  'sand_mobile_card_lift_menu',
+  'sand_mobile_message_lift_menu',
+  'sand_mobile_documents',
+  'sand_mobile_library_search',
+  'sand_mobile_multiplayer_bots_v2',
+  'sand_mobile_link_preview',
+  'sand_mobile_rich_link_cards',
+  'sand_mobile_streaming_dictation',
+  'sand_mobile_open_shared_pages',
+  'sand_mobile_android_home_widgets',
+];
+
+const SERIALIZED_VALUE_WIDTH = { 4: 4, 5: 2, 6: 1 }; // long / short / byte string ids
+
+/**
+ * Locates the serialized `default: false` of each `{ name: <gate>, default }` SandFeatureFlags literal.
+ * Returns `{ mode: 'literal-tag', ... }` when unique, or `{ mode: 'tail-fn', ... }` when shared.
+ */
+export function findFeatureGateDefaultSites(buf, gateNames = ENABLED_DEFAULT_FEATURE_GATES, { optional = false } = {}) {
+  const L = readLayout(buf);
+  if (!L) throw new Error('Unable to read HBC layout for feature gate defaults');
+  const strings = readAllStrings(buf, L);
+  const objOps = new Set(['NewObjectWithBuffer', 'NewObjectWithBufferLong'].map(opcodeIndex));
+  const arrOps = new Set(['NewArrayWithBuffer', 'NewArrayWithBufferLong'].map(opcodeIndex));
+  const wanted = new Set(gateNames);
+  const refs = [];
+  const found = new Map(gateNames.map(name => [name, []]));
+  for (let i = 0; i < L.functionCount; i++) {
+    const fn = readFunction(buf, L, i);
+    const body = fn.overflowed ? fn.fullHeader : fn;
+    if (!body || !body.size) continue;
+    walkInstructions(buf, body.offset, body.size, (rel, spec, ops) => {
+      if (arrOps.has(spec.id)) { refs.push(ops[3]); return; }
+      if (!objOps.has(spec.id)) return;
+      refs.push(ops[2]);
+      const keys = shapeKeys(buf, L, ops[1], strings);
+      if (!keys || keys.length !== 2 || keys[0] !== 'name' || keys[1] !== 'default') return;
+      const { values } = decodeLiteralValues(buf, L, L.lvOff, ops[2], 2, strings);
+      if (wanted.has(values[0])) {
+        found.get(values[0]).push({
+          functionIndex: i,
+          fn,
+          body,
+          literalOffset: ops[2],
+          values,
+          objRelAfter: rel + spec.size,
+          objReg: ops[0],
+        });
+      }
+    });
+  }
+  const results = [];
+  for (const name of gateNames) {
+    const list = found.get(name);
+    if (list.length === 0 && optional) continue;
+    if (list.length !== 1) throw new Error(`Expected exactly 1 SandFeatureFlags literal for ${name}, got ${list.length}`);
+    const [{ functionIndex, fn, body, literalOffset, values, objRelAfter, objReg }] = list;
+    if (values[1] === true && optional) continue;
+    if (values[1] !== false) throw new Error(`${name} default is ${JSON.stringify(values[1])}, expected false`);
+    const start = L.lvOff + literalOffset;
+    const nameTag = buf[start];
+    const width = SERIALIZED_VALUE_WIDTH[(nameTag >> 4) & 7];
+    if ((nameTag & 0x8f) !== 1 || !width) throw new Error(`${name}: unexpected name tag 0x${nameTag.toString(16)}`);
+    const tagOffset = start + 1 + width;
+    if (buf[tagOffset] !== ((TAG_FALSE << 4) | 1)) throw new Error(`${name}: default is not a single FALSE tag`);
+    const shared = refs.filter(off => off >= literalOffset && off <= tagOffset - L.lvOff);
+    if (shared.length === 1) {
+      results.push({ mode: 'literal-tag', name, functionIndex, literalOffset, tagOffset });
+      continue;
+    }
+    // Literal bytes are shared with other objects: clone this small gate factory into the tail
+    // and set slot 1 (`default`) = true explicitly right after NewObjectWithBuffer[Long].
+    let hasJumps = false;
+    let maxReg = objReg;
+    walkInstructions(buf, body.offset, body.size, (_rel, spec, ops) => {
+      if (spec.operands.some(t => t === 'Addr8' || t === 'Addr32')) hasJumps = true;
+      for (let k = 0; k < spec.operands.length; k++) {
+        if (spec.operands[k] === 'Reg8' && ops[k] > maxReg) maxReg = ops[k];
+      }
+    });
+    if (hasJumps) throw new Error(`${name}: shared literal in jumping factory fn#${functionIndex}`);
+    results.push({
+      mode: 'tail-fn',
+      name,
+      functionIndex,
+      fn,
+      body,
+      objRelAfter,
+      objReg,
+      tempReg: Math.min(maxReg + 1, 250),
+    });
+  }
+  return results;
+}
+
+/** Rewrites each non-shared site's FALSE tag into a TRUE tag (same length, payload-free). */
+export function enableFeatureGateDefaults(buf, sites) {
+  for (const site of sites) {
+    if (site.mode === 'tail-fn') continue;
+    if (buf[site.tagOffset] !== ((TAG_FALSE << 4) | 1)) throw new Error(`${site.name}: default tag moved`);
+    buf[site.tagOffset] = (TAG_TRUE << 4) | 1;
+  }
+  return buf;
+}
+
+const STREAM_STT_RPC = '/aiserver.v1.AiService/StreamSttSSE';
+
+/**
+ * Locates `StreamSttSSE`'s `if (!validAccessToken) throw SandNetError({ kind: "notAuthenticated" })`
+ * guard so paired Host devices can open `/aiserver.v1.AiService/StreamSttSSE` with their gateway token.
+ */
+export function findStreamSttSseGuardSites(buf) {
+  const L = readLayout(buf);
+  if (!L) throw new Error('Unable to read HBC layout for StreamSttSSE guard');
+  const strings = readAllStrings(buf, L);
+  if (!strings.includes(STREAM_STT_RPC)) return [];
+  const strOps = new Set(['LoadConstString', 'LoadConstStringLongIndex'].map(opcodeIndex));
+  const getOps = new Set(['GetById', 'GetByIdLong', 'GetByIdShort'].map(opcodeIndex));
+  const sites = [];
+
+  for (let i = 0; i < L.functionCount; i++) {
+    const fn = readFunction(buf, L, i);
+    const body = fn.overflowed ? fn.fullHeader : fn;
+    if (!body || !body.size) continue;
+    let hasStt = false;
+    let hasToken = false;
+    const insns = [];
+    walkInstructions(buf, body.offset, body.size, (rel, spec, ops) => {
+      insns.push({ rel, name: spec.name, id: spec.id, size: spec.size, ops });
+      if (strOps.has(spec.id) && strings[ops[1]] === STREAM_STT_RPC) hasStt = true;
+      if (getOps.has(spec.id) && strings[ops[ops.length - 1]] === 'validAccessToken') hasToken = true;
+    });
+    if (!hasStt || !hasToken) continue;
+
+    for (let k = 0; k + 1 < insns.length; k++) {
+      const a = insns[k];
+      const b = insns[k + 1];
+      if (a.name === 'LoadFromEnvironment' && (b.name === 'JStrictEqualLong' || b.name === 'JStrictEqual') && b.ops[1] === a.ops[0] && b.ops[0] > 50) {
+        sites.push({ functionIndex: i, abs: body.offset + b.rel, rel: b.rel, insnLength: b.size, opcodeName: b.name });
+        break;
+      }
+    }
+  }
+  if (sites.length === 0) throw new Error(`Bundle defines ${STREAM_STT_RPC} but no auth guard site was found`);
+  return sites;
+}
+
+export function allowLocalStreamSttSse(buf, sites) {
+  for (const site of sites) {
+    if (site.opcodeName === 'JStrictEqualLong' && site.insnLength === 7) {
+      const jump = Buffer.alloc(7);
+      jump[0] = HBC98_OPCODES.JmpLong;
+      jump.writeInt32LE(7, 1);
+      jump[5] = HBC98_OPCODES.LoadConstUndefined;
+      jump[6] = 0;
+      jump.copy(buf, site.abs);
+    } else if (site.opcodeName === 'JStrictEqual' && site.insnLength === 4) {
+      Buffer.from([opcodeIndex('Jmp'), 4, HBC98_OPCODES.LoadConstUndefined, 0]).copy(buf, site.abs);
+    } else {
+      throw new Error(`Unexpected StreamSttSSE guard opcode: ${site.opcodeName} (${site.insnLength}B)`);
+    }
+  }
+  return buf;
+}
+
+const REALTIME_ENDPOINT_ERR = ' is not the Sand voice-call realtime endpoint';
+
+/**
+ * Locates `credential.websocketUrl.startsWith("wss://api.x.ai/")` in `XaiRealtimeSession` (1.27.0+)
+ * so gateway-template can bypass the origin assertion when routing to a paired Host `/local/voice/realtime`.
+ */
+export function findRealtimeEndpointCheckSites(buf) {
+  const L = readLayout(buf);
+  if (!L) throw new Error('Unable to read HBC layout for realtime endpoint check');
+  const strings = readAllStrings(buf, L);
+  const strOps = new Set(['LoadConstString', 'LoadConstStringLongIndex'].map(opcodeIndex));
+  const call2Op = opcodeIndex('Call2');
+  const jmpTrueOp = opcodeIndex('JmpTrue');
+  const jmpTrueLongOp = opcodeIndex('JmpTrueLong');
+  const hasEndpointStrings = strings.includes(REALTIME_ENDPOINT_ERR);
+  const sites = [];
+
+  for (let i = 0; i < L.functionCount; i++) {
+    const fn = readFunction(buf, L, i);
+    const body = fn.overflowed ? fn.fullHeader : fn;
+    if (!body || !body.size) continue;
+    const insns = [];
+    const errRels = [];
+    walkInstructions(buf, body.offset, body.size, (rel, spec, ops) => {
+      insns.push({ rel, id: spec.id, ops });
+      if (strOps.has(spec.id) && strings[ops[1]] === REALTIME_ENDPOINT_ERR) {
+        errRels.push(rel);
+      }
+    });
+    if (errRels.length === 0) continue;
+
+    let matched = false;
+    for (let k = 0; k + 1 < insns.length; k++) {
+      const callInsn = insns[k];
+      const jmpInsn = insns[k + 1];
+      if (callInsn.id !== call2Op) continue;
+      if (jmpInsn.id !== jmpTrueOp && jmpInsn.id !== jmpTrueLongOp) continue;
+      if (jmpInsn.ops[1] !== callInsn.ops[0] || jmpInsn.ops[0] <= 0) continue;
+      const targetRel = jmpInsn.rel + jmpInsn.ops[0];
+      if (!errRels.some(r => r > jmpInsn.rel && r < targetRel)) continue;
+      sites.push({
+        functionIndex: i,
+        call2AbsOff: body.offset + callInsn.rel,
+        call2Rel: callInsn.rel,
+        jmpTargetRel: targetRel,
+      });
+      matched = true;
+      break;
+    }
+    if (!matched) {
+      throw new Error(`Function ${i} references ${REALTIME_ENDPOINT_ERR} without expected Call2 + JmpTrue guard`);
+    }
+  }
+  if (hasEndpointStrings && sites.length === 0) {
+    throw new Error(`Bundle defines ${REALTIME_ENDPOINT_ERR} but no realtime endpoint check site was found`);
+  }
+  return sites;
+}
+
+/** Overwrites the 5-byte Call2 guard with a 5-byte JmpLong straight to the pass continuation. */
+export function allowLocalVoiceRealtimeEndpoint(buf, sites) {
+  for (const site of sites) {
+    if (buf[site.call2AbsOff] !== HBC98_OPCODES.Call2) {
+      throw new Error(`Expected Call2 opcode at 0x${site.call2AbsOff.toString(16)}, got ${buf[site.call2AbsOff]}`);
+    }
+    buf[site.call2AbsOff] = HBC98_OPCODES.JmpLong;
+    buf.writeInt32LE(site.jmpTargetRel - site.call2Rel, site.call2AbsOff + 1);
+  }
+  return buf;
 }
 
 function writeFooterSha1AndLength(buf) {
@@ -1379,6 +2328,12 @@ export function buildAndroidHbcRecipes(origBuf) {
     Buffer.from([HBC98_OPCODES.LoadParam, 0, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.appsFlyerStart.offset);
     Buffer.from([HBC98_OPCODES.LoadConstUndefined, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.log.offset);
     Buffer.from([HBC98_OPCODES.LoadConstTrue, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.isStatsigDisabled.offset);
+    if (anchors.servedDynamicConfig) {
+      if (anchors.servedDynamicConfig.bytecodeSize < 4) {
+        throw new Error(`servedDynamicConfig (${anchors.servedDynamicConfig.bytecodeSize}B) too small for 4B stub`);
+      }
+      Buffer.from([HBC98_OPCODES.LoadConstUndefined, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.servedDynamicConfig.offset);
+    }
     Buffer.from([HBC98_OPCODES.LoadConstFalse, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.shouldFetch.offset);
     Buffer.from([HBC98_OPCODES.LoadConstFalse, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.sandStatsigNetworkUrlAllowed.offset);
     Buffer.from([HBC98_OPCODES.LoadParam, 0, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.brazeStart.offset);
@@ -1542,6 +2497,47 @@ export function buildAndroidHbcRecipes(origBuf) {
     }
   }
 
+  const featureGateDefaults = [
+    ...findFeatureGateDefaultSites(origBuf, ENABLED_DEFAULT_FEATURE_GATES, { optional: false }),
+    ...findFeatureGateDefaultSites(origBuf, OPTIONAL_ENABLED_DEFAULT_FEATURE_GATES, { optional: true }),
+  ];
+  const tailGateSpecs = [];
+  const putOwnBySlotIdxOp = opcodeIndex('PutOwnBySlotIdx');
+  for (const site of featureGateDefaults) {
+    if (site.mode !== 'tail-fn') continue;
+    const fnMeta = hbc.functions[site.functionIndex];
+    const origBody = origBuf.subarray(site.body.offset, site.body.offset + site.body.size);
+    const patchInsert = Buffer.from([
+      HBC98_OPCODES.LoadConstTrue, site.tempReg,
+      putOwnBySlotIdxOp, site.objReg, site.tempReg, 1,
+    ]);
+    const clonedBody = Buffer.concat([
+      origBody.subarray(0, site.objRelAfter),
+      patchInsert,
+      origBody.subarray(site.objRelAfter),
+    ]);
+    let lfhOff = fnMeta.overflow ? fnMeta.largeOff : 0;
+    if (!fnMeta.overflow) {
+      lfhOff = lfhCursor;
+      lfhCursor += FULL_HDR_SIZE;
+      newLfhs.push(Buffer.alloc(FULL_HDR_SIZE));
+    }
+    tailGateSpecs.push({ site, fnMeta, clonedBody, lfhOff });
+  }
+
+  const rosterCaptureBody = buildRosterLookupCaptureBody(hbc, anchors.useRosterLookup);
+  const splitPlainBody = buildAgentMentionsSplitPlainBody(hbc);
+  const profileIndexRowsBody = buildProfileIndexRowsBody(hbc, anchors);
+  const postLfhBase = lfhCursor;
+  const rosterCaptureOff = postLfhBase;
+  const splitPlainOff = rosterCaptureOff + rosterCaptureBody.bytecode.length;
+  const profileIndexRowsOff = splitPlainOff + splitPlainBody.bytecode.length;
+  let extraTailCursor = profileIndexRowsOff + profileIndexRowsBody.bytecode.length;
+  for (const spec of tailGateSpecs) {
+    spec.offset = extraTailCursor;
+    extraTailCursor += spec.clonedBody.length;
+  }
+
   const gatewayBuf = Buffer.concat([
     origBuf.subarray(0, tailBase),
     labelHelperBody,
@@ -1554,12 +2550,59 @@ export function buildAndroidHbcRecipes(origBuf) {
     cardBodies.pssOnPressFn.bytecode,
     lfhPad,
     ...newLfhs,
+    rosterCaptureBody.bytecode,
+    splitPlainBody.bytecode,
+    profileIndexRowsBody.bytecode,
+    ...tailGateSpecs.map(s => s.clonedBody),
     Buffer.alloc(FOOTER_SIZE),
   ]);
   applyCommonUnpairedEdits(gatewayBuf);
 
   // stampSender -> LoadConstUndefined r0; Ret r0 (gateway-template only)
   Buffer.from([HBC98_OPCODES.LoadConstUndefined, 0, HBC98_OPCODES.Ret, 0]).copy(gatewayBuf, anchors.stampSender.offset);
+
+  // Paired-only 1.27.0+ onboarding / empty-roster traps:
+  // 1) FirstRunPhase.seen -> true so dev-gateway mode never falls into FirstRunFlow (where createAgentFromTemplate throws).
+  // 2) HomeGate.decide -> skip meetFirstTeammate jump when hasConfirmedNoAgents is true so 0-Bot accounts reach Home.
+  if (anchors.firstRunPhaseSeen) {
+    Buffer.from([HBC98_OPCODES.LoadConstTrue, 0, HBC98_OPCODES.Ret, 0]).copy(gatewayBuf, anchors.firstRunPhaseSeen.offset);
+  }
+  if (anchors.homeGateNoAgentsJump) {
+    const j = anchors.homeGateNoAgentsJump;
+    if (j.opcodeName === 'JmpTrue') {
+      gatewayBuf.writeInt8(j.insnLength, j.abs + 1);
+    } else if (j.opcodeName === 'JmpTrueLong') {
+      gatewayBuf.writeInt32LE(j.insnLength, j.abs + 1);
+    } else {
+      throw new Error(`Unexpected HomeGate jump opcode: ${j.opcodeName}`);
+    }
+  }
+
+  // Enabled feature gates -> true (gateway-template only; shared-literal gates get tail-cloned bodies)
+  enableFeatureGateDefaults(gatewayBuf, featureGateDefaults);
+  for (const spec of tailGateSpecs) {
+    const { fnMeta, clonedBody, offset: bodyOff, lfhOff, site } = spec;
+    encodeLargeFuncHeader({
+      offset: bodyOff,
+      paramCount: fnMeta.paramCount,
+      loopDepth: fnMeta.loopDepth,
+      bytecodeSize: clonedBody.length,
+      nameId: fnMeta.nameId,
+      numberRegCount: fnMeta.numberRegCount,
+      nonPointerRegCount: fnMeta.nonPointerRegCount,
+      frameSize: Math.max(fnMeta.frameSize, site.tempReg + 1),
+      readCacheSize: fnMeta.readCacheSize,
+      writeCacheSize: fnMeta.writeCacheSize,
+      flags: fnMeta.flags || 5,
+    }).subarray(0, 37).copy(gatewayBuf, lfhOff);
+    if (!fnMeta.overflow) {
+      writeOverflowSmallHeader(gatewayBuf, fnMeta.smallOff, lfhOff);
+    }
+  }
+  const realtimeCheckSites = findRealtimeEndpointCheckSites(origBuf);
+  allowLocalVoiceRealtimeEndpoint(gatewayBuf, realtimeCheckSites);
+  const streamSttGuardSites = findStreamSttSseGuardSites(origBuf);
+  allowLocalStreamSttSse(gatewayBuf, streamSttGuardSites);
 
   // Point DevGatewayOverride.read SmallFuncHeader to readLfhOff
   writeOverflowSmallHeader(gatewayBuf, anchors.read.smallOff, readLfhOff);
@@ -1621,6 +2664,44 @@ export function buildAndroidHbcRecipes(origBuf) {
       }).subarray(0, 37).copy(gatewayBuf, spec.lfhOff);
     } else {
       writeOverflowSmallHeader(gatewayBuf, spec.fn.smallOff, spec.lfhOff);
+    }
+  }
+
+  // Gateway-only group `@bot` mentions, gateway.setGroupMembers & Group NotificationsToggle
+  anchors.setGroupMembersPatch.bytes.copy(gatewayBuf, anchors.setGroupMembersPatch.abs);
+  for (const [fn, body, bodyOff] of [
+    [anchors.useRosterLookup, rosterCaptureBody, rosterCaptureOff],
+    [anchors.agentMentionsSplitPlain, splitPlainBody, splitPlainOff],
+    [anchors.profileIndexRows, profileIndexRowsBody, profileIndexRowsOff],
+  ]) {
+    if (!fn.overflow) {
+      throw new Error(`Expected ${fn.name} fn#${fn.index} to already use a LargeFuncHeader`);
+    }
+    encodeLargeFuncHeader({
+      offset: bodyOff,
+      paramCount: fn.paramCount,
+      loopDepth: 0,
+      bytecodeSize: body.bytecode.length,
+      nameId: fn.nameId,
+      numberRegCount: 0,
+      nonPointerRegCount: 0,
+      frameSize: body.frameSize,
+      readCacheSize: body.readCacheSize,
+      writeCacheSize: body.writeCacheSize,
+      flags: fn.flags || 5,
+    }).subarray(0, 37).copy(gatewayBuf, fn.largeOff);
+  }
+  {
+    const jmp = anchors.linkifiedTextMentionGateJump;
+    if (jmp.opcodeName === 'JmpFalse' && jmp.insnLength === 3) {
+      Buffer.from([HBC98_OPCODES.Mov, 0, 0]).copy(gatewayBuf, jmp.abs);
+    } else if (jmp.opcodeName === 'JmpFalseLong' && jmp.insnLength === 6) {
+      Buffer.from([
+        HBC98_OPCODES.Mov, 0, 0,
+        HBC98_OPCODES.Mov, 0, 0,
+      ]).copy(gatewayBuf, jmp.abs);
+    } else {
+      throw new Error(`Unexpected LinkifiedText gate opcode: ${jmp.opcodeName} (${jmp.insnLength}B)`);
     }
   }
 
@@ -1691,6 +2772,8 @@ export function buildAndroidHbcRecipes(origBuf) {
     anchors: Object.fromEntries(
       Object.entries(anchors).map(([k, v]) => [k, typeof v === 'object' && v ? { index: v.index, name: v.name, offset: v.offset, size: v.bytecodeSize } : v])
     ),
+    featureGateDefaults,
+    realtimeCheckSites,
     unpairedBuf,
     gatewayBuf,
     gatewayMeta,
@@ -1741,6 +2824,8 @@ function main() {
     urlKey: result.gatewayMeta.urlKey,
     tokenKey: result.gatewayMeta.tokenKey,
     anchors: result.anchors,
+    featureGateDefaults: result.featureGateDefaults,
+    realtimeCheckSites: result.realtimeCheckSites,
   };
 
   if (outDir && !dryRun) {

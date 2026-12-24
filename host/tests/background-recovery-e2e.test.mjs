@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// Real-seed end-to-end checks for background work on the 2bb5e41 Host:
+// Real-seed end-to-end checks for background work on the 7891cb0 Host:
 //   ROKBOT_TEST_HOST_SEED=/tmp/rokbot-seed/seed node --test host/tests/background-recovery-e2e.test.mjs
 const configuredSeed = process.env.ROKBOT_TEST_HOST_SEED || process.env.PROKBOT_TEST_HOST_SEED;
 
@@ -26,7 +26,7 @@ async function realHostHarness(t, { env: extraEnv = {} } = {}) {
   const { loadRecoveredHostCore } = await import('../runtime/recovered-host-core.mjs');
   const HOST_DIR = resolve(import.meta.dirname, '..');
 
-  const stateDir = await realpath(await mkdtemp(join(tmpdir(), 'rokbot-2bb5e41-background-')));
+  const stateDir = await realpath(await mkdtemp(join(tmpdir(), 'rokbot-7891cb0-background-')));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
   const workSeed = join(stateDir, 'seed');
   await cp(configuredSeed, workSeed, { recursive: true });
@@ -38,6 +38,7 @@ async function realHostHarness(t, { env: extraEnv = {} } = {}) {
   const textOf = (message) => (Array.isArray(message?.content)
     ? message.content.filter((part) => part?.type === 'text').map((part) => part.text).join('\n')
     : String(message?.content ?? ''));
+  const withoutReminders = (text) => text.replace(/<system_reminder>[\s\S]*?<\/system_reminder>/g, '').trim();
   const sse = (res, delta, finish) => res.write(`data: ${JSON.stringify({ id: 'c', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
   const toolCall = (res, name, args, id) => {
     sse(res, { role: 'assistant', tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, null);
@@ -70,17 +71,21 @@ async function realHostHarness(t, { env: extraEnv = {} } = {}) {
     const messages = Array.isArray(body.messages) ? body.messages : [];
     const system = messages.filter((m) => m?.role === 'system').map(textOf).join('\n');
     const users = messages.filter((m) => m?.role === 'user').map(textOf);
-    const lastUser = [...messages].reverse().find((m) => m?.role === 'user');
-    const answered = messages.slice(messages.lastIndexOf(lastUser) + 1).some((m) => m?.role === 'tool');
+    const lastUser = [...messages].reverse().find((m) => m?.role === 'user' && withoutReminders(textOf(m)));
+    const tail = messages.slice(messages.lastIndexOf(lastUser) + 1);
+    const toolsAfter = tail.filter((m) => m?.role === 'tool').map(textOf);
+    const calledAfter = tail.flatMap((m) => Array.isArray(m?.tool_calls) ? m.tool_calls.map((c) => c?.function?.name) : []);
+    const answered = toolsAfter.length > 0;
     calls++;
     if (system.includes('GROK_BOT_MEMORY_EXTRACTION')) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       say(res, 'Done.');
       return;
     }
-    // A subagent conversation starts from the Task prompt; the parent's history always holds DISPATCH_.
-    const isParent = users.some((text) => /DISPATCH_(OK|FAIL|HANG|SLOW)/.test(text));
-    const subTask = isParent ? undefined : users.find((text) => /SUBTASK_(OK|FAIL|HANG|SLOW)/.test(text));
+    // A subagent conversation starts from the Task prompt; f998b54 also quotes <parent_conversation>.
+    const withoutParentContext = (s) => s.replace(/<parent_conversation>[\s\S]*?<\/parent_conversation>/g, '');
+    const isParent = users.some((t) => /DISPATCH_(OK|FAIL|HANG|SLOW)/.test(withoutParentContext(t)));
+    const subTask = isParent ? undefined : users.map(withoutParentContext).find((t) => /SUBTASK_(OK|FAIL|HANG|SLOW)/.test(t));
     if (subTask) {
       subagentPrompts.push(subTask);
       if (subTask.includes('SUBTASK_FAIL')) {
@@ -105,26 +110,33 @@ async function realHostHarness(t, { env: extraEnv = {} } = {}) {
       return;
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    const text = textOf(lastUser);
-    if (answered) {
-      for (const m of messages.slice(messages.lastIndexOf(lastUser) + 1)) if (m?.role === 'tool') toolResults.push(textOf(m));
-      say(res, 'Done.');
-      return;
-    }
-    parentPrompts.push(text);
+    const text = withoutReminders(textOf(lastUser));
+    if (toolsAfter.length === 0) parentPrompts.push(text);
     const check = text.includes('GROK_BOT_HIDDEN_PROMPT') ? null : text.match(/CHECK_SUBAGENT (sand-subagent-[0-9a-f-]+)/);
-    if (check) {
+    if (check && !answered) {
       toolCall(res, 'CallDynamicTool', { namespace: 'cursor', toolName: 'CheckSubagent', arguments: { id: check[1] } }, `call_${calls}`);
       return;
     }
     // Host wake prompts quote earlier prompts; only a user message dispatches.
     const dispatch = text.includes('GROK_BOT_HIDDEN_PROMPT') ? null : text.match(/DISPATCH_(OK|FAIL|HANG|SLOW)/);
     if (dispatch) {
-      toolCall(res, 'CallDynamicTool', {
-        namespace: 'cursor',
-        toolName: 'Task',
-        arguments: { description: `probe ${dispatch[1].toLowerCase()}`, prompt: `SUBTASK_${dispatch[1]}: compute the answer and report it`, subagent_type: 'executor' },
-      }, `call_${calls}`);
+      if (!calledAfter.includes('CreateTrackedTasks')) {
+        toolCall(res, 'CreateTrackedTasks', { tasks: [{ title: `probe ${dispatch[1].toLowerCase()}`, status: 'in_progress' }] }, `call_${calls}`);
+        return;
+      }
+      if (!calledAfter.includes('CallDynamicTool')) {
+        const key = toolsAfter.join('\n').match(/\b([A-Za-z]+-\d+|[0-9a-f]{8}-[0-9a-f-]{27,})\b/)?.[1];
+        toolCall(res, 'CallDynamicTool', {
+          namespace: 'cursor',
+          toolName: 'Task',
+          arguments: { description: `probe ${dispatch[1].toLowerCase()}`, prompt: `SUBTASK_${dispatch[1]}: compute the answer and report it`, subagent_type: 'executor', task_ids: key ? [key] : [] },
+        }, `call_${calls}`);
+        return;
+      }
+    }
+    if (answered) {
+      for (const m of tail) if (m?.role === 'tool') toolResults.push(textOf(m));
+      say(res, 'Done.');
       return;
     }
     toolCall(res, 'SendToUser', { type: 'text', content: `REPORT:${parentPrompts.length}` }, `call_${calls}`);
@@ -190,7 +202,7 @@ async function sentTexts(api, agentId) {
 }
 
 if (configuredSeed) {
-  test('real 2bb5e41 Host wakes the parent bot when its background subagent finishes or fails', async (t) => {
+  test('real 7891cb0 Host wakes the parent bot when its background subagent finishes or fails', async (t) => {
     const h = await realHostHarness(t, { env: { ROKBOT_SUBAGENT_STALL_MS: '0' } });
     const { existsSync } = await import('node:fs');
     const host = await h.startHost();
@@ -215,7 +227,7 @@ if (configuredSeed) {
     }
   });
 
-  test('real 2bb5e41 Host watchdog reports a stalled background subagent once', async (t) => {
+  test('real 7891cb0 Host watchdog reports a stalled background subagent once', async (t) => {
     const h = await realHostHarness(t, { env: {
       ROKBOT_SUBAGENT_STALL_MS: '1200', ROKBOT_BACKGROUND_WATCHDOG_TICK_MS: '100', ROKBOT_SUBAGENT_STALL_MAX_NOTICES: '1',
     } });
@@ -237,7 +249,7 @@ if (configuredSeed) {
     }
   });
 
-  test('real 2bb5e41 Host restart wakes the bot about the interrupted subagent and consumes pending wakes', async (t) => {
+  test('real 7891cb0 Host restart wakes the bot about the interrupted subagent and consumes pending wakes', async (t) => {
     const h = await realHostHarness(t, { env: { ROKBOT_SUBAGENT_STALL_MS: '0' } });
     const { existsSync, readFileSync, writeFileSync } = await import('node:fs');
     let agentId;
@@ -288,7 +300,7 @@ if (configuredSeed) {
   // 梦 app, 2026-11-25 21:49 (+08): the bot was not the open one, so its session retired when the
   // dispatching turn ended. The next turn got a new runner, CheckSubagent answered "No subagent ...
   // is currently running", and the bot re-dispatched the task while the original kept running.
-  test('real 2bb5e41 Host keeps a background subagent visible to its bot after the dispatching turn ends while another bot is open', async (t) => {
+  test('real 7891cb0 Host keeps a background subagent visible to its bot after the dispatching turn ends while another bot is open', async (t) => {
     const h = await realHostHarness(t, { env: { ROKBOT_SUBAGENT_STALL_MS: '0', ROKBOT_DEFERRED_RETIRE_POLL_MS: '100' } });
     const { existsSync } = await import('node:fs');
     const host = await h.startHost();
@@ -300,7 +312,7 @@ if (configuredSeed) {
       await api.sendPrompt({ agentId: dream, prompt: 'DISPATCH_SLOW please', clientNonce: 'slow-1' });
       await waitFor(() => h.slow.size > 0, { what: 'slow subagent running' });
       await host.transcript.runLifecycle.drainExclusiveRuns(dream);
-      // The user switches to another bot: 2bb5e41 retires the previous bot's session right away.
+      // The user switches to another bot: 7891cb0 retires the previous bot's session right away.
       await api.openAgent({ id: other });
       await new Promise((resolve) => setTimeout(resolve, 500));
       assert.notEqual(host.transcript.sessions.activeSession?.id, dream);

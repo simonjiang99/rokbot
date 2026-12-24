@@ -1,16 +1,5 @@
-
-// Appended to the original 1.3.0 General settings module. $, Q, K, He, L, vr,
-// Wn and X are its JSX runtime, React, button, toggle, dialog parts, account
-// card styles, section and row. The dialogs reuse the original modal parts.
-function GrokAccountHost() {
-  const [host, setHost] = Q.useState('RokBot Host');
-  Q.useEffect(() => {
-    const apply = status => setHost(status?.profile?.hostName || 'RokBot Host');
-    void window.localBot.connectionStatus().then(apply).catch(() => {});
-    return window.localBot.onConnectionChanged(apply);
-  }, []);
-  return host;
-}
+// Appended to the original 1.11.1 General settings module. Q, Z, d, W, g, J, Y, v
+// and K are its JSX runtime, React, button, toggle, dialog parts, section, row, Select and type styles.
 const grokInputClass = 'sand-9f619 sand-h8yej3 sand-dj266r sand-14z9mp sand-at24cr sand-1lziwak sand-1yrsyyn sand-2vl965 sand-10b6aqq sand-e2zdcy sand-mkeg23 sand-1y0btm7 sand-17tbahu sand-vk9egn sand-ur7f20 sand-10e981r sand-tyxrsu sand-jb2p0i sand-fc7y3v sand-1yxxptd sand-1t137rt sand-1h7ufjq';
 const grokConnectionStyles = `
 .grok-host-dialog{width:min(440px,calc(100vw - 32px))!important;max-width:calc(100vw - 32px)!important;height:auto!important;max-height:calc(100vh - 32px);overflow:auto}
@@ -40,40 +29,80 @@ const grokConnectionStyles = `
 .grok-host-success{color:#62ad87;margin:0;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
 .grok-host-hint{opacity:.7;margin:0;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .grok-host-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:0;flex-wrap:wrap}
+.grok-account-summary{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.grok-account-pill{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;line-height:1.4;border:1px solid color-mix(in srgb,currentColor 18%,transparent);opacity:.85}
+.grok-host-summary-card{padding:16px;border:1px solid color-mix(in srgb,currentColor 10%,transparent);background:color-mix(in srgb,currentColor 3%,transparent);border-radius:14px;display:grid;gap:14px;min-width:0}
+.grok-host-person-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;opacity:.75}
+.grok-host-accounts-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.grok-host-accounts-head>span{font-size:13px;font-weight:550;opacity:.85}
+.grok-host-account-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px;border-radius:10px;background:color-mix(in srgb,currentColor 4%,transparent);min-width:0}
+.grok-host-account-info{display:grid;gap:2px;min-width:0;flex:1}
+.grok-host-account-info strong{font-size:13px;font-weight:550;overflow-wrap:anywhere}
+.grok-host-account-info span{font-size:11px;opacity:.65;overflow-wrap:anywhere}
+.grok-host-account-actions{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
+.grok-host-mode-toggle{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:4px;border-radius:10px;border:1px solid color-mix(in srgb,currentColor 12%,transparent);background:color-mix(in srgb,currentColor 3%,transparent)}
+.grok-host-mode-btn{border:0;border-radius:7px;padding:7px 10px;background:transparent;color:inherit;font-size:12px;font-weight:500;cursor:pointer;opacity:.72}
+.grok-host-mode-btn[aria-pressed=true]{background:color-mix(in srgb,currentColor 12%,transparent);opacity:1;font-weight:600}
 .grok-account-name{display:inline-flex;align-items:center;gap:8px;max-width:100%;width:fit-content;border:0;padding:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .grok-account-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .grok-account-name svg{width:14px;height:14px;flex:none;opacity:0;transition:opacity .12s}
 .grok-account-name:hover svg,.grok-account-name:focus-visible svg{opacity:.5}
 .grok-account-name:focus-visible{outline:2px solid currentColor;outline-offset:4px;border-radius:3px}
-.rok-model-dialog{width:min(720px,calc(100vw - 32px))!important;max-width:calc(100vw - 32px)!important;height:auto!important;max-height:calc(100vh - 32px);overflow:auto}
-.rok-model-dialog .grok-host-content{padding:26px;gap:18px}
-.rok-model-section{padding:14px;border:1px solid color-mix(in srgb,currentColor 10%,transparent);background:color-mix(in srgb,currentColor 3%,transparent);border-radius:12px;display:grid;gap:12px;min-width:0}
-.rok-model-section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.rok-model-section-head strong{font-size:14px;font-weight:600}
-.rok-model-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,currentColor 4%,transparent);flex-wrap:wrap}
-.rok-model-item-main{display:grid;gap:3px;min-width:0;flex:1}
-.rok-model-item-main strong{font-size:13px;font-weight:550;overflow-wrap:anywhere}
-.rok-model-item-main span{font-size:12px;opacity:.65;overflow-wrap:anywhere}
-.rok-model-inline{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.rok-model-inline input,.rok-model-inline select{flex:1;min-width:140px;height:38px;padding:6px 10px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);background:transparent;color:inherit;font-size:13px}
-.rok-model-efforts{display:flex;flex-wrap:wrap;gap:8px}
-.rok-model-efforts label{display:inline-flex!important;align-items:center;gap:5px;font-size:12px;cursor:pointer}
-.rok-model-efforts input{width:auto!important;height:auto!important}
-.rok-model-btn{border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:8px;padding:6px 11px;background:transparent;color:inherit;font-size:12px;cursor:pointer}
-.rok-model-btn:disabled{opacity:.45;cursor:not-allowed}
-.rok-model-btn-primary{background:currentColor;color:#111}
-.rok-avatar-settings{display:grid;gap:12px;padding:14px 16px;border-radius:14px;border:1px solid color-mix(in srgb,currentColor 10%,transparent);background:color-mix(in srgb,currentColor 3%,transparent)}
+.rok-model-dialog{width:min(760px,calc(100vw - 32px))!important;max-width:calc(100vw - 32px)!important;height:auto!important;max-height:calc(100vh - 32px);overflow:auto}
+.rok-model-dialog .grok-host-content{padding:24px;gap:16px}
+.rok-model-settings-root{display:grid;gap:20px;min-width:0}
+.rok-model-view{display:grid;gap:18px;min-width:0}
+.rok-model-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;min-height:48px;border-bottom:.5px solid var(--sand-border-tertiary-translucent,color-mix(in srgb,currentColor 10%,transparent));flex-wrap:wrap}
+.rok-model-row:last-child{border-bottom:0}
+.rok-model-row-main{display:grid;gap:4px;min-width:0;flex:1}
+.rok-model-row-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.rok-model-row-main strong{font-size:13.5px;font-weight:500;color:var(--sand-text-primary,inherit);overflow-wrap:anywhere}
+.rok-model-row-main span,.rok-model-row-sub{font-size:12px;color:var(--sand-text-tertiary,color-mix(in srgb,currentColor 60%,transparent));overflow-wrap:anywhere}
+.rok-model-tags{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.rok-model-tag{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:var(--cursor-radius-full,999px);font-size:11px;line-height:1.45;background:var(--sand-bg-secondary,color-mix(in srgb,currentColor 7%,transparent));color:var(--sand-text-secondary,inherit);white-space:nowrap}
+.rok-model-tag-ok{background:color-mix(in srgb,#22a06b 14%,transparent);color:#1f845a}
+:root[data-theme*="dark"] .rok-model-tag-ok{color:#5fd39f}
+.rok-model-tag-warn{background:color-mix(in srgb,#d97706 14%,transparent);color:#b45309}
+:root[data-theme*="dark"] .rok-model-tag-warn{color:#f5b041}
+.rok-model-form{padding:14px 16px;border-top:.5px solid var(--sand-border-tertiary-translucent,color-mix(in srgb,currentColor 10%,transparent));background:var(--sand-bg-quaternary,color-mix(in srgb,currentColor 3%,transparent));display:grid;gap:12px;min-width:0}
+.rok-model-form label{display:grid;gap:6px;font-size:12.5px;font-weight:500;color:var(--sand-text-secondary,inherit);min-width:0}
+.rok-model-grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+@media (max-width:560px){.rok-model-grid2{grid-template-columns:minmax(0,1fr)}}
+.rok-model-inline{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.rok-model-input{min-width:0;width:100%;height:34px!important;padding:6px 10px!important;font-size:13px!important;border-radius:var(--cursor-radius-lg,8px)!important;background:var(--sand-bg-elevated,transparent)!important;border:.5px solid var(--sand-border-secondary-translucent,color-mix(in srgb,currentColor 18%,transparent))!important;color:var(--sand-text-primary,inherit)!important;box-sizing:border-box}
+.rok-model-inline>.rok-model-input{flex:1 1 140px}
+.rok-select-wrap{display:block;min-width:0;flex:1 1 160px}
+.rok-select-wrap>.sand-jp7ctv{display:block;width:100%}
+.rok-select-wrap-effort{flex:0 1 136px;min-width:108px}
+.rok-model-efforts{display:flex;flex-wrap:wrap;gap:6px}
+.rok-model-effort-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:var(--cursor-radius-full,999px);border:.5px solid var(--sand-border-secondary-translucent,color-mix(in srgb,currentColor 16%,transparent));background:var(--sand-bg-elevated,transparent);color:var(--sand-text-secondary,inherit);font:inherit;font-size:12px;cursor:pointer;user-select:none;transition:background-color .14s,border-color .14s,color .14s}
+.rok-model-effort-pill:hover{background:var(--sand-bg-hover,color-mix(in srgb,currentColor 5%,transparent))}
+.rok-model-effort-pill[data-checked="true"]{border-color:var(--sand-border-primary-translucent,color-mix(in srgb,currentColor 40%,transparent));background:var(--sand-bg-active,color-mix(in srgb,currentColor 10%,transparent));color:var(--sand-text-primary,inherit);font-weight:500}
+.rok-model-effort-pill:focus-visible{outline:2px solid currentColor;outline-offset:1px}
+.rok-model-effort-check{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;border-radius:999px;border:1px solid var(--sand-border-primary-translucent,color-mix(in srgb,currentColor 30%,transparent));flex:none}
+.rok-model-effort-pill[data-checked="true"] .rok-model-effort-check{background:var(--sand-bg-primary,#1c1c1c);border-color:var(--sand-bg-primary,#1c1c1c);color:var(--sand-text-on-primary,#fff)}
+.rok-model-effort-check svg{width:8px;height:8px;stroke:currentColor;stroke-width:2.4;fill:none;stroke-linecap:round;stroke-linejoin:round;opacity:0}
+.rok-model-effort-pill[data-checked="true"] .rok-model-effort-check svg{opacity:1}
+.rok-model-scenario-row{display:grid;grid-template-columns:minmax(108px,140px) minmax(0,1.4fr) minmax(104px,.85fr);gap:10px;align-items:center;padding:10px 16px;min-height:48px;border-bottom:.5px solid var(--sand-border-tertiary-translucent,color-mix(in srgb,currentColor 10%,transparent))}
+.rok-model-scenario-row:last-child{border-bottom:0}
+@media (max-width:580px){.rok-model-scenario-row{grid-template-columns:minmax(0,1fr)}}
+.rok-model-scenario-label{display:grid;gap:2px;min-width:0}
+.rok-model-scenario-label strong{font-size:13.5px;font-weight:500;color:var(--sand-text-primary,inherit)}
+.rok-model-scenario-label span{font-size:12px;color:var(--sand-text-tertiary,color-mix(in srgb,currentColor 58%,transparent));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rok-model-empty{margin:0;padding:14px 16px;font-size:13px;color:var(--sand-text-tertiary,color-mix(in srgb,currentColor 60%,transparent))}
+.rok-model-footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-top:2px}
+.rok-avatar-settings{display:grid;gap:12px;padding:8px 16px 12px}
 .rok-avatar-settings-head{display:grid;gap:3px}
-.rok-avatar-settings-head strong{font-size:13px;font-weight:550}
-.rok-avatar-settings-head span{font-size:12px;opacity:.68;line-height:1.45}
+.rok-avatar-settings-head strong{font-size:14px;font-weight:500;color:var(--sand-text-primary,inherit)}
+.rok-avatar-settings-head span{font-size:12.5px;color:var(--sand-text-tertiary,color-mix(in srgb,currentColor 62%,transparent));line-height:1.45}
 .rok-avatar-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.rok-avatar-card{position:relative;display:flex;flex-direction:column;align-items:center;gap:6px;padding:12px 8px 10px;border-radius:12px;border:1px solid color-mix(in srgb,currentColor 11%,transparent);background:color-mix(in srgb,currentColor 3%,transparent);color:inherit;text-align:center;cursor:pointer;transition:border-color .14s,background-color .14s,transform .14s}
-.rok-avatar-card:hover{border-color:color-mix(in srgb,currentColor 26%,transparent);background:color-mix(in srgb,currentColor 6%,transparent)}
+.rok-avatar-card{position:relative;display:flex;flex-direction:column;align-items:center;gap:6px;padding:12px 8px 10px;border-radius:var(--cursor-radius-xl,12px);border:1px solid var(--sand-border-tertiary-translucent,color-mix(in srgb,currentColor 10%,transparent));background:var(--sand-bg-pane,transparent);color:inherit;text-align:center;cursor:pointer;transition:border-color .14s,background-color .14s,transform .14s}
+.rok-avatar-card:hover{border-color:var(--sand-border-secondary-translucent,color-mix(in srgb,currentColor 22%,transparent));background:var(--sand-bg-hover,color-mix(in srgb,currentColor 4%,transparent))}
 .rok-avatar-card:focus-visible{outline:2px solid currentColor;outline-offset:2px}
-.rok-avatar-card[data-selected=true]{border-color:color-mix(in srgb,currentColor 48%,transparent);background:color-mix(in srgb,currentColor 9%,transparent)}
-.rok-avatar-check{position:absolute;top:7px;right:7px;width:16px;height:16px;border-radius:999px;display:grid;place-items:center;background:currentColor;font-size:10px;line-height:1;opacity:0;transition:opacity .14s}
+.rok-avatar-card[data-selected=true]{border-color:var(--sand-border-primary-translucent,color-mix(in srgb,currentColor 42%,transparent));background:var(--sand-bg-quaternary,color-mix(in srgb,currentColor 5%,transparent))}
+.rok-avatar-check{position:absolute;top:7px;right:7px;width:16px;height:16px;border-radius:999px;display:grid;place-items:center;background:var(--sand-bg-primary,currentColor);color:var(--sand-text-on-primary,Canvas);font-size:10px;line-height:1;opacity:0;transition:opacity .14s}
 .rok-avatar-card[data-selected=true] .rok-avatar-check{opacity:1}
-.rok-avatar-check svg{width:10px;height:10px;stroke:Canvas;stroke-width:2.2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.rok-avatar-check svg{width:10px;height:10px;stroke:currentColor;stroke-width:2.2;fill:none;stroke-linecap:round;stroke-linejoin:round}
 .rok-avatar-preview{width:44px;height:44px;display:grid;place-items:center;flex:none}
 .rok-avatar-preview canvas{width:44px;height:44px;display:block}
 .rok-avatar-title{display:inline-flex;align-items:center;justify-content:center;gap:4px;font-size:12px;font-weight:550;line-height:1.25;flex-wrap:wrap}
@@ -83,48 +112,9 @@ const grokConnectionStyles = `
 @media(max-width:520px){.rok-avatar-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:480px){.grok-host-dialog .grok-host-content,.rok-model-dialog .grok-host-content{padding:22px 18px}.grok-host-dialog .sand-dialog__title{font-size:22px}}
 `;
-const grokBlockComposedEnter = composing => event => {
-  if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
-};
-function GrokAccountName({ className, name, onCommit }) {
-  const [open, setOpen] = Q.useState(false), [value, setValue] = Q.useState(name);
-  const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState('');
-  const input = Q.useRef(null), composing = Q.useRef(false), submitting = Q.useRef(false);
-  const edit = () => { setValue(name); setError(''); setOpen(true); };
-  const save = async event => {
-    event.preventDefault();
-    if (submitting.current || !value.trim()) return;
-    submitting.current = true; setBusy(true); setError('');
-    try { await onCommit(value.trim()); setOpen(false); }
-    catch (failure) { setError(failure.message || grokText('保存失败，请重试。', 'Could not save. Try again.')); }
-    finally { submitting.current = false; setBusy(false); }
-  };
-  return $.jsxs($.Fragment, { children: [
-    $.jsx('style', { children: grokConnectionStyles }),
-    $.jsxs('button', { type: 'button', className: `grok-account-name ${className}`, onClick: edit,
-      'aria-label': grokText('修改账户名称', 'Edit account name'), children: [$.jsx('span', { children: name }),
-        $.jsx('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, 'aria-hidden': true,
-          children: $.jsx('path', { d: 'm16 3 5 5L8 21H3v-5L16 3Zm-2 2 5 5' }) })] }),
-    open ? $.jsxs(L.Root, { open: true, onOpenChange: setOpen, size: 'sm',
-      className: 'grok-host-dialog', 'aria-label': grokText('修改账户名称', 'Edit account name'), initialFocus: input, children: [
-      $.jsx(L.CloseButton, {}),
-      $.jsxs('form', { className: 'grok-host-content', onSubmit: save, children: [
-        $.jsx('header', { children: $.jsx(L.Title, { children: grokText('修改账户名称', 'Edit account name') }) }),
-        $.jsx('div', { className: 'grok-host-fields', children:
-          $.jsxs('label', { children: [grokText('账户名称', 'Account name'), $.jsx('input', { ref: input, className: grokInputClass,
-            value, maxLength: 80, required: true, disabled: busy, 'aria-label': grokText('账户名称', 'Account name'),
-            onChange: event => setValue(event.currentTarget.value),
-            onCompositionStart: () => { composing.current = true; }, onCompositionEnd: () => { composing.current = false; },
-            onKeyDown: grokBlockComposedEnter(composing) })] }) }),
-        error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
-        $.jsxs('div', { className: 'grok-host-actions', children: [
-          $.jsx(L.Action, { type: 'button', variant: 'secondary', onClick: () => setOpen(false), disabled: busy, children: grokText('取消', 'Cancel') }),
-          $.jsx(L.Action, { type: 'submit', variant: 'primary', disabled: busy || !value.trim(), pending: busy, children: grokText('保存', 'Save') })] })] })] }) : null,
-  ] });
-}
 function GrokRealtimeVoiceSettings() {
-  const [enabled, setEnabled] = Q.useState(false), [busy, setBusy] = Q.useState(true), [error, setError] = Q.useState('');
-  Q.useEffect(() => {
+  const [enabled, setEnabled] = Z.useState(false), [busy, setBusy] = Z.useState(true), [error, setError] = Z.useState('');
+  Z.useEffect(() => {
     let alive = true;
     void window.localBot.getVoicePreference().then(value => { if (alive) { setEnabled(value === true); setBusy(false); } })
       .catch(() => { if (alive) setError(grokText('无法读取设置', 'Could not load setting')); });
@@ -138,9 +128,9 @@ function GrokRealtimeVoiceSettings() {
     finally { setBusy(false); }
   };
   const label = grokText('实时语音（实验性）', 'Realtime voice (Experimental)');
-  return $.jsx(Wn, { anchorId: 'outside-settings', title: grokText('语音', 'Voice'), children: $.jsx(X, {
+  return Q.jsx(J, { anchorId: 'voice', title: grokText('语音', 'Voice'), children: Q.jsx(Y, {
     anchorId: null, label, description: error || null, variant: 'card',
-    children: $.jsx(He, { isChecked: enabled, isDisabled: busy, label, onToggle: toggle, size: 'md' }),
+    children: Q.jsx(W, { isChecked: enabled, isDisabled: busy, label, onToggle: toggle, size: 'md' }),
   }) });
 }
 
@@ -152,13 +142,13 @@ function rokListSettingsStore() {
 const rokListNoStore = { subscribe: () => () => {}, getSnapshot: () => ({ mode: 'default', collapsed: [] }) };
 function RokListArrangementSettings() {
   const store = rokListSettingsStore() ?? rokListNoStore;
-  const state = Q.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const state = Z.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const label = grokText('按最后消息时间排列', 'Sort by last message');
-  const description = grokText('最新消息在前，分为「待处理」「未读」「已读」三组；关闭后恢复默认排列。',
-    'Newest message first, grouped into Needs attention, Unread and Read. Turn off for the default order.');
-  return $.jsx(Wn, { anchorId: 'outside-settings', title: grokText('会话列表', 'Chat list'), children: $.jsx(X, {
+  const description = grokText('最新消息在前，分为「待处理」「进行中」「未读」「已读」四组，与安卓端一致；关闭后恢复默认排列。',
+    'Newest message first, in the four groups the Android app uses: Needs attention, In progress, Unread and Read. Turn off for the default order.');
+  return Q.jsx(J, { anchorId: 'list-arrangement', title: grokText('会话列表', 'Chat list'), children: Q.jsx(Y, {
     anchorId: null, label, description, variant: 'card',
-    children: $.jsx(He, { isChecked: state.mode === 'activity', isDisabled: store === rokListNoStore, label,
+    children: Q.jsx(W, { isChecked: state.mode === 'activity', isDisabled: store === rokListNoStore, label,
       onToggle: () => store.setMode?.(state.mode === 'activity' ? 'default' : 'activity'), size: 'md' }),
   }) });
 }
@@ -174,8 +164,8 @@ const ROK_AVATAR_FALLBACK_STYLES = [
 const rokAvatarNoStore = { subscribe: () => () => {}, getSnapshot: () => ({ style: 'chassis' }) };
 
 function RokAvatarPreviewCanvas({ styleId, shape, color, active }) {
-  const ref = Q.useRef(null);
-  Q.useEffect(() => {
+  const ref = Z.useRef(null);
+  Z.useEffect(() => {
     if (styleId === 'official') return undefined;
     const canvas = ref.current;
     const drawApi = globalThis.__rokAvatarDraw;
@@ -229,47 +219,47 @@ function RokAvatarPreviewCanvas({ styleId, shape, color, active }) {
   }, [styleId, shape, color, active]);
 
   if (styleId === 'official') {
-    return $.jsxs('svg', {
+    return Q.jsxs('svg', {
       width: 44, height: 44, viewBox: '0 0 44 44', 'aria-hidden': true,
       children: [
-        $.jsx('defs', { children: $.jsxs('linearGradient', { id: 'rok-official-orb-grad', x1: '0', y1: '0', x2: '0', y2: '1', children: [
-          $.jsx('stop', { offset: '0%', stopColor: '#60a5fa' }),
-          $.jsx('stop', { offset: '55%', stopColor: '#3b82f6' }),
-          $.jsx('stop', { offset: '100%', stopColor: '#1d4ed8' }),
+        Q.jsx('defs', { children: Q.jsxs('linearGradient', { id: 'rok-official-orb-grad', x1: '0', y1: '0', x2: '0', y2: '1', children: [
+          Q.jsx('stop', { offset: '0%', stopColor: '#60a5fa' }),
+          Q.jsx('stop', { offset: '55%', stopColor: '#3b82f6' }),
+          Q.jsx('stop', { offset: '100%', stopColor: '#1d4ed8' }),
         ] }) }),
-        $.jsx('path', { d: 'M22 6C30.8 6 37 11.4 37.8 20.4C38.6 29.8 31.6 38 21.8 38C12 38 5.6 30.8 6.3 21.2C7 11.8 13.2 6 22 6Z', fill: 'url(#rok-official-orb-grad)' }),
-        $.jsx('rect', { x: 14.5, y: 15.8, width: 4.5, height: 9.8, rx: 2.25, fill: '#ffffff' }),
-        $.jsx('rect', { x: 24.5, y: 15.8, width: 4.5, height: 9.8, rx: 2.25, fill: '#ffffff' }),
+        Q.jsx('path', { d: 'M22 6C30.8 6 37 11.4 37.8 20.4C38.6 29.8 31.6 38 21.8 38C12 38 5.6 30.8 6.3 21.2C7 11.8 13.2 6 22 6Z', fill: 'url(#rok-official-orb-grad)' }),
+        Q.jsx('rect', { x: 14.5, y: 15.8, width: 4.5, height: 9.8, rx: 2.25, fill: '#ffffff' }),
+        Q.jsx('rect', { x: 24.5, y: 15.8, width: 4.5, height: 9.8, rx: 2.25, fill: '#ffffff' }),
       ],
     });
   }
-  return $.jsx('canvas', { ref, width: 88, height: 88 });
+  return Q.jsx('canvas', { ref, width: 88, height: 88 });
 }
 
 function RokAvatarStyleSettings() {
   const store = globalThis.__rokAvatarStyle ?? rokAvatarNoStore;
-  const state = Q.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const state = Z.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const styles = globalThis.__rokAvatarDraw?.styles ?? ROK_AVATAR_FALLBACK_STYLES;
   const title = grokText('Bot 动态图标', 'Bot avatar style');
   const subtitle = grokText('风格选择', 'Icon style');
   const description = grokText('每个主题均完整保留全部 26 种 Bot 形状与各自配色（快速添加与外观编辑同步），也可随时切回官方原版。',
     'Every theme renders all 26 Bot shapes and colors across Quick-Add and appearance settings, or switch back to the official orb.');
-  return $.jsxs($.Fragment, { children: [
-    $.jsx('style', { children: grokConnectionStyles }),
-    $.jsx(Wn, {
-      anchorId: 'outside-settings',
+  return Q.jsxs(Q.Fragment, { children: [
+    Q.jsx('style', { children: grokConnectionStyles }),
+    Q.jsx(J, {
+      anchorId: 'avatar-style',
       title,
-      children: $.jsxs('div', {
+      children: Q.jsxs('div', {
         className: 'rok-avatar-settings',
         children: [
-          $.jsxs('div', {
+          Q.jsxs('div', {
             className: 'rok-avatar-settings-head',
             children: [
-              $.jsx('strong', { children: subtitle }),
-              $.jsx('span', { children: description }),
+              Q.jsx('strong', { children: subtitle }),
+              Q.jsx('span', { children: description }),
             ],
           }),
-          $.jsx('div', {
+          Q.jsx('div', {
             className: 'rok-avatar-grid',
             role: 'radiogroup',
             'aria-label': title,
@@ -277,7 +267,7 @@ function RokAvatarStyleSettings() {
               const selected = state.style === item.id;
               const name = grokText(item.zh, item.en);
               const desc = grokText(item.descZh, item.descEn);
-              return $.jsxs('button', {
+              return Q.jsxs('button', {
                 type: 'button',
                 role: 'radio',
                 'aria-checked': selected,
@@ -288,23 +278,23 @@ function RokAvatarStyleSettings() {
                 className: 'rok-avatar-card',
                 onClick: () => store.setStyle?.(item.id),
                 children: [
-                  $.jsx('span', {
+                  Q.jsx('span', {
                     className: 'rok-avatar-check',
                     'aria-hidden': true,
-                    children: $.jsx('svg', { viewBox: '0 0 12 12', children: $.jsx('path', { d: 'M2.5 6.2 5 8.7 9.6 3.5' }) }),
+                    children: Q.jsx('svg', { viewBox: '0 0 12 12', children: Q.jsx('path', { d: 'M2.5 6.2 5 8.7 9.6 3.5' }) }),
                   }),
-                  $.jsx('span', {
+                  Q.jsx('span', {
                     className: 'rok-avatar-preview',
-                    children: $.jsx(RokAvatarPreviewCanvas, { styleId: item.id, shape: item.previewShape, color: item.defaultColor, active: selected }),
+                    children: Q.jsx(RokAvatarPreviewCanvas, { styleId: item.id, shape: item.previewShape, color: item.defaultColor, active: selected }),
                   }),
-                  $.jsxs('span', {
+                  Q.jsxs('span', {
                     className: 'rok-avatar-title',
                     children: [
-                      $.jsx('span', { children: name }),
-                      item.id === 'chassis' ? $.jsx('span', { className: 'rok-avatar-badge', children: grokText('默认', 'Default') }) : null,
+                      Q.jsx('span', { children: name }),
+                      item.id === 'chassis' ? Q.jsx('span', { className: 'rok-avatar-badge', children: grokText('默认', 'Default') }) : null,
                     ],
                   }),
-                  $.jsx('span', { className: 'rok-avatar-desc', children: desc }),
+                  Q.jsx('span', { className: 'rok-avatar-desc', children: desc }),
                 ],
               }, item.id);
             }),
@@ -313,6 +303,49 @@ function RokAvatarStyleSettings() {
       }),
     }),
   ] });
+}
+
+const ROK_EMPTY_SELECT = '__rok_empty__';
+function RokOfficialSelect({
+  value,
+  options,
+  onChange,
+  disabled = false,
+  ariaLabel,
+  placeholder,
+  variant = 'secondary',
+  size = 'md',
+  placement = 'bottom-start',
+  hug = false,
+  matchAnchorWidth = true,
+  className = '',
+}) {
+  const mappedOptions = (options ?? []).map(opt => ({
+    value: opt.value === '' ? ROK_EMPTY_SELECT : opt.value,
+    label: opt.label,
+    ...(opt.description !== undefined ? { description: opt.description } : {}),
+    ...(opt.disabled !== undefined ? { disabled: opt.disabled } : {}),
+  }));
+  const mappedValue = value === '' ? ROK_EMPTY_SELECT : value;
+  return Q.jsx('div', {
+    className: `rok-select-wrap${className ? ` ${className}` : ''}`,
+    children: Q.jsx(v, {
+      'aria-label': ariaLabel,
+      disabled,
+      options: mappedOptions,
+      value: mappedValue,
+      placeholder,
+      variant,
+      size,
+      placement,
+      hug,
+      matchAnchorWidth,
+      onValueChange: next => {
+        if (next === null || next === undefined) return;
+        onChange(next === ROK_EMPTY_SELECT ? '' : String(next));
+      },
+    }),
+  });
 }
 
 const ROK_MODEL_FORMATS = [
@@ -326,11 +359,31 @@ const ROK_DEFAULT_URLS = {
   anthropic: 'https://api.anthropic.com',
 };
 const ROK_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const ROK_SCENARIOS = [
+  ['suggestions', '输入建议', 'Suggestions'],
+  ['summarization', '对话摘要', 'Summarization'],
+  ['memoryExtraction', '记忆提取', 'Memory extraction'],
+  ['autoReview', '自动审查', 'Auto review'],
+  ['subagent', '子代理', 'Subagent'],
+  ['automation', '定时任务', 'Automation'],
+  ['proactive', '任务进度与主动提醒', 'Proactive & progress'],
+];
+const ROK_SCENARIO_KEYS = ROK_SCENARIOS.map(item => item[0]);
+const ROK_BINARY_TOKEN_LABELS = new Map([
+  [1048576, '1M'],
+  [2097152, '2M'],
+  [524288, '512K'],
+  [262144, '256K'],
+  [131072, '128K'],
+  [65536, '64K'],
+  [32768, '32K'],
+  [16384, '16K'],
+]);
 const ROK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ROK_AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 function rokEmptyRouting() {
-  return { version: 1, providers: [], profiles: [], defaultRoute: null, botRoutes: {} };
+  return { version: 1, providers: [], profiles: [], defaultRoute: null, botRoutes: {}, scenarioRoutes: {}, adaptiveRouting: null };
 }
 function rokUid(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -349,8 +402,10 @@ function rokParseTokenCount(value) {
 }
 function rokFormatTokenCount(value) {
   if (!value) return '';
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(6).replace(/\.?0+$/, '')}M`;
-  if (value >= 1_000) return `${(value / 1_000).toFixed(3).replace(/\.?0+$/, '')}K`;
+  const binaryLabel = ROK_BINARY_TOKEN_LABELS.get(value);
+  if (binaryLabel) return binaryLabel;
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.?0+$/, '')}K`;
   return String(value);
 }
 function rokNormalizeApiError(resOrErr, fallback) {
@@ -375,6 +430,38 @@ function rokNormalizeRoute(route, profiles) {
   }
   return { profileId: primary.id, effort: rokEffortFor(primary, route?.effort), fallbacks };
 }
+function rokNormalizeScenarioRoutes(rawScenarioRoutes, profiles) {
+  const byId = new Map(profiles.map(p => [p.id, p]));
+  const scenarioRoutes = {};
+  for (const [scenario, entry] of Object.entries(rawScenarioRoutes ?? {})) {
+    if (!ROK_SCENARIO_KEYS.includes(scenario)) continue;
+    const p = byId.get(entry?.profileId);
+    if (!p) continue;
+    scenarioRoutes[scenario] = { profileId: p.id, effort: rokEffortFor(p, entry?.effort) };
+  }
+  return scenarioRoutes;
+}
+function rokNormalizeAdaptiveRouting(raw, profiles, defaultRoute) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!raw.tiers || typeof raw.tiers !== 'object' || Array.isArray(raw.tiers)) return null;
+  const byId = new Map(profiles.map(p => [p.id, p]));
+  const fallbackProfileId = defaultRoute?.profileId ?? profiles[0]?.id;
+  if (!fallbackProfileId) return null;
+  const tiers = {};
+  for (const tier of ['simple', 'medium', 'complex']) {
+    const entry = raw.tiers[tier];
+    const p = byId.get(entry?.profileId) ?? byId.get(fallbackProfileId);
+    if (!p) return null;
+    const rawEffort = entry?.effort ?? 'auto';
+    const effort = rawEffort === 'auto' ? 'auto' : rokEffortFor(p, rawEffort);
+    tiers[tier] = { profileId: p.id, effort };
+  }
+  return {
+    enabled: raw.enabled === true,
+    classifierModel: typeof raw.classifierModel === 'string' && raw.classifierModel.trim() ? raw.classifierModel.trim() : 'jev-latest',
+    tiers,
+  };
+}
 function rokUnwrapRouting(raw) {
   const cfg = raw?.config ?? raw ?? {};
   const providers = (cfg.providers ?? []).map(p => ({ ...p }));
@@ -385,11 +472,25 @@ function rokUnwrapRouting(raw) {
     const normalized = rokNormalizeRoute(route, profiles);
     if (normalized) botRoutes[agentId] = normalized;
   }
-  return { version: 1, providers, profiles, defaultRoute, botRoutes };
+  const scenarioRoutes = rokNormalizeScenarioRoutes(cfg.scenarioRoutes, profiles);
+  const adaptiveRouting = cfg.adaptiveRouting && typeof cfg.adaptiveRouting === 'object'
+    ? JSON.parse(JSON.stringify(cfg.adaptiveRouting))
+    : null;
+  return { version: 1, providers, profiles, defaultRoute, botRoutes, scenarioRoutes, adaptiveRouting };
 }
 function rokReloadText(reload) {
   if (!reload?.status || reload.status === 'none') return '';
   if (reload.status === 'waiting' || reload.status === 'pending') {
+    if (reload.forceRequestedAt) {
+      return grokText('已请求强制应用，正在等待 Host 重启…', 'Force apply requested. Waiting for Host to restart…');
+    }
+    const running = Number.isInteger(reload.runningTurns) && reload.runningTurns > 0 ? reload.runningTurns : 0;
+    if (running > 0) {
+      return grokText(
+        `已保存。当前有 ${running} 个会话在运行，空闲后自动应用。`,
+        `Saved. ${running} ${running === 1 ? 'session is' : 'sessions are'} currently running; changes will apply automatically once idle.`,
+      );
+    }
     return grokText('已保存，正在等待 Host 应用配置…', 'Saved. Waiting for Host to apply configuration…');
   }
   if (reload.status === 'applied') {
@@ -401,34 +502,55 @@ function rokReloadText(reload) {
   return '';
 }
 
-function RokModelConfigModal({ open, onOpenChange, onSaved }) {
-  const [loading, setLoading] = Q.useState(true);
-  const [busy, setBusy] = Q.useState(false);
-  const [config, setConfig] = Q.useState(rokEmptyRouting);
-  const [pendingKeys, setPendingKeys] = Q.useState({});
-  const [legacyRouting, setLegacyRouting] = Q.useState(false);
-  const [canConfigure, setCanConfigure] = Q.useState(true);
-  const [authStatus, setAuthStatus] = Q.useState(null);
-  const [reload, setReload] = Q.useState(null);
-  const [error, setError] = Q.useState('');
-  const [notice, setNotice] = Q.useState('');
-  const [providerForm, setProviderForm] = Q.useState(null);
-  const [profileForm, setProfileForm] = Q.useState(null);
-  const [botForm, setBotForm] = Q.useState(null);
-  const [catalogBusy, setCatalogBusy] = Q.useState(false);
-  const [testBusyId, setTestBusyId] = Q.useState('');
-  const [testResult, setTestResult] = Q.useState(null);
+function rokNormalizeAgentList(raw) {
+  const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.agents) ? raw.agents : (Array.isArray(raw?.items) ? raw.items : []));
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const id = String(item?.id ?? item?.agentId ?? '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = String(item?.name ?? item?.title ?? item?.displayName ?? '').trim();
+    out.push({ id, name: name || id });
+  }
+  return out;
+}
 
-  const aliveRef = Q.useRef(Boolean(open));
-  const openRef = Q.useRef(Boolean(open));
-  openRef.current = Boolean(open);
-  const pollTokenRef = Q.useRef(0);
-  const openSessionRef = Q.useRef(0);
-  const pollTimerRef = Q.useRef(null);
-  const onSavedRef = Q.useRef(onSaved);
+function RokModelConfigView({ active = true, embedded = false, focusAgentId = '', focusAgentName = '', onSaved, onClose }) {
+  const [loading, setLoading] = Z.useState(true);
+  const [busy, setBusy] = Z.useState(false);
+  const [config, setConfig] = Z.useState(rokEmptyRouting);
+  const [agents, setAgents] = Z.useState([]);
+  const [pendingKeys, setPendingKeys] = Z.useState({});
+  const [legacyRouting, setLegacyRouting] = Z.useState(false);
+  const [canConfigure, setCanConfigure] = Z.useState(true);
+  const [userRole, setUserRole] = Z.useState('admin');
+  const [modelScope, setModelScope] = Z.useState('host');
+  const [userDefaultRoute, setUserDefaultRoute] = Z.useState({ profileId: '', effort: 'default' });
+  const [hostDefaultRoute, setHostDefaultRoute] = Z.useState(null);
+  const [authStatus, setAuthStatus] = Z.useState(null);
+  const [reload, setReload] = Z.useState(null);
+  const [error, setError] = Z.useState('');
+  const [notice, setNotice] = Z.useState('');
+  const [providerForm, setProviderForm] = Z.useState(null);
+  const [profileForm, setProfileForm] = Z.useState(null);
+  const [botForm, setBotForm] = Z.useState(null);
+  const [catalogBusy, setCatalogBusy] = Z.useState(false);
+  const [testBusyId, setTestBusyId] = Z.useState('');
+  const [testResult, setTestResult] = Z.useState(null);
+  const [forceBusy, setForceBusy] = Z.useState(false);
+
+  const aliveRef = Z.useRef(Boolean(active));
+  const openRef = Z.useRef(Boolean(active));
+  openRef.current = Boolean(active);
+  const pollTokenRef = Z.useRef(0);
+  const openSessionRef = Z.useRef(0);
+  const pollTimerRef = Z.useRef(null);
+  const onSavedRef = Z.useRef(onSaved);
   onSavedRef.current = onSaved;
+  const lastFocusAgentRef = Z.useRef('');
 
-  const stopPolling = Q.useCallback(() => {
+  const stopPolling = Z.useCallback(() => {
     pollTokenRef.current += 1;
     if (pollTimerRef.current !== null) {
       clearTimeout(pollTimerRef.current);
@@ -436,7 +558,7 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
     }
   }, []);
 
-  const schedulePoll = Q.useCallback((attempt = 0) => {
+  const schedulePoll = Z.useCallback((attempt = 0) => {
     stopPolling();
     if (!aliveRef.current || !openRef.current || attempt >= 60) return;
     const myToken = pollTokenRef.current;
@@ -475,7 +597,7 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
     }, 2000);
   }, [stopPolling]);
 
-  const load = Q.useCallback(async () => {
+  const load = Z.useCallback(async () => {
     stopPolling();
     const myToken = pollTokenRef.current;
     if (!aliveRef.current || !openRef.current) return;
@@ -492,12 +614,29 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
     try {
       const statusRes = typeof api.getLocalStatus === 'function' ? await api.getLocalStatus().catch(() => null) : null;
       if (!aliveRef.current || !openRef.current || pollTokenRef.current !== myToken) return;
+      const isMember = statusRes?.role === 'member' || statusRes?.hostConfigReadOnly === true;
+      const memberCanSwitch = isMember && (statusRes?.permissions?.allowModelSwitch === true || statusRes?.modelConfigScope === 'member') && statusRes?.canConfigureModel !== false;
+      setUserRole(isMember ? 'member' : 'admin');
+      if (isMember && !memberCanSwitch) {
+        setModelScope('host');
+        setCanConfigure(false);
+        setAuthStatus(403);
+        setError('');
+        setLoading(false);
+        return;
+      }
       if (statusRes && statusRes.ok !== false && statusRes.canConfigureModel === false) {
         setCanConfigure(false);
         setAuthStatus(403);
       }
-      const res = await api.getModelConfig();
+      const [res, agentsRes] = await Promise.all([
+        api.getModelConfig(),
+        typeof api.listAgents === 'function' ? api.listAgents().catch(() => null) : Promise.resolve(null),
+      ]);
       if (!aliveRef.current || !openRef.current || pollTokenRef.current !== myToken) return;
+      if (agentsRes && agentsRes.ok !== false) {
+        setAgents(rokNormalizeAgentList(agentsRes));
+      }
       if (!res || res.ok === false) {
         const err = rokNormalizeApiError(res, grokText('读取模型配置失败', 'Could not load model configuration'));
         setAuthStatus(err.status);
@@ -514,10 +653,17 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
         return;
       }
       const allowed = res.canConfigureModel !== false && statusRes?.canConfigureModel !== false;
+      const nextScope = res.scope === 'member' || memberCanSwitch ? 'member' : 'host';
+      setModelScope(nextScope);
       setCanConfigure(allowed);
       setAuthStatus(allowed ? null : 403);
       setLegacyRouting(res.routingMigrated === true);
       setConfig(rokUnwrapRouting(res));
+      setHostDefaultRoute(res.hostDefaultRoute ?? null);
+      setUserDefaultRoute({
+        profileId: res.userModelPolicy?.profileId ?? '',
+        effort: res.userModelPolicy?.effort ?? 'default',
+      });
       setPendingKeys({});
       const nextReload = res.reload ?? null;
       setReload(nextReload);
@@ -546,18 +692,20 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
     }
   }, [schedulePoll, stopPolling]);
 
-  Q.useEffect(() => {
+  Z.useEffect(() => {
     openSessionRef.current += 1;
-    aliveRef.current = Boolean(open);
+    aliveRef.current = Boolean(active);
     stopPolling();
     setBusy(false);
+    setForceBusy(false);
     setCatalogBusy(false);
     setTestBusyId('');
-    if (open) {
+    if (active) {
       setProviderForm(null);
       setProfileForm(null);
       setBotForm(null);
       setTestResult(null);
+      lastFocusAgentRef.current = '';
       void load();
     }
     return () => {
@@ -565,9 +713,27 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
       openSessionRef.current += 1;
       stopPolling();
     };
-  }, [open, load, stopPolling]);
+  }, [active, load, stopPolling]);
 
-  if (!open) return null;
+  Z.useEffect(() => {
+    if (!focusAgentId) {
+      lastFocusAgentRef.current = '';
+      return;
+    }
+    if (loading || !canConfigure || !config.profiles.length || lastFocusAgentRef.current === focusAgentId) return;
+    lastFocusAgentRef.current = focusAgentId;
+    const current = config.botRoutes[focusAgentId] ?? null;
+    const base = rokNormalizeRoute(current ?? config.defaultRoute ?? { profileId: config.profiles[0].id, effort: 'default', fallbacks: [] }, config.profiles);
+    setBotForm({
+      isNew: !current,
+      agentId: focusAgentId,
+      profileId: base?.profileId ?? config.profiles[0].id,
+      effort: base?.effort ?? 'default',
+      fallbacks: base?.fallbacks ?? [],
+    });
+  }, [focusAgentId, loading, canConfigure, config.profiles, config.botRoutes, config.defaultRoute]);
+
+  if (!active) return null;
 
   const providerHasKey = provider => Boolean(pendingKeys[provider.id] || provider.hasApiKey);
   const serializedProvider = provider => ({
@@ -579,6 +745,11 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
   });
   const providerById = id => config.providers.find(p => p.id === id);
   const profileById = id => config.profiles.find(p => p.id === id);
+  const agentNameById = new Map(agents.map(a => [a.id, a.name]));
+  if (focusAgentId && focusAgentName && !agentNameById.has(focusAgentId)) {
+    agentNameById.set(focusAgentId, focusAgentName);
+  }
+  const botDisplayName = agentId => agentNameById.get(agentId) || agentId;
 
   const buildPayload = ({ requireComplete = true, includeLegacy = legacyRouting, overrideProfile } = {}) => {
     const providers = config.providers;
@@ -601,6 +772,8 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
       const normalized = rokNormalizeRoute(route, profiles);
       if (normalized) botRoutes[agentId] = normalized;
     }
+    const scenarioRoutes = rokNormalizeScenarioRoutes(config.scenarioRoutes, profiles);
+    const adaptiveRouting = rokNormalizeAdaptiveRouting(config.adaptiveRouting, profiles, defaultRoute);
     return {
       version: 1,
       ...(includeLegacy ? { migrateLegacyRouting: true } : {}),
@@ -616,6 +789,8 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
       })),
       defaultRoute,
       botRoutes,
+      ...(Object.keys(scenarioRoutes).length ? { scenarioRoutes } : {}),
+      ...(adaptiveRouting ? { adaptiveRouting } : {}),
     };
   };
 
@@ -801,7 +976,8 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
         const normalized = rokNormalizeRoute(route, profiles);
         if (normalized) botRoutes[agentId] = normalized;
       }
-      return { ...prev, profiles, defaultRoute, botRoutes };
+      const scenarioRoutes = rokNormalizeScenarioRoutes(prev.scenarioRoutes, profiles);
+      return { ...prev, profiles, defaultRoute, botRoutes, scenarioRoutes };
     });
     setProfileForm(null);
   };
@@ -811,12 +987,28 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
     const usedBots = Object.entries(config.botRoutes)
       .filter(([, r]) => r.profileId === id || r.fallbacks?.some(f => f.profileId === id))
       .map(([agentId]) => agentId);
-    if (usedInDefault || usedBots.length) {
-      setError(grokText('请先从默认路由或 Bot 路由中移除此模型档案。', 'Remove this profile from default or bot routes first.'));
+    const usedScenarios = Object.entries(config.scenarioRoutes ?? {})
+      .filter(([, r]) => r?.profileId === id)
+      .map(([scenario]) => scenario);
+    if (usedInDefault || usedBots.length || usedScenarios.length) {
+      setError(grokText('请先从默认路由、场景路由或 Bot 路由中移除此模型档案。', 'Remove this profile from default, scenario, or bot routes first.'));
       return;
     }
     setError('');
     setConfig(prev => ({ ...prev, profiles: prev.profiles.filter(p => p.id !== id) }));
+  };
+
+  const setScenarioRoute = (scenario, profileId, effort) => {
+    setConfig(prev => {
+      const next = { ...(prev.scenarioRoutes ?? {}) };
+      if (!profileId) {
+        delete next[scenario];
+      } else {
+        const profile = profileById(profileId);
+        next[scenario] = { profileId, effort: rokEffortFor(profile, effort) };
+      }
+      return { ...prev, scenarioRoutes: next };
+    });
   };
 
   const runProfileTest = async (profile, { forceMigrate = false } = {}) => {
@@ -911,7 +1103,23 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
     setNotice('');
     let payload;
     try {
-      payload = buildPayload({ requireComplete: true, includeLegacy: legacyRouting || forceMigrate });
+      if (modelScope === 'member') {
+        const botRoutes = {};
+        for (const [agentId, route] of Object.entries(config.botRoutes)) {
+          const normalized = rokNormalizeRoute(route, config.profiles);
+          if (normalized) botRoutes[agentId] = normalized;
+        }
+        const chosenProfile = userDefaultRoute.profileId ? profileById(userDefaultRoute.profileId) : null;
+        payload = {
+          scope: 'member',
+          userDefaultRoute: chosenProfile
+            ? { profileId: chosenProfile.id, effort: rokEffortFor(chosenProfile, userDefaultRoute.effort) }
+            : null,
+          botRoutes,
+        };
+      } else {
+        payload = buildPayload({ requireComplete: true, includeLegacy: legacyRouting || forceMigrate });
+      }
     } catch (validationError) {
       setError(validationError.message);
       return;
@@ -922,7 +1130,7 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
       if (!aliveRef.current || !openRef.current || openSessionRef.current !== mySession) return;
       if (!res || res.ok === false) {
         const err = rokNormalizeApiError(res, grokText('保存模型配置失败', 'Failed to save model configuration'));
-        if (err.status === 409 && !forceMigrate) {
+        if (err.status === 409 && !forceMigrate && modelScope !== 'member') {
           setLegacyRouting(true);
           setBusy(false);
           await saveAll({ forceMigrate: true });
@@ -934,6 +1142,13 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
       }
       setLegacyRouting(res.routingMigrated === true);
       setConfig(rokUnwrapRouting(res));
+      if (res.scope === 'member' || modelScope === 'member') {
+        setHostDefaultRoute(res.hostDefaultRoute ?? null);
+        setUserDefaultRoute({
+          profileId: res.userModelPolicy?.profileId ?? '',
+          effort: res.userModelPolicy?.effort ?? 'default',
+        });
+      }
       setPendingKeys({});
       const nextReload = res.reload ?? { status: 'applied' };
       setReload(nextReload);
@@ -963,119 +1178,525 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
     }
   };
 
+  const forceApplyReload = async () => {
+    if (!aliveRef.current || !openRef.current || forceBusy || busy) return;
+    const forceFn = globalThis.window?.localBot?.forceReloadModel;
+    if (typeof forceFn !== 'function') {
+      setError(grokText('当前客户端版本不支持强制应用配置。', 'Force apply is unavailable in this client version.'));
+      return;
+    }
+    const confirmMsg = grokText(
+      '这会中断当前正在运行的任务并重启 Host，被中断的会话会自动恢复。确定立即应用吗？',
+      'This will interrupt currently running tasks and restart the Host. Interrupted sessions will resume automatically. Apply now?',
+    );
+    const confirmFn = globalThis.window?.confirm ?? globalThis.confirm;
+    if (typeof confirmFn === 'function' && !confirmFn(confirmMsg)) return;
+    const mySession = openSessionRef.current;
+    setForceBusy(true);
+    setError('');
+    try {
+      const res = await forceFn();
+      if (!aliveRef.current || !openRef.current || openSessionRef.current !== mySession) return;
+      if (!res || res.ok === false) {
+        const err = rokNormalizeApiError(res, grokText('强制应用配置失败', 'Failed to force apply configuration'));
+        setError(err.message);
+        if (err.status === 409) schedulePoll(0);
+        return;
+      }
+      const nextReload = res.reload ?? { ...(reload ?? {}), status: 'waiting', forceRequestedAt: new Date().toISOString() };
+      setReload(nextReload);
+      setNotice(rokReloadText(nextReload));
+      schedulePoll(0);
+    } catch (failure) {
+      if (!aliveRef.current || !openRef.current || openSessionRef.current !== mySession) return;
+      const err = rokNormalizeApiError(failure, grokText('强制应用配置失败', 'Failed to force apply configuration'));
+      setError(err.message);
+    } finally {
+      if (aliveRef.current && openRef.current && openSessionRef.current === mySession) setForceBusy(false);
+    }
+  };
+
   const defaultProfile = config.defaultRoute ? profileById(config.defaultRoute.profileId) : null;
   const availableDefaultFallbacks = config.defaultRoute
     ? config.profiles.filter(p => p.id !== config.defaultRoute.profileId && !config.defaultRoute.fallbacks.some(f => f.profileId === p.id))
     : [];
+  const scenarioOverrideCount = Object.keys(config.scenarioRoutes ?? {}).length;
+  const botOverrideCount = Object.keys(config.botRoutes ?? {}).length;
 
-  return $.jsxs(L.Root, {
-    open: true,
-    onOpenChange: onOpenChange,
-    size: 'lg',
-    className: 'grok-host-dialog rok-model-dialog',
-    'aria-label': grokText('模型配置', 'Model configuration'),
+  const content = Q.jsxs('div', {
+    className: embedded ? 'rok-model-view' : 'grok-host-content rok-model-view',
     children: [
-      $.jsx('style', { children: grokConnectionStyles }),
-      $.jsx(L.CloseButton, {}),
-      $.jsxs('section', {
-        className: 'grok-host-content',
+      Q.jsx('style', { children: grokConnectionStyles }),
+      !embedded ? Q.jsxs('header', {
         children: [
-          $.jsxs('header', {
-            children: [
-              $.jsx(L.Title, { children: grokText('对话模型配置', 'Model configuration') }),
-              legacyRouting ? $.jsx('p', {
-                className: 'grok-host-hint',
-                role: 'status',
-                children: grokText('检测到旧版模型配置，保存后将迁移为多服务路由配置。', 'Legacy model config detected; saving will migrate it to multi-provider routing.'),
-              }) : null,
-            ],
-          }),
-          loading ? $.jsx('p', { role: 'status', children: grokText('正在读取模型配置…', 'Loading model configuration…') }) : $.jsxs($.Fragment, {
-            children: [
-              !canConfigure ? $.jsxs('div', {
-                className: 'rok-model-section',
+          Q.jsx(g.Title, { children: grokText('对话模型配置', 'Model configuration') }),
+          legacyRouting ? Q.jsx('p', {
+            className: 'grok-host-hint',
+            role: 'status',
+            children: grokText('检测到旧版模型配置，保存后将迁移为多服务路由配置。', 'Legacy model config detected; saving will migrate it to multi-provider routing.'),
+          }) : null,
+        ],
+      }) : (legacyRouting ? Q.jsx('p', {
+        className: 'grok-host-hint',
+        role: 'status',
+        children: grokText('检测到旧版模型配置，保存后将迁移为多服务路由配置。', 'Legacy model config detected; saving will migrate it to multi-provider routing.'),
+      }) : null),
+      loading ? Q.jsx('p', { className: 'rok-model-empty', role: 'status', children: grokText('正在读取模型配置…', 'Loading model configuration…') }) : (userRole === 'member' && modelScope !== 'member') ? Q.jsx(J, {
+        anchorId: embedded ? 'model' : 'outside-settings',
+        title: grokText('模型配置', 'Models'),
+        flushCard: true,
+        children: Q.jsxs('div', {
+          className: 'rok-model-row',
+          'data-inherited-readonly': 'true',
+          children: [
+            Q.jsxs('div', {
+              className: 'rok-model-row-main',
+              children: [
+                Q.jsx('strong', { children: grokText('只读继承自上级 Host 配置', 'Read-only inherited Host configuration') }),
+                Q.jsx('span', {
+                  role: 'status',
+                  children: grokText(
+                    '当前账号为普通用户，对话模型、MCP 连接器与系统级策略由 Host 管理员统一维护并自动继承；你可以继续管理自己的 Bot、侧边栏置顶/分组、资料库与个人密码。',
+                    'Member accounts inherit Host-level chat models, connectors, and policies as read-only. You can still manage your own Bots, pinned sidebar items, library, and account password.',
+                  ),
+                }),
+              ],
+            }),
+          ],
+        }),
+      }) : modelScope === 'member' ? (() => {
+        const hostDefaultProfile = hostDefaultRoute?.profileId ? profileById(hostDefaultRoute.profileId) : null;
+        const userDefaultProfile = userDefaultRoute.profileId ? profileById(userDefaultRoute.profileId) : null;
+        return Q.jsxs(Q.Fragment, {
+          children: [
+            !canConfigure ? Q.jsx(J, {
+              anchorId: 'outside-settings',
+              flushCard: true,
+              children: Q.jsx('div', {
+                className: 'rok-model-row',
+                children: Q.jsx('p', {
+                  className: 'grok-host-error',
+                  role: 'alert',
+                  children: error || grokText('当前账号暂不可修改模型配置。', 'Model configuration is unavailable for this account.'),
+                }),
+              }),
+            }) : null,
+            Q.jsx(J, {
+              anchorId: embedded ? 'model' : 'outside-settings',
+              title: grokText('账号默认模型', 'Account default model'),
+              footer: grokText('未单独指定模型的 Bot 将使用此默认模型（可在下方为单个 Bot 覆盖）', 'Your Bots without an override use this model (override per Bot below)'),
+              flushCard: true,
+              children: !config.profiles.length ? Q.jsx('p', {
+                className: 'rok-model-empty',
+                children: grokText('管理员尚未分配可用模型档案。', 'No model profiles are available for this account yet.'),
+              }) : Q.jsxs('div', {
+                className: 'rok-model-row',
                 children: [
-                  $.jsx('p', {
-                    className: 'grok-host-error',
-                    role: 'alert',
-                    children: error || (authStatus === 401
-                      ? grokText('设备凭证已失效，请重新配对后再试。', 'Device credentials expired. Please pair again.')
-                      : grokText('当前设备无权修改模型配置，请使用管理员密码配对或在 Host 管理后台配置。', 'This device cannot modify model settings. Pair with the admin password or open Host Admin.')),
+                  Q.jsx(RokOfficialSelect, {
+                    ariaLabel: grokText('账号默认模型', 'Account default model'),
+                    disabled: !canConfigure || busy,
+                    value: userDefaultRoute.profileId,
+                    options: [
+                      {
+                        value: '',
+                        label: hostDefaultProfile
+                          ? grokText(`跟随 Host 默认（${hostDefaultProfile.name} · ${hostDefaultProfile.model}）`, `Follow Host default (${hostDefaultProfile.name} · ${hostDefaultProfile.model})`)
+                          : grokText('跟随 Host 默认模型', 'Follow Host default'),
+                      },
+                      ...config.profiles.map(p => ({ value: p.id, label: `${p.name} (${p.model})` })),
+                    ],
+                    onChange: nextProfileId => {
+                      const nextP = nextProfileId ? profileById(nextProfileId) : null;
+                      setUserDefaultRoute(prev => ({
+                        profileId: nextProfileId,
+                        effort: nextP ? rokEffortFor(nextP, prev.effort) : 'default',
+                      }));
+                    },
                   }),
-                  $.jsx('div', {
-                    className: 'grok-host-actions',
-                    children: $.jsx('button', {
-                      type: 'button',
-                      className: 'rok-model-btn',
-                      onClick: () => globalThis.window?.localBot?.openManagement?.(),
-                      children: grokText('打开管理后台', 'Open Host Admin'),
-                    }),
+                  Q.jsx(RokOfficialSelect, {
+                    className: 'rok-select-wrap-effort',
+                    ariaLabel: grokText('默认思考强度', 'Default effort'),
+                    disabled: !canConfigure || busy || !userDefaultProfile,
+                    value: userDefaultProfile ? userDefaultRoute.effort : 'default',
+                    placement: 'bottom-end',
+                    options: [
+                      { value: 'default', label: grokText('模型默认', 'Default') },
+                      ...(userDefaultProfile?.efforts ?? []).map(level => ({ value: level, label: level })),
+                    ],
+                    onChange: effort => setUserDefaultRoute(prev => ({ ...prev, effort })),
                   }),
                 ],
-              }) : null,
-
-              // Providers Section
-              $.jsxs('div', {
-                className: 'rok-model-section',
-                children: [
-                  $.jsxs('div', {
-                    className: 'rok-model-section-head',
+              }),
+            }),
+            Q.jsx(J, {
+              anchorId: 'outside-settings',
+              title: grokText('可用模型档案', 'Available model profiles'),
+              footer: grokText('由 Host 管理员授权当前账号使用的模型列表', 'Models granted to this account by your Host administrator'),
+              flushCard: true,
+              children: !config.profiles.length ? Q.jsx('p', {
+                className: 'rok-model-empty',
+                children: grokText('暂无可用模型档案。', 'No model profiles available.'),
+              }) : config.profiles.map(profile => {
+                const provider = providerById(profile.providerId);
+                const winText = profile.contextWindowTokens ? rokFormatTokenCount(profile.contextWindowTokens) : '';
+                const isAccountDefault = userDefaultRoute.profileId
+                  ? userDefaultRoute.profileId === profile.id
+                  : hostDefaultRoute?.profileId === profile.id;
+                return Q.jsx('div', {
+                  className: 'rok-model-row',
+                  children: Q.jsxs('div', {
+                    className: 'rok-model-row-main',
                     children: [
-                      $.jsx('strong', { children: grokText('模型服务 (Providers)', 'Providers') }),
-                      $.jsx('button', {
-                        type: 'button',
-                        className: 'rok-model-btn',
-                        disabled: !canConfigure || busy,
-                        onClick: () => openNewProvider(null),
-                        children: grokText('添加服务', 'Add provider'),
+                      Q.jsxs('div', {
+                        className: 'rok-model-row-title',
+                        children: [
+                          Q.jsx('strong', { children: `${profile.name} · ${profile.model}` }),
+                          isAccountDefault ? Q.jsx('span', { className: 'rok-model-tag rok-model-tag-ok', children: grokText('当前默认', 'Default') }) : null,
+                        ],
+                      }),
+                      Q.jsxs('div', {
+                        className: 'rok-model-tags',
+                        children: [
+                          provider?.name ? Q.jsx('span', { className: 'rok-model-tag', children: provider.name }) : null,
+                          profile.efforts?.length ? Q.jsx('span', { className: 'rok-model-tag', children: profile.efforts.join(' / ') }) : null,
+                          winText ? Q.jsx('span', { className: 'rok-model-tag', children: `${grokText('上下文', 'Context')} ${winText}` }) : null,
+                        ],
                       }),
                     ],
                   }),
-                  !config.providers.length ? $.jsx('p', {
-                    className: 'grok-host-hint',
-                    children: grokText('尚未添加模型服务。', 'No providers configured yet.'),
-                  }) : config.providers.map(provider => $.jsxs('div', {
-                    className: 'rok-model-item',
+                }, profile.id);
+              }),
+            }),
+            Q.jsxs(J, {
+              anchorId: 'outside-settings',
+              title: grokText('Bot 路由覆盖', 'Bot route overrides'),
+              titleAccessory: Q.jsx(d, {
+                type: 'button',
+                size: 'sm',
+                variant: 'secondary',
+                style: K.sm,
+                disabled: !canConfigure || busy || !config.profiles.length,
+                onClick: () => openBotRouteForm(null),
+                children: grokText('添加 Bot 路由', 'Add bot route'),
+              }),
+              footer: grokText('为自己的指定 Bot 覆盖默认模型与思考强度', 'Override default model and effort per Bot'),
+              flushCard: true,
+              children: [
+                Object.keys(config.botRoutes).length === 0 ? Q.jsx('p', {
+                  className: 'rok-model-empty',
+                  children: grokText('所有 Bot 当前均使用默认模型。', 'All Bots currently use your default model.'),
+                }) : Object.entries(config.botRoutes).map(([agentId, route]) => {
+                  const p = profileById(route.profileId);
+                  const label = botDisplayName(agentId);
+                  return Q.jsxs('div', {
+                    className: 'rok-model-row',
                     children: [
-                      $.jsxs('div', {
-                        className: 'rok-model-item-main',
+                      Q.jsxs('div', {
+                        className: 'rok-model-row-main',
                         children: [
-                          $.jsx('strong', { children: provider.name }),
-                          $.jsx('span', {
-                            children: `${provider.apiFormat} · ${provider.baseUrl} · ${providerHasKey(provider) ? grokText('已配置 Key', 'Key saved') : grokText('缺少 Key', 'Key required')}`,
+                          Q.jsxs('div', {
+                            className: 'rok-model-row-title',
+                            children: [
+                              Q.jsx('strong', { children: label }),
+                              label !== agentId ? Q.jsx('span', { className: 'rok-model-tag', children: agentId }) : null,
+                            ],
+                          }),
+                          Q.jsxs('div', {
+                            className: 'rok-model-tags',
+                            children: [
+                              Q.jsx('span', { className: 'rok-model-tag', children: `${p?.name ?? route.profileId}${p?.model ? ` · ${p.model}` : ''}` }),
+                              Q.jsx('span', { className: 'rok-model-tag', children: route.effort === 'default' ? grokText('模型默认', 'default') : route.effort }),
+                            ],
                           }),
                         ],
                       }),
-                      $.jsxs('div', {
+                      Q.jsxs('div', {
                         className: 'rok-model-inline',
                         children: [
-                          $.jsx('button', {
+                          Q.jsx(d, {
                             type: 'button',
-                            className: 'rok-model-btn',
+                            size: 'sm',
+                            variant: 'secondary',
+                            style: K.sm,
                             disabled: !canConfigure || busy,
-                            onClick: () => openNewProvider(provider),
+                            onClick: () => openBotRouteForm(agentId),
                             children: grokText('编辑', 'Edit'),
                           }),
-                          $.jsx('button', {
+                          Q.jsx(d, {
                             type: 'button',
-                            className: 'rok-model-btn',
+                            size: 'sm',
+                            variant: 'secondary',
+                            sentiment: 'danger',
+                            style: K.sm,
                             disabled: !canConfigure || busy,
-                            onClick: () => deleteProvider(provider.id),
-                            children: grokText('删除', 'Delete'),
+                            onClick: () => removeBotRoute(agentId),
+                            children: grokText('移除', 'Remove'),
                           }),
                         ],
                       }),
                     ],
-                  }, provider.id)),
-                  providerForm ? $.jsxs('form', {
-                    className: 'grok-host-fields',
-                    onSubmit: commitProviderForm,
+                  }, agentId);
+                }),
+                botForm ? Q.jsxs('form', {
+                  className: 'rok-model-form',
+                  onSubmit: commitBotForm,
+                  children: [
+                    agents.length > 0 && botForm.isNew ? Q.jsxs('label', {
+                      children: [
+                        grokText('选择 Bot', 'Select Bot'),
+                        Q.jsx(RokOfficialSelect, {
+                          ariaLabel: grokText('选择 Bot', 'Select Bot'),
+                          value: agents.some(a => a.id === botForm.agentId) ? botForm.agentId : '',
+                          options: [
+                            { value: '', label: grokText('从 Bot 列表选择或手动输入 ID…', 'Choose a Bot or enter ID below…') },
+                            ...agents.map(a => ({ value: a.id, label: a.name !== a.id ? `${a.name} (${a.id})` : a.id })),
+                          ],
+                          onChange: id => {
+                            if (id) setBotForm(prev => prev && ({ ...prev, agentId: id }));
+                          },
+                        }),
+                      ],
+                    }) : null,
+                    Q.jsxs('label', {
+                      children: [
+                        botForm.agentId && botDisplayName(botForm.agentId) !== botForm.agentId
+                          ? `${grokText('目标 Bot', 'Target Bot')}: ${botDisplayName(botForm.agentId)} (${botForm.agentId})`
+                          : 'Bot ID',
+                        Q.jsx('input', {
+                          className: `${grokInputClass} rok-model-input`,
+                          value: botForm.agentId,
+                          disabled: !botForm.isNew,
+                          required: true,
+                          placeholder: 'bot-alpha',
+                          onChange: e => setBotForm(prev => prev && ({ ...prev, agentId: e.currentTarget.value })),
+                        }),
+                      ],
+                    }),
+                    Q.jsxs('div', {
+                      className: 'rok-model-grid2',
+                      children: [
+                        Q.jsxs('label', {
+                          children: [
+                            grokText('指定模型档案', 'Profile'),
+                            Q.jsx(RokOfficialSelect, {
+                              ariaLabel: grokText('指定模型档案', 'Profile'),
+                              value: botForm.profileId,
+                              options: config.profiles.map(p => ({ value: p.id, label: `${p.name} (${p.model})` })),
+                              onChange: pid => {
+                                const nextP = profileById(pid);
+                                setBotForm(prev => prev && ({ ...prev, profileId: pid, effort: rokEffortFor(nextP, prev.effort) }));
+                              },
+                            }),
+                          ],
+                        }),
+                        Q.jsxs('label', {
+                          children: [
+                            grokText('思考强度', 'Effort'),
+                            Q.jsx(RokOfficialSelect, {
+                              ariaLabel: grokText('思考强度', 'Effort'),
+                              value: botForm.effort,
+                              options: [
+                                { value: 'default', label: grokText('模型默认', 'Default') },
+                                ...(profileById(botForm.profileId)?.efforts ?? []).map(level => ({ value: level, label: level })),
+                              ],
+                              onChange: effort => setBotForm(prev => prev && ({ ...prev, effort })),
+                            }),
+                          ],
+                        }),
+                      ],
+                    }),
+                    Q.jsxs('div', {
+                      className: 'grok-host-actions',
+                      children: [
+                        Q.jsx(d, { type: 'button', size: 'sm', variant: 'secondary', onClick: () => setBotForm(null), children: grokText('取消', 'Cancel') }),
+                        Q.jsx(d, { type: 'submit', size: 'sm', variant: 'primary', children: grokText('确认路由', 'Apply route') }),
+                      ],
+                    }),
+                  ],
+                }) : null,
+              ],
+            }),
+            notice ? Q.jsx('p', { className: 'grok-host-success', role: 'status', children: notice }) : null,
+            error && canConfigure ? Q.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
+            Q.jsxs('div', {
+              className: 'rok-model-footer',
+              children: [
+                Q.jsx('span', {
+                  className: 'grok-host-hint',
+                  children: grokText('修改后点击“保存配置”同步至 Host。', 'Click Save configuration to apply changes on Host.'),
+                }),
+                Q.jsxs('div', {
+                  className: 'grok-host-actions',
+                  children: [
+                    !embedded ? Q.jsx(d, {
+                      type: 'button',
+                      size: 'md',
+                      variant: 'secondary',
+                      style: K.sm,
+                      onClick: () => onClose?.(),
+                      children: grokText('关闭', 'Close'),
+                    }) : null,
+                    Q.jsx(d, {
+                      type: 'button',
+                      size: 'md',
+                      variant: 'primary',
+                      pending: busy,
+                      disabled: !canConfigure || busy || !config.profiles.length,
+                      onClick: () => void saveAll(),
+                      children: busy ? grokText('保存中…', 'Saving…') : grokText('保存配置', 'Save configuration'),
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          ],
+        });
+      })() : Q.jsxs(Q.Fragment, {
+        children: [
+          !canConfigure ? Q.jsx(J, {
+            anchorId: 'outside-settings',
+            flushCard: true,
+            children: Q.jsxs('div', {
+              className: 'rok-model-row',
+              children: [
+                Q.jsx('p', {
+                  className: 'grok-host-error',
+                  role: 'alert',
+                  children: error || (authStatus === 401
+                    ? grokText('设备凭证已失效，请重新配对后再试。', 'Device credentials expired. Please pair again.')
+                    : grokText('当前设备无权修改模型配置，请使用管理员密码配对或在 Host 管理后台配置。', 'This device cannot modify model settings. Pair with the admin password or open Host Admin.')),
+                }),
+                Q.jsx(d, {
+                  type: 'button',
+                  size: 'sm',
+                  variant: 'secondary',
+                  style: K.sm,
+                  onClick: () => globalThis.window?.localBot?.openManagement?.(),
+                  children: grokText('打开管理后台', 'Open Host Admin'),
+                }),
+              ],
+            }),
+          }) : null,
+
+          Q.jsx(J, {
+            anchorId: embedded ? 'model' : 'outside-settings',
+            title: grokText('当前路由', 'Current route'),
+            flushCard: true,
+            children: Q.jsxs('div', {
+              className: 'rok-model-row',
+              children: [
+                Q.jsxs('div', {
+                  className: 'rok-model-row-main',
+                  children: [
+                    Q.jsx('strong', {
+                      children: defaultProfile
+                        ? `${grokText('当前默认：', 'Default: ')}${defaultProfile.name} · ${defaultProfile.model}`
+                        : grokText('尚未配置默认模型路由', 'No default model route configured'),
+                    }),
+                    Q.jsxs('div', {
+                      className: 'rok-model-tags',
+                      children: [
+                        Q.jsx('span', { className: 'rok-model-tag', children: `${grokText('服务', 'Providers')} ${config.providers.length}` }),
+                        Q.jsx('span', { className: 'rok-model-tag', children: `${grokText('档案', 'Profiles')} ${config.profiles.length}` }),
+                        Q.jsx('span', { className: 'rok-model-tag', children: `${grokText('场景覆盖', 'Scenarios')} ${scenarioOverrideCount}` }),
+                        Q.jsx('span', { className: 'rok-model-tag', children: `${grokText('Bot 覆盖', 'Bot overrides')} ${botOverrideCount}` }),
+                      ],
+                    }),
+                  ],
+                }),
+                Q.jsx(d, {
+                  type: 'button',
+                  size: 'sm',
+                  variant: 'secondary',
+                  style: K.sm,
+                  disabled: busy || loading,
+                  onClick: () => void load(),
+                  children: grokText('刷新', 'Refresh'),
+                }),
+              ],
+            }),
+          }),
+
+          // Providers Section
+          Q.jsxs(J, {
+            anchorId: 'outside-settings',
+            title: grokText('模型服务', 'Providers'),
+            titleAccessory: Q.jsx(d, {
+              type: 'button',
+              size: 'sm',
+              variant: 'secondary',
+              style: K.sm,
+              disabled: !canConfigure || busy,
+              onClick: () => openNewProvider(null),
+              children: grokText('添加服务', 'Add provider'),
+            }),
+            footer: grokText('管理 API 接口地址与密钥', 'Manage API endpoints and keys'),
+            flushCard: true,
+            children: [
+              !config.providers.length ? Q.jsx('p', {
+                className: 'rok-model-empty',
+                children: grokText('尚未添加模型服务。', 'No providers configured yet.'),
+              }) : config.providers.map(provider => {
+                const hasKey = providerHasKey(provider);
+                return Q.jsxs('div', {
+                  className: 'rok-model-row',
+                  children: [
+                    Q.jsxs('div', {
+                      className: 'rok-model-row-main',
+                      children: [
+                        Q.jsxs('div', {
+                          className: 'rok-model-row-title',
+                          children: [
+                            Q.jsx('strong', { children: provider.name }),
+                            Q.jsx('span', { className: 'rok-model-tag', children: provider.apiFormat }),
+                            Q.jsx('span', {
+                              className: `rok-model-tag ${hasKey ? 'rok-model-tag-ok' : 'rok-model-tag-warn'}`,
+                              children: hasKey ? grokText('已配置 Key', 'Key saved') : grokText('缺少 Key', 'Key required'),
+                            }),
+                          ],
+                        }),
+                        Q.jsx('span', { children: provider.baseUrl }),
+                      ],
+                    }),
+                    Q.jsxs('div', {
+                      className: 'rok-model-inline',
+                      children: [
+                        Q.jsx(d, {
+                          type: 'button',
+                          size: 'sm',
+                          variant: 'secondary',
+                          style: K.sm,
+                          disabled: !canConfigure || busy,
+                          onClick: () => openNewProvider(provider),
+                          children: grokText('编辑', 'Edit'),
+                        }),
+                        Q.jsx(d, {
+                          type: 'button',
+                          size: 'sm',
+                          variant: 'secondary',
+                          sentiment: 'danger',
+                          style: K.sm,
+                          disabled: !canConfigure || busy,
+                          onClick: () => deleteProvider(provider.id),
+                          children: grokText('删除', 'Delete'),
+                        }),
+                      ],
+                    }),
+                  ],
+                }, provider.id);
+              }),
+              providerForm ? Q.jsxs('form', {
+                className: 'rok-model-form',
+                onSubmit: commitProviderForm,
+                children: [
+                  Q.jsxs('div', {
+                    className: 'rok-model-grid2',
                     children: [
-                      $.jsxs('label', {
+                      Q.jsxs('label', {
                         children: [
                           grokText('服务名称', 'Provider name'),
-                          $.jsx('input', {
-                            className: grokInputClass,
+                          Q.jsx('input', {
+                            className: `${grokInputClass} rok-model-input`,
                             value: providerForm.name,
                             required: true,
                             placeholder: 'OpenAI / Anthropic / DeepSeek',
@@ -1083,14 +1704,14 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
                           }),
                         ],
                       }),
-                      $.jsxs('label', {
+                      Q.jsxs('label', {
                         children: [
                           grokText('接口格式', 'API format'),
-                          $.jsx('select', {
-                            className: grokInputClass,
+                          Q.jsx(RokOfficialSelect, {
+                            ariaLabel: grokText('接口格式', 'API format'),
                             value: providerForm.apiFormat,
-                            onChange: e => {
-                              const nextFmt = e.currentTarget.value;
+                            options: ROK_MODEL_FORMATS.map(([val, label]) => ({ value: val, label })),
+                            onChange: nextFmt => {
                               setProviderForm(prev => {
                                 if (!prev) return prev;
                                 const prevDefault = ROK_DEFAULT_URLS[prev.apiFormat];
@@ -1098,15 +1719,19 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
                                 return { ...prev, apiFormat: nextFmt, baseUrl: nextUrl };
                               });
                             },
-                            children: ROK_MODEL_FORMATS.map(([val, label]) => $.jsx('option', { value: val, children: label }, val)),
                           }),
                         ],
                       }),
-                      $.jsxs('label', {
+                    ],
+                  }),
+                  Q.jsxs('div', {
+                    className: 'rok-model-grid2',
+                    children: [
+                      Q.jsxs('label', {
                         children: [
                           'Base URL',
-                          $.jsx('input', {
-                            className: grokInputClass,
+                          Q.jsx('input', {
+                            className: `${grokInputClass} rok-model-input`,
                             type: 'url',
                             value: providerForm.baseUrl,
                             required: true,
@@ -1114,11 +1739,11 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
                           }),
                         ],
                       }),
-                      $.jsxs('label', {
+                      Q.jsxs('label', {
                         children: [
                           'API Key',
-                          $.jsx('input', {
-                            className: grokInputClass,
+                          Q.jsx('input', {
+                            className: `${grokInputClass} rok-model-input`,
                             type: 'password',
                             value: providerForm.apiKey,
                             placeholder: providerForm.hasApiKey
@@ -1128,95 +1753,120 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
                           }),
                         ],
                       }),
-                      $.jsxs('div', {
-                        className: 'grok-host-actions',
-                        children: [
-                          $.jsx('button', { type: 'button', className: 'rok-model-btn', onClick: () => setProviderForm(null), children: grokText('取消', 'Cancel') }),
-                          $.jsx('button', { type: 'submit', className: 'rok-model-btn rok-model-btn-primary', children: grokText('确认服务', 'Apply provider') }),
-                        ],
-                      }),
-                    ],
-                  }) : null,
-                ],
-              }),
-
-              // Profiles Section
-              $.jsxs('div', {
-                className: 'rok-model-section',
-                children: [
-                  $.jsxs('div', {
-                    className: 'rok-model-section-head',
-                    children: [
-                      $.jsx('strong', { children: grokText('模型档案 (Profiles)', 'Model profiles') }),
-                      $.jsx('button', {
-                        type: 'button',
-                        className: 'rok-model-btn',
-                        disabled: !canConfigure || busy || !config.providers.length,
-                        onClick: () => openNewProfile(null),
-                        children: grokText('添加档案', 'Add profile'),
-                      }),
                     ],
                   }),
-                  !config.profiles.length ? $.jsx('p', {
-                    className: 'grok-host-hint',
-                    children: grokText('尚未添加模型档案。', 'No model profiles configured yet.'),
-                  }) : config.profiles.map(profile => {
-                    const provider = providerById(profile.providerId);
-                    return $.jsxs('div', {
-                      className: 'rok-model-item',
+                  Q.jsxs('div', {
+                    className: 'grok-host-actions',
+                    children: [
+                      Q.jsx(d, { type: 'button', size: 'sm', variant: 'secondary', onClick: () => setProviderForm(null), children: grokText('取消', 'Cancel') }),
+                      Q.jsx(d, { type: 'submit', size: 'sm', variant: 'primary', children: grokText('确认服务', 'Apply provider') }),
+                    ],
+                  }),
+                ],
+              }) : null,
+            ],
+          }),
+
+          // Profiles Section
+          Q.jsxs(J, {
+            anchorId: 'outside-settings',
+            title: grokText('模型档案', 'Model profiles'),
+            titleAccessory: Q.jsx(d, {
+              type: 'button',
+              size: 'sm',
+              variant: 'secondary',
+              style: K.sm,
+              disabled: !canConfigure || busy || !config.providers.length,
+              onClick: () => openNewProfile(null),
+              children: grokText('添加档案', 'Add profile'),
+            }),
+            footer: grokText('配置模型 ID、思考强度档位与上下文容量', 'Configure model IDs, effort levels, and context limits'),
+            flushCard: true,
+            children: [
+              !config.profiles.length ? Q.jsx('p', {
+                className: 'rok-model-empty',
+                children: grokText('尚未添加模型档案。', 'No model profiles configured yet.'),
+              }) : config.profiles.map(profile => {
+                const provider = providerById(profile.providerId);
+                const winText = profile.contextWindowTokens ? rokFormatTokenCount(profile.contextWindowTokens) : '';
+                const isDefault = config.defaultRoute?.profileId === profile.id;
+                return Q.jsxs('div', {
+                  className: 'rok-model-row',
+                  children: [
+                    Q.jsxs('div', {
+                      className: 'rok-model-row-main',
                       children: [
-                        $.jsxs('div', {
-                          className: 'rok-model-item-main',
+                        Q.jsxs('div', {
+                          className: 'rok-model-row-title',
                           children: [
-                            $.jsx('strong', { children: `${profile.name} · ${profile.model}` }),
-                            $.jsx('span', {
-                              children: `${provider?.name ?? profile.providerId}${profile.efforts?.length ? ` · ${profile.efforts.join('/')}` : ''}${profile.contextWindowTokens ? ` · ${rokFormatTokenCount(profile.contextWindowTokens)}` : ''}`,
-                            }),
+                            Q.jsx('strong', { children: `${profile.name} · ${profile.model}` }),
+                            isDefault ? Q.jsx('span', { className: 'rok-model-tag rok-model-tag-ok', children: grokText('默认', 'Default') }) : null,
                           ],
                         }),
-                        $.jsxs('div', {
-                          className: 'rok-model-inline',
+                        Q.jsxs('div', {
+                          className: 'rok-model-tags',
                           children: [
-                            $.jsx('button', {
-                              type: 'button',
-                              className: 'rok-model-btn',
-                              disabled: !canConfigure || busy || Boolean(testBusyId),
-                              onClick: () => void runProfileTest(profile),
-                              children: testBusyId === profile.id ? grokText('测试中…', 'Testing…') : grokText('测试连接', 'Test'),
-                            }),
-                            $.jsx('button', {
-                              type: 'button',
-                              className: 'rok-model-btn',
-                              disabled: !canConfigure || busy,
-                              onClick: () => openNewProfile(profile),
-                              children: grokText('编辑', 'Edit'),
-                            }),
-                            $.jsx('button', {
-                              type: 'button',
-                              className: 'rok-model-btn',
-                              disabled: !canConfigure || busy,
-                              onClick: () => deleteProfile(profile.id),
-                              children: grokText('删除', 'Delete'),
-                            }),
+                            Q.jsx('span', { className: 'rok-model-tag', children: provider?.name ?? profile.providerId }),
+                            profile.efforts?.length ? Q.jsx('span', { className: 'rok-model-tag', children: profile.efforts.join(' / ') }) : null,
+                            winText ? Q.jsx('span', { className: 'rok-model-tag', children: `${grokText('上下文', 'Context')} ${winText}` }) : null,
                           ],
                         }),
                       ],
-                    }, profile.id);
-                  }),
-                  testResult ? $.jsx('p', {
-                    className: testResult.ok ? 'grok-host-success' : 'grok-host-error',
-                    role: testResult.ok ? 'status' : 'alert',
-                    children: testResult.message,
-                  }) : null,
-                  profileForm ? $.jsxs('form', {
-                    className: 'grok-host-fields',
-                    onSubmit: commitProfileForm,
+                    }),
+                    Q.jsxs('div', {
+                      className: 'rok-model-inline',
+                      children: [
+                        Q.jsx(d, {
+                          type: 'button',
+                          size: 'sm',
+                          variant: 'secondary',
+                          style: K.sm,
+                          disabled: !canConfigure || busy || Boolean(testBusyId),
+                          onClick: () => void runProfileTest(profile),
+                          children: testBusyId === profile.id ? grokText('测试中…', 'Testing…') : grokText('测试连接', 'Test'),
+                        }),
+                        Q.jsx(d, {
+                          type: 'button',
+                          size: 'sm',
+                          variant: 'secondary',
+                          style: K.sm,
+                          disabled: !canConfigure || busy,
+                          onClick: () => openNewProfile(profile),
+                          children: grokText('编辑', 'Edit'),
+                        }),
+                        Q.jsx(d, {
+                          type: 'button',
+                          size: 'sm',
+                          variant: 'secondary',
+                          sentiment: 'danger',
+                          style: K.sm,
+                          disabled: !canConfigure || busy,
+                          onClick: () => deleteProfile(profile.id),
+                          children: grokText('删除', 'Delete'),
+                        }),
+                      ],
+                    }),
+                  ],
+                }, profile.id);
+              }),
+              testResult ? Q.jsx('p', {
+                className: testResult.ok ? 'grok-host-success' : 'grok-host-error',
+                style: { padding: '0 16px 12px' },
+                role: testResult.ok ? 'status' : 'alert',
+                children: testResult.message,
+              }) : null,
+              profileForm ? Q.jsxs('form', {
+                className: 'rok-model-form',
+                onSubmit: commitProfileForm,
+                children: [
+                  Q.jsxs('div', {
+                    className: 'rok-model-grid2',
                     children: [
-                      $.jsxs('label', {
+                      Q.jsxs('label', {
                         children: [
                           grokText('档案名称', 'Profile name'),
-                          $.jsx('input', {
-                            className: grokInputClass,
+                          Q.jsx('input', {
+                            className: `${grokInputClass} rok-model-input`,
                             value: profileForm.name,
                             required: true,
                             placeholder: 'GPT-5 / Claude Sonnet',
@@ -1224,362 +1874,520 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
                           }),
                         ],
                       }),
-                      $.jsxs('label', {
+                      Q.jsxs('label', {
                         children: [
                           grokText('模型服务', 'Provider'),
-                          $.jsx('select', {
-                            className: grokInputClass,
+                          Q.jsx(RokOfficialSelect, {
+                            ariaLabel: grokText('模型服务', 'Provider'),
                             value: profileForm.providerId,
-                            onChange: e => setProfileForm(prev => prev && ({ ...prev, providerId: e.currentTarget.value, catalogModels: [], catalogMessage: '' })),
-                            children: config.providers.map(p => $.jsx('option', { value: p.id, children: p.name }, p.id)),
+                            options: config.providers.map(p => ({ value: p.id, label: p.name })),
+                            onChange: nextId => setProfileForm(prev => prev && ({ ...prev, providerId: nextId, catalogModels: [], catalogMessage: '' })),
                           }),
                         ],
                       }),
-                      $.jsxs('label', {
-                        children: [
-                          grokText('模型 ID', 'Model ID'),
-                          $.jsxs('div', {
-                            className: 'rok-model-inline',
-                            children: [
-                              $.jsx('input', {
-                                value: profileForm.model,
-                                required: true,
-                                placeholder: 'gpt-4o / claude-sonnet-4-5',
-                                onChange: e => setProfileForm(prev => prev && ({ ...prev, model: e.currentTarget.value })),
-                              }),
-                              $.jsx('button', {
-                                type: 'button',
-                                className: 'rok-model-btn',
-                                disabled: catalogBusy || !canConfigure,
-                                onClick: () => void fetchCatalog(),
-                                children: catalogBusy ? grokText('同步中…', 'Fetching…') : grokText('同步模型', 'Fetch catalog'),
-                              }),
-                            ],
-                          }),
-                        ],
-                      }),
-                      profileForm.catalogModels.length > 0 ? $.jsxs('label', {
-                        children: [
-                          grokText('从同步列表选择', 'Select from catalog'),
-                          $.jsxs('select', {
-                            className: grokInputClass,
-                            value: profileForm.catalogModels.some(m => m.id === profileForm.model) ? profileForm.model : '',
-                            onChange: e => {
-                              const modelId = e.currentTarget.value;
-                              if (!modelId) return;
-                              const entry = profileForm.catalogModels.find(m => m.id === modelId);
-                              setProfileForm(prev => prev && ({
-                                ...prev,
-                                model: modelId,
-                                ...(entry?.efforts ? { efforts: [...entry.efforts] } : {}),
-                                ...(entry?.contextWindowTokens > 0
-                                  ? { contextWindowTokensText: rokFormatTokenCount(entry.contextWindowTokens), summaryThresholdTokensText: rokFormatTokenCount(entry.summaryThresholdTokens ?? 0) }
-                                  : {}),
-                              }));
-                            },
-                            children: [
-                              $.jsx('option', { value: '', children: grokText('选择模型…', 'Choose model…') }),
-                              profileForm.catalogModels.map(m => $.jsx('option', { value: m.id, children: m.id }, m.id)),
-                            ],
-                          }),
-                        ],
-                      }) : null,
-                      profileForm.catalogMessage ? $.jsx('p', { className: 'grok-host-hint', role: 'status', children: profileForm.catalogMessage }) : null,
-                      $.jsxs('div', {
-                        className: 'rok-model-efforts',
-                        children: ROK_EFFORTS.map(level => $.jsxs('label', {
-                          children: [
-                            $.jsx('input', {
-                              type: 'checkbox',
-                              checked: profileForm.efforts.includes(level),
-                              onChange: e => {
-                                const checked = e.currentTarget.checked;
-                                setProfileForm(prev => {
-                                  if (!prev) return prev;
-                                  const next = checked
-                                    ? ROK_EFFORTS.filter(l => l === level || prev.efforts.includes(l))
-                                    : prev.efforts.filter(l => l !== level);
-                                  return { ...prev, efforts: next };
-                                });
-                              },
-                            }),
-                            level,
-                          ],
-                        }, level)),
-                      }),
-                      $.jsxs('div', {
+                    ],
+                  }),
+                  Q.jsxs('label', {
+                    children: [
+                      grokText('模型 ID', 'Model ID'),
+                      Q.jsxs('div', {
                         className: 'rok-model-inline',
                         children: [
-                          $.jsx('input', {
-                            placeholder: grokText('上下文容量 (如 1M, 200K)', 'Context window (e.g. 1M)'),
-                            value: profileForm.contextWindowTokensText,
-                            onChange: e => setProfileForm(prev => prev && ({ ...prev, contextWindowTokensText: e.currentTarget.value })),
+                          Q.jsx('input', {
+                            className: `${grokInputClass} rok-model-input`,
+                            value: profileForm.model,
+                            required: true,
+                            placeholder: 'gpt-4o / claude-sonnet-4-5',
+                            onChange: e => setProfileForm(prev => prev && ({ ...prev, model: e.currentTarget.value })),
                           }),
-                          $.jsx('input', {
-                            placeholder: grokText('摘要阈值 (如 400K)', 'Summary threshold (e.g. 400K)'),
-                            value: profileForm.summaryThresholdTokensText,
-                            onChange: e => setProfileForm(prev => prev && ({ ...prev, summaryThresholdTokensText: e.currentTarget.value })),
+                          Q.jsx(d, {
+                            type: 'button',
+                            size: 'sm',
+                            variant: 'secondary',
+                            style: K.sm,
+                            disabled: catalogBusy || !canConfigure,
+                            onClick: () => void fetchCatalog(),
+                            children: catalogBusy ? grokText('同步中…', 'Fetching…') : grokText('同步模型', 'Fetch catalog'),
                           }),
                         ],
                       }),
-                      $.jsxs('div', {
-                        className: 'grok-host-actions',
-                        children: [
-                          $.jsx('button', { type: 'button', className: 'rok-model-btn', onClick: () => setProfileForm(null), children: grokText('取消', 'Cancel') }),
-                          $.jsx('button', { type: 'submit', className: 'rok-model-btn rok-model-btn-primary', children: grokText('确认档案', 'Apply profile') }),
+                    ],
+                  }),
+                  profileForm.catalogModels.length > 0 ? Q.jsxs('label', {
+                    children: [
+                      grokText('从同步列表选择', 'Select from catalog'),
+                      Q.jsx(RokOfficialSelect, {
+                        ariaLabel: grokText('从同步列表选择', 'Select from catalog'),
+                        value: profileForm.catalogModels.some(m => m.id === profileForm.model) ? profileForm.model : '',
+                        options: [
+                          { value: '', label: grokText('选择模型…', 'Choose model…') },
+                          ...profileForm.catalogModels.map(m => ({ value: m.id, label: m.id })),
                         ],
+                        onChange: modelId => {
+                          if (!modelId) return;
+                          const entry = profileForm.catalogModels.find(m => m.id === modelId);
+                          setProfileForm(prev => prev && ({
+                            ...prev,
+                            model: modelId,
+                            ...(entry?.efforts ? { efforts: [...entry.efforts] } : {}),
+                            ...(entry?.contextWindowTokens > 0
+                              ? { contextWindowTokensText: rokFormatTokenCount(entry.contextWindowTokens), summaryThresholdTokensText: rokFormatTokenCount(entry.summaryThresholdTokens ?? 0) }
+                              : {}),
+                          }));
+                        },
                       }),
                     ],
                   }) : null,
-                ],
-              }),
-
-              // Default Route Section
-              $.jsxs('div', {
-                className: 'rok-model-section',
-                children: [
-                  $.jsx('div', { className: 'rok-model-section-head', children: $.jsx('strong', { children: grokText('默认路由 (Default route)', 'Default route') }) }),
-                  !config.profiles.length || !config.defaultRoute ? $.jsx('p', {
-                    className: 'grok-host-hint',
-                    children: grokText('请先添加模型档案后设置默认路由。', 'Add a profile to configure the default route.'),
-                  }) : $.jsxs($.Fragment, {
-                    children: [
-                      $.jsxs('div', {
-                        className: 'rok-model-inline',
-                        children: [
-                          $.jsx('select', {
-                            'aria-label': grokText('默认主模型', 'Default primary profile'),
-                            disabled: !canConfigure || busy,
-                            value: config.defaultRoute.profileId,
-                            onChange: e => {
-                              const nextProfileId = e.currentTarget.value;
-                              const nextP = profileById(nextProfileId);
-                              setConfig(prev => ({
-                                ...prev,
-                                defaultRoute: {
-                                  profileId: nextProfileId,
-                                  effort: rokEffortFor(nextP, prev.defaultRoute?.effort),
-                                  fallbacks: (prev.defaultRoute?.fallbacks ?? []).filter(f => f.profileId !== nextProfileId),
-                                },
-                              }));
-                            },
-                            children: config.profiles.map(p => $.jsx('option', { value: p.id, children: `${p.name} (${p.model})` }, p.id)),
-                          }),
-                          $.jsxs('select', {
-                            'aria-label': grokText('默认思考强度', 'Default effort'),
-                            disabled: !canConfigure || busy,
-                            value: config.defaultRoute.effort,
-                            onChange: e => setConfig(prev => ({
-                              ...prev,
-                              defaultRoute: prev.defaultRoute ? { ...prev.defaultRoute, effort: e.currentTarget.value } : null,
-                            })),
-                            children: [
-                              $.jsx('option', { value: 'default', children: grokText('模型默认', 'Default') }),
-                              ...(defaultProfile?.efforts ?? []).map(level => $.jsx('option', { value: level, children: level }, level)),
-                            ],
-                          }),
-                          $.jsx('button', {
-                            type: 'button',
-                            className: 'rok-model-btn',
-                            disabled: !canConfigure || busy || !availableDefaultFallbacks.length,
-                            onClick: () => {
-                              const nextFb = availableDefaultFallbacks[0];
-                              if (!nextFb) return;
-                              setConfig(prev => ({
-                                ...prev,
-                                defaultRoute: prev.defaultRoute
-                                  ? { ...prev.defaultRoute, fallbacks: [...prev.defaultRoute.fallbacks, { profileId: nextFb.id, effort: 'default' }] }
-                                  : null,
-                              }));
-                            },
-                            children: grokText('添加备用', 'Add fallback'),
-                          }),
-                        ],
-                      }),
-                      config.defaultRoute.fallbacks.map((fb, idx) => {
-                        const fbProfile = profileById(fb.profileId);
-                        return $.jsxs('div', {
-                          className: 'rok-model-inline',
-                          children: [
-                            $.jsx('select', {
-                              disabled: !canConfigure || busy,
-                              value: fb.profileId,
-                              onChange: e => {
-                                const pid = e.currentTarget.value;
-                                const nextP = profileById(pid);
-                                setConfig(prev => {
-                                  if (!prev.defaultRoute) return prev;
-                                  const nextFallbacks = [...prev.defaultRoute.fallbacks];
-                                  nextFallbacks[idx] = { profileId: pid, effort: rokEffortFor(nextP, fb.effort) };
-                                  return { ...prev, defaultRoute: { ...prev.defaultRoute, fallbacks: nextFallbacks } };
-                                });
-                              },
-                              children: config.profiles
-                                .filter(p => p.id !== config.defaultRoute.profileId && (p.id === fb.profileId || !config.defaultRoute.fallbacks.some((other, oi) => oi !== idx && other.profileId === p.id)))
-                                .map(p => $.jsx('option', { value: p.id, children: `${p.name} (${p.model})` }, p.id)),
-                            }),
-                            $.jsxs('select', {
-                              disabled: !canConfigure || busy,
-                              value: fb.effort,
-                              onChange: e => setConfig(prev => {
-                                if (!prev.defaultRoute) return prev;
-                                const nextFallbacks = [...prev.defaultRoute.fallbacks];
-                                nextFallbacks[idx] = { ...fb, effort: e.currentTarget.value };
-                                return { ...prev, defaultRoute: { ...prev.defaultRoute, fallbacks: nextFallbacks } };
-                              }),
-                              children: [
-                                $.jsx('option', { value: 'default', children: grokText('模型默认', 'Default') }),
-                                ...(fbProfile?.efforts ?? []).map(level => $.jsx('option', { value: level, children: level }, level)),
-                              ],
-                            }),
-                            $.jsx('button', {
-                              type: 'button',
-                              className: 'rok-model-btn',
-                              disabled: !canConfigure || busy,
-                              onClick: () => setConfig(prev => {
-                                if (!prev.defaultRoute) return prev;
-                                return { ...prev, defaultRoute: { ...prev.defaultRoute, fallbacks: prev.defaultRoute.fallbacks.filter((_, i) => i !== idx) } };
-                              }),
-                              children: grokText('移除', 'Remove'),
-                            }),
-                          ],
-                        }, `${fb.profileId}-${idx}`);
-                      }),
-                    ],
-                  }),
-                ],
-              }),
-
-              // Bot Routes Section
-              $.jsxs('div', {
-                className: 'rok-model-section',
-                children: [
-                  $.jsxs('div', {
-                    className: 'rok-model-section-head',
-                    children: [
-                      $.jsx('strong', { children: grokText('Bot 路由覆盖 (Bot routes)', 'Bot route overrides') }),
-                      $.jsx('button', {
+                  profileForm.catalogMessage ? Q.jsx('p', { className: 'grok-host-hint', role: 'status', children: profileForm.catalogMessage }) : null,
+                  Q.jsx('div', {
+                    className: 'rok-model-efforts',
+                    role: 'group',
+                    'aria-label': grokText('思考强度', 'Effort levels'),
+                    children: ROK_EFFORTS.map(level => {
+                      const checked = profileForm.efforts.includes(level);
+                      return Q.jsxs('button', {
                         type: 'button',
-                        className: 'rok-model-btn',
-                        disabled: !canConfigure || busy || !config.profiles.length,
-                        onClick: () => openBotRouteForm(null),
-                        children: grokText('添加 Bot 路由', 'Add bot route'),
+                        role: 'checkbox',
+                        'aria-checked': checked ? 'true' : 'false',
+                        'data-checked': checked ? 'true' : 'false',
+                        className: 'rok-model-effort-pill',
+                        onClick: () => {
+                          setProfileForm(prev => {
+                            if (!prev) return prev;
+                            const next = checked
+                              ? prev.efforts.filter(l => l !== level)
+                              : ROK_EFFORTS.filter(l => l === level || prev.efforts.includes(l));
+                            return { ...prev, efforts: next };
+                          });
+                        },
+                        children: [
+                          Q.jsx('span', {
+                            className: 'rok-model-effort-check',
+                            'aria-hidden': true,
+                            children: Q.jsx('svg', { viewBox: '0 0 12 12', children: Q.jsx('path', { d: 'M2.2 6.2 4.8 8.8 9.8 3.2' }) }),
+                          }),
+                          level,
+                        ],
+                      }, level);
+                    }),
+                  }),
+                  Q.jsxs('div', {
+                    className: 'rok-model-grid2',
+                    children: [
+                      Q.jsx('input', {
+                        className: `${grokInputClass} rok-model-input`,
+                        placeholder: grokText('上下文容量 (如 1M, 200K)', 'Context window (e.g. 1M)'),
+                        value: profileForm.contextWindowTokensText,
+                        onChange: e => setProfileForm(prev => prev && ({ ...prev, contextWindowTokensText: e.currentTarget.value })),
+                      }),
+                      Q.jsx('input', {
+                        className: `${grokInputClass} rok-model-input`,
+                        placeholder: grokText('摘要阈值 (如 400K)', 'Summary threshold (e.g. 400K)'),
+                        value: profileForm.summaryThresholdTokensText,
+                        onChange: e => setProfileForm(prev => prev && ({ ...prev, summaryThresholdTokensText: e.currentTarget.value })),
                       }),
                     ],
                   }),
-                  Object.keys(config.botRoutes).length === 0 ? $.jsx('p', {
-                    className: 'grok-host-hint',
-                    children: grokText('所有 Bot 当前均使用默认路由。', 'All Bots currently use the default route.'),
-                  }) : Object.entries(config.botRoutes).map(([agentId, route]) => {
-                    const p = profileById(route.profileId);
-                    return $.jsxs('div', {
-                      className: 'rok-model-item',
+                  Q.jsxs('div', {
+                    className: 'grok-host-actions',
+                    children: [
+                      Q.jsx(d, { type: 'button', size: 'sm', variant: 'secondary', onClick: () => setProfileForm(null), children: grokText('取消', 'Cancel') }),
+                      Q.jsx(d, { type: 'submit', size: 'sm', variant: 'primary', children: grokText('确认档案', 'Apply profile') }),
+                    ],
+                  }),
+                ],
+              }) : null,
+            ],
+          }),
+
+          // Default Route Section
+          Q.jsx(J, {
+            anchorId: 'outside-settings',
+            title: grokText('默认路由', 'Default route'),
+            titleAccessory: Q.jsx(d, {
+              type: 'button',
+              size: 'sm',
+              variant: 'secondary',
+              style: K.sm,
+              disabled: !canConfigure || busy || !config.profiles.length || !config.defaultRoute || !availableDefaultFallbacks.length,
+              onClick: () => {
+                const nextFb = availableDefaultFallbacks[0];
+                if (!nextFb) return;
+                setConfig(prev => ({
+                  ...prev,
+                  defaultRoute: prev.defaultRoute
+                    ? { ...prev.defaultRoute, fallbacks: [...prev.defaultRoute.fallbacks, { profileId: nextFb.id, effort: 'default' }] }
+                    : null,
+                }));
+              },
+              children: grokText('添加备用', 'Add fallback'),
+            }),
+            footer: grokText('未单独配置的场景和 Bot 将使用此模型与备用链', 'Default model and fallback chain for uncustomized Bots and scenarios'),
+            flushCard: true,
+            children: !config.profiles.length || !config.defaultRoute ? Q.jsx('p', {
+              className: 'rok-model-empty',
+              children: grokText('请先添加模型档案后设置默认路由。', 'Add a profile to configure the default route.'),
+            }) : Q.jsxs(Q.Fragment, {
+              children: [
+                Q.jsxs('div', {
+                  className: 'rok-model-row',
+                  children: [
+                    Q.jsx(RokOfficialSelect, {
+                      ariaLabel: grokText('默认主模型', 'Default primary profile'),
+                      disabled: !canConfigure || busy,
+                      value: config.defaultRoute.profileId,
+                      options: config.profiles.map(p => ({ value: p.id, label: `${p.name} (${p.model})` })),
+                      onChange: nextProfileId => {
+                        const nextP = profileById(nextProfileId);
+                        setConfig(prev => ({
+                          ...prev,
+                          defaultRoute: {
+                            profileId: nextProfileId,
+                            effort: rokEffortFor(nextP, prev.defaultRoute?.effort),
+                            fallbacks: (prev.defaultRoute?.fallbacks ?? []).filter(f => f.profileId !== nextProfileId),
+                          },
+                        }));
+                      },
+                    }),
+                    Q.jsx(RokOfficialSelect, {
+                      className: 'rok-select-wrap-effort',
+                      ariaLabel: grokText('默认思考强度', 'Default effort'),
+                      disabled: !canConfigure || busy,
+                      value: config.defaultRoute.effort,
+                      placement: 'bottom-end',
+                      options: [
+                        { value: 'default', label: grokText('模型默认', 'Default') },
+                        ...(defaultProfile?.efforts ?? []).map(level => ({ value: level, label: level })),
+                      ],
+                      onChange: effort => setConfig(prev => ({
+                        ...prev,
+                        defaultRoute: prev.defaultRoute ? { ...prev.defaultRoute, effort } : null,
+                      })),
+                    }),
+                  ],
+                }),
+                config.defaultRoute.fallbacks.map((fb, idx) => {
+                  const fbProfile = profileById(fb.profileId);
+                  return Q.jsxs('div', {
+                    className: 'rok-model-row',
+                    children: [
+                      Q.jsx('span', { className: 'rok-model-tag', children: `#${idx + 1}` }),
+                      Q.jsx(RokOfficialSelect, {
+                        ariaLabel: `${grokText('备用模型', 'Fallback profile')} #${idx + 1}`,
+                        disabled: !canConfigure || busy,
+                        value: fb.profileId,
+                        options: config.profiles
+                          .filter(p => p.id !== config.defaultRoute.profileId && (p.id === fb.profileId || !config.defaultRoute.fallbacks.some((other, oi) => oi !== idx && other.profileId === p.id)))
+                          .map(p => ({ value: p.id, label: `${p.name} (${p.model})` })),
+                        onChange: pid => {
+                          const nextP = profileById(pid);
+                          setConfig(prev => {
+                            if (!prev.defaultRoute) return prev;
+                            const nextFallbacks = [...prev.defaultRoute.fallbacks];
+                            nextFallbacks[idx] = { profileId: pid, effort: rokEffortFor(nextP, fb.effort) };
+                            return { ...prev, defaultRoute: { ...prev.defaultRoute, fallbacks: nextFallbacks } };
+                          });
+                        },
+                      }),
+                      Q.jsx(RokOfficialSelect, {
+                        className: 'rok-select-wrap-effort',
+                        ariaLabel: `${grokText('备用思考强度', 'Fallback effort')} #${idx + 1}`,
+                        disabled: !canConfigure || busy,
+                        value: fb.effort,
+                        placement: 'bottom-end',
+                        options: [
+                          { value: 'default', label: grokText('模型默认', 'Default') },
+                          ...(fbProfile?.efforts ?? []).map(level => ({ value: level, label: level })),
+                        ],
+                        onChange: effort => setConfig(prev => {
+                          if (!prev.defaultRoute) return prev;
+                          const nextFallbacks = [...prev.defaultRoute.fallbacks];
+                          nextFallbacks[idx] = { ...fb, effort };
+                          return { ...prev, defaultRoute: { ...prev.defaultRoute, fallbacks: nextFallbacks } };
+                        }),
+                      }),
+                      Q.jsx(d, {
+                        type: 'button',
+                        size: 'sm',
+                        variant: 'secondary',
+                        sentiment: 'danger',
+                        style: K.sm,
+                        disabled: !canConfigure || busy,
+                        onClick: () => setConfig(prev => {
+                          if (!prev.defaultRoute) return prev;
+                          return { ...prev, defaultRoute: { ...prev.defaultRoute, fallbacks: prev.defaultRoute.fallbacks.filter((_, i) => i !== idx) } };
+                        }),
+                        children: grokText('移除', 'Remove'),
+                      }),
+                    ],
+                  }, `${fb.profileId}-${idx}`);
+                }),
+              ],
+            }),
+          }),
+
+          // Scenario Routes Section
+          Q.jsx(J, {
+            anchorId: 'outside-settings',
+            title: grokText('场景路由', 'Scenario routes'),
+            footer: grokText('为输入建议、摘要、子代理、定时任务或主动提醒单独指定模型', 'Optionally route specific system scenarios to dedicated profiles'),
+            flushCard: true,
+            children: !config.profiles.length ? Q.jsx('p', {
+              className: 'rok-model-empty',
+              children: grokText('请先添加模型档案后配置场景路由。', 'Add a profile to configure scenario routes.'),
+            }) : ROK_SCENARIOS.map(([key, zhLabel, enLabel]) => {
+              const entry = config.scenarioRoutes?.[key] ?? null;
+              const scProfile = entry ? profileById(entry.profileId) : null;
+              const scenarioTitle = grokText(zhLabel, enLabel);
+              return Q.jsxs('div', {
+                className: 'rok-model-scenario-row',
+                'data-scenario': key,
+                children: [
+                  Q.jsxs('div', {
+                    className: 'rok-model-scenario-label',
+                    children: [
+                      Q.jsx('strong', { children: scenarioTitle }),
+                      Q.jsx('span', { children: entry ? (scProfile?.name ?? entry.profileId) : grokText('跟随默认', 'Follow default') }),
+                    ],
+                  }),
+                  Q.jsx(RokOfficialSelect, {
+                    ariaLabel: `${scenarioTitle} ${grokText('模型档案', 'profile')}`,
+                    disabled: !canConfigure || busy,
+                    value: entry?.profileId ?? '',
+                    options: [
+                      { value: '', label: grokText('跟随默认路由', 'Follow default route') },
+                      ...config.profiles.map(p => ({ value: p.id, label: `${p.name} (${p.model})` })),
+                    ],
+                    onChange: pid => {
+                      if (!pid) {
+                        setScenarioRoute(key, '', 'default');
+                        return;
+                      }
+                      const nextP = profileById(pid);
+                      setScenarioRoute(key, pid, rokEffortFor(nextP, entry?.effort));
+                    },
+                  }),
+                  Q.jsx(RokOfficialSelect, {
+                    className: 'rok-select-wrap-effort',
+                    ariaLabel: `${scenarioTitle} ${grokText('思考强度', 'effort')}`,
+                    disabled: !canConfigure || busy || !entry,
+                    value: entry?.effort ?? 'default',
+                    placement: 'bottom-end',
+                    options: [
+                      { value: 'default', label: grokText('模型默认', 'Default') },
+                      ...(scProfile?.efforts ?? []).map(level => ({ value: level, label: level })),
+                    ],
+                    onChange: effort => {
+                      if (!entry) return;
+                      setScenarioRoute(key, entry.profileId, effort);
+                    },
+                  }),
+                ],
+              }, key);
+            }),
+          }),
+
+          // Bot Routes Section
+          Q.jsxs(J, {
+            anchorId: 'outside-settings',
+            title: grokText('Bot 路由覆盖', 'Bot route overrides'),
+            titleAccessory: Q.jsx(d, {
+              type: 'button',
+              size: 'sm',
+              variant: 'secondary',
+              style: K.sm,
+              disabled: !canConfigure || busy || !config.profiles.length,
+              onClick: () => openBotRouteForm(null),
+              children: grokText('添加 Bot 路由', 'Add bot route'),
+            }),
+            footer: grokText('为指定 Bot 覆盖默认模型与思考强度', 'Override default model and effort per Bot'),
+            flushCard: true,
+            children: [
+              Object.keys(config.botRoutes).length === 0 ? Q.jsx('p', {
+                className: 'rok-model-empty',
+                children: grokText('所有 Bot 当前均使用默认路由。', 'All Bots currently use the default route.'),
+              }) : Object.entries(config.botRoutes).map(([agentId, route]) => {
+                const p = profileById(route.profileId);
+                const label = botDisplayName(agentId);
+                return Q.jsxs('div', {
+                  className: 'rok-model-row',
+                  children: [
+                    Q.jsxs('div', {
+                      className: 'rok-model-row-main',
                       children: [
-                        $.jsxs('div', {
-                          className: 'rok-model-item-main',
+                        Q.jsxs('div', {
+                          className: 'rok-model-row-title',
                           children: [
-                            $.jsx('strong', { children: agentId }),
-                            $.jsx('span', { children: `${p?.name ?? route.profileId} · ${route.effort}` }),
+                            Q.jsx('strong', { children: label }),
+                            label !== agentId ? Q.jsx('span', { className: 'rok-model-tag', children: agentId }) : null,
                           ],
                         }),
-                        $.jsxs('div', {
-                          className: 'rok-model-inline',
+                        Q.jsxs('div', {
+                          className: 'rok-model-tags',
                           children: [
-                            $.jsx('button', {
-                              type: 'button',
-                              className: 'rok-model-btn',
-                              disabled: !canConfigure || busy,
-                              onClick: () => openBotRouteForm(agentId),
-                              children: grokText('编辑', 'Edit'),
-                            }),
-                            $.jsx('button', {
-                              type: 'button',
-                              className: 'rok-model-btn',
-                              disabled: !canConfigure || busy,
-                              onClick: () => removeBotRoute(agentId),
-                              children: grokText('移除', 'Remove'),
-                            }),
+                            Q.jsx('span', { className: 'rok-model-tag', children: `${p?.name ?? route.profileId}${p?.model ? ` · ${p.model}` : ''}` }),
+                            Q.jsx('span', { className: 'rok-model-tag', children: route.effort === 'default' ? grokText('模型默认', 'default') : route.effort }),
                           ],
                         }),
                       ],
-                    }, agentId);
-                  }),
-                  botForm ? $.jsxs('form', {
-                    className: 'grok-host-fields',
-                    onSubmit: commitBotForm,
+                    }),
+                    Q.jsxs('div', {
+                      className: 'rok-model-inline',
+                      children: [
+                        Q.jsx(d, {
+                          type: 'button',
+                          size: 'sm',
+                          variant: 'secondary',
+                          style: K.sm,
+                          disabled: !canConfigure || busy,
+                          onClick: () => openBotRouteForm(agentId),
+                          children: grokText('编辑', 'Edit'),
+                        }),
+                        Q.jsx(d, {
+                          type: 'button',
+                          size: 'sm',
+                          variant: 'secondary',
+                          sentiment: 'danger',
+                          style: K.sm,
+                          disabled: !canConfigure || busy,
+                          onClick: () => removeBotRoute(agentId),
+                          children: grokText('移除', 'Remove'),
+                        }),
+                      ],
+                    }),
+                  ],
+                }, agentId);
+              }),
+              botForm ? Q.jsxs('form', {
+                className: 'rok-model-form',
+                onSubmit: commitBotForm,
+                children: [
+                  agents.length > 0 && botForm.isNew ? Q.jsxs('label', {
                     children: [
-                      $.jsxs('label', {
-                        children: [
-                          'Bot ID',
-                          $.jsx('input', {
-                            className: grokInputClass,
-                            value: botForm.agentId,
-                            disabled: !botForm.isNew,
-                            required: true,
-                            placeholder: 'bot-alpha',
-                            onChange: e => setBotForm(prev => prev && ({ ...prev, agentId: e.currentTarget.value })),
-                          }),
+                      grokText('选择 Bot', 'Select Bot'),
+                      Q.jsx(RokOfficialSelect, {
+                        ariaLabel: grokText('选择 Bot', 'Select Bot'),
+                        value: agents.some(a => a.id === botForm.agentId) ? botForm.agentId : '',
+                        options: [
+                          { value: '', label: grokText('从 Bot 列表选择或手动输入 ID…', 'Choose a Bot or enter ID below…') },
+                          ...agents.map(a => ({ value: a.id, label: a.name !== a.id ? `${a.name} (${a.id})` : a.id })),
                         ],
-                      }),
-                      $.jsxs('label', {
-                        children: [
-                          grokText('指定模型档案', 'Profile'),
-                          $.jsx('select', {
-                            className: grokInputClass,
-                            value: botForm.profileId,
-                            onChange: e => {
-                              const pid = e.currentTarget.value;
-                              const nextP = profileById(pid);
-                              setBotForm(prev => prev && ({ ...prev, profileId: pid, effort: rokEffortFor(nextP, prev.effort) }));
-                            },
-                            children: config.profiles.map(p => $.jsx('option', { value: p.id, children: `${p.name} (${p.model})` }, p.id)),
-                          }),
-                        ],
-                      }),
-                      $.jsxs('label', {
-                        children: [
-                          grokText('思考强度', 'Effort'),
-                          $.jsxs('select', {
-                            className: grokInputClass,
-                            value: botForm.effort,
-                            onChange: e => setBotForm(prev => prev && ({ ...prev, effort: e.currentTarget.value })),
-                            children: [
-                              $.jsx('option', { value: 'default', children: grokText('模型默认', 'Default') }),
-                              ...(profileById(botForm.profileId)?.efforts ?? []).map(level => $.jsx('option', { value: level, children: level }, level)),
-                            ],
-                          }),
-                        ],
-                      }),
-                      $.jsxs('div', {
-                        className: 'grok-host-actions',
-                        children: [
-                          $.jsx('button', { type: 'button', className: 'rok-model-btn', onClick: () => setBotForm(null), children: grokText('取消', 'Cancel') }),
-                          $.jsx('button', { type: 'submit', className: 'rok-model-btn rok-model-btn-primary', children: grokText('确认路由', 'Apply route') }),
-                        ],
+                        onChange: id => {
+                          if (id) setBotForm(prev => prev && ({ ...prev, agentId: id }));
+                        },
                       }),
                     ],
                   }) : null,
+                  Q.jsxs('label', {
+                    children: [
+                      botForm.agentId && botDisplayName(botForm.agentId) !== botForm.agentId
+                        ? `${grokText('目标 Bot', 'Target Bot')}: ${botDisplayName(botForm.agentId)} (${botForm.agentId})`
+                        : 'Bot ID',
+                      Q.jsx('input', {
+                        className: `${grokInputClass} rok-model-input`,
+                        value: botForm.agentId,
+                        disabled: !botForm.isNew,
+                        required: true,
+                        placeholder: 'bot-alpha',
+                        onChange: e => setBotForm(prev => prev && ({ ...prev, agentId: e.currentTarget.value })),
+                      }),
+                    ],
+                  }),
+                  Q.jsxs('div', {
+                    className: 'rok-model-grid2',
+                    children: [
+                      Q.jsxs('label', {
+                        children: [
+                          grokText('指定模型档案', 'Profile'),
+                          Q.jsx(RokOfficialSelect, {
+                            ariaLabel: grokText('指定模型档案', 'Profile'),
+                            value: botForm.profileId,
+                            options: config.profiles.map(p => ({ value: p.id, label: `${p.name} (${p.model})` })),
+                            onChange: pid => {
+                              const nextP = profileById(pid);
+                              setBotForm(prev => prev && ({ ...prev, profileId: pid, effort: rokEffortFor(nextP, prev.effort) }));
+                            },
+                          }),
+                        ],
+                      }),
+                      Q.jsxs('label', {
+                        children: [
+                          grokText('思考强度', 'Effort'),
+                          Q.jsx(RokOfficialSelect, {
+                            ariaLabel: grokText('思考强度', 'Effort'),
+                            value: botForm.effort,
+                            options: [
+                              { value: 'default', label: grokText('模型默认', 'Default') },
+                              ...(profileById(botForm.profileId)?.efforts ?? []).map(level => ({ value: level, label: level })),
+                            ],
+                            onChange: effort => setBotForm(prev => prev && ({ ...prev, effort })),
+                          }),
+                        ],
+                      }),
+                    ],
+                  }),
+                  Q.jsxs('div', {
+                    className: 'grok-host-actions',
+                    children: [
+                      Q.jsx(d, { type: 'button', size: 'sm', variant: 'secondary', onClick: () => setBotForm(null), children: grokText('取消', 'Cancel') }),
+                      Q.jsx(d, { type: 'submit', size: 'sm', variant: 'primary', children: grokText('确认路由', 'Apply route') }),
+                    ],
+                  }),
                 ],
+              }) : null,
+            ],
+          }),
+
+          notice ? Q.jsx('p', { className: 'grok-host-success', role: 'status', children: notice }) : null,
+          error && canConfigure ? Q.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
+          reload?.status === 'waiting' || reload?.status === 'pending'
+            ? Q.jsxs('div', {
+                className: 'rok-model-inline',
+                style: { alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' },
+                children: [
+                  Q.jsx('p', { className: 'grok-host-hint', role: 'status', style: { margin: 0 }, children: grokText('正在轮询 Host 重载状态…', 'Polling Host reload status…') }),
+                  reload?.status === 'waiting' && reload?.forceable === true
+                    ? Q.jsx(d, {
+                        type: 'button',
+                        size: 'sm',
+                        variant: 'secondary',
+                        sentiment: 'danger',
+                        style: K.sm,
+                        'data-rokbot-force-reload': 'true',
+                        disabled: forceBusy || busy || Boolean(reload?.forceRequestedAt),
+                        onClick: () => void forceApplyReload(),
+                        children: forceBusy || reload?.forceRequestedAt
+                          ? grokText('正在强制应用…', 'Force applying…')
+                          : grokText('立即强制应用', 'Force apply now'),
+                      })
+                    : null,
+                ],
+              })
+            : null,
+
+          Q.jsxs('div', {
+            className: 'rok-model-footer',
+            children: [
+              Q.jsx('span', {
+                className: 'grok-host-hint',
+                children: grokText('修改后点击“保存配置”同步至 Host。', 'Click Save configuration to apply changes on Host.'),
               }),
-
-              notice ? $.jsx('p', { className: 'grok-host-success', role: 'status', children: notice }) : null,
-              error && canConfigure ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
-              reload?.status === 'waiting' || reload?.status === 'pending'
-                ? $.jsx('p', { className: 'grok-host-hint', role: 'status', children: grokText('正在轮询 Host 重载状态…', 'Polling Host reload status…') })
-                : null,
-
-              $.jsxs('div', {
+              Q.jsxs('div', {
                 className: 'grok-host-actions',
                 children: [
-                  $.jsx('button', {
+                  !embedded ? Q.jsx(d, {
                     type: 'button',
-                    className: 'rok-model-btn',
-                    onClick: () => onOpenChange(false),
+                    size: 'md',
+                    variant: 'secondary',
+                    style: K.sm,
+                    onClick: () => onClose?.(),
                     children: grokText('关闭', 'Close'),
-                  }),
-                  $.jsx('button', {
+                  }) : null,
+                  Q.jsx(d, {
                     type: 'button',
-                    className: 'rok-model-btn rok-model-btn-primary',
+                    size: 'md',
+                    variant: 'primary',
+                    pending: busy,
                     disabled: !canConfigure || busy || !config.providers.length || !config.profiles.length,
                     onClick: () => void saveAll(),
                     children: busy ? grokText('保存中…', 'Saving…') : grokText('保存配置', 'Save configuration'),
@@ -1592,101 +2400,72 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
       }),
     ],
   });
+
+  if (embedded) return content;
+  return Q.jsxs(g.Root, {
+    open: true,
+    onOpenChange: value => onClose?.(value),
+    size: 'lg',
+    className: 'grok-host-dialog rok-model-dialog',
+    'aria-label': grokText('模型配置', 'Model configuration'),
+    children: [
+      Q.jsx(g.CloseButton, {}),
+      content,
+    ],
+  });
+}
+
+function RokModelConfigModal({ open, onOpenChange, onSaved }) {
+  return RokModelConfigView({
+    active: Boolean(open),
+    embedded: false,
+    onSaved,
+    onClose: () => onOpenChange(false),
+  });
+}
+
+function rokConsumePendingModelTarget() {
+  const win = globalThis.window;
+  if (!win || !win.__rokbotPendingModelTarget) return { agentId: '', agentName: '' };
+  const target = win.__rokbotPendingModelTarget;
+  delete win.__rokbotPendingModelTarget;
+  return {
+    agentId: typeof target?.agentId === 'string' ? target.agentId : '',
+    agentName: typeof target?.agentName === 'string' ? target.agentName : '',
+  };
 }
 
 function RokModelSettings() {
-  const [summary, setSummary] = Q.useState({ loaded: false, needsModel: false, canConfigureModel: true, text: '', reloadStatus: 'none' });
-  const [localOpen, setLocalOpen] = Q.useState(false);
-  const aliveRef = Q.useRef(true);
+  const [focusTarget, setFocusTarget] = Z.useState(rokConsumePendingModelTarget);
+  const sectionRef = Z.useRef(null);
 
-  const refreshSummary = Q.useCallback(async () => {
-    const api = globalThis.window?.localBot;
-    if (!api?.getLocalStatus && !api?.getModelConfig) return;
-    try {
-      const [statusRes, modelRes] = await Promise.all([
-        typeof api.getLocalStatus === 'function' ? api.getLocalStatus().catch(() => null) : Promise.resolve(null),
-        typeof api.getModelConfig === 'function' ? api.getModelConfig().catch(() => null) : Promise.resolve(null),
-      ]);
-      if (!aliveRef.current) return;
-      const canConfigureModel = statusRes?.canConfigureModel !== false && modelRes?.canConfigureModel !== false && modelRes?.status !== 403 && modelRes?.status !== 401;
-      const cfg = modelRes?.ok ? rokUnwrapRouting(modelRes) : rokEmptyRouting();
-      const defaultProfile = cfg.defaultRoute ? cfg.profiles.find(p => p.id === cfg.defaultRoute.profileId) : null;
-      const defaultProvider = defaultProfile ? cfg.providers.find(p => p.id === defaultProfile.providerId) : null;
-      const needsModel = statusRes?.ok ? Boolean(statusRes.needsModel) : (modelRes?.ok ? !defaultProfile : false);
-      const reloadStatus = modelRes?.reload?.status ?? statusRes?.reload?.status ?? 'none';
-      const text = defaultProfile
-        ? `${defaultProfile.name} · ${defaultProfile.model}${defaultProvider ? ` · ${defaultProvider.name}` : ''}`
-        : needsModel
-          ? grokText('尚未配置对话模型', 'No chat model configured')
-          : grokText('使用 Host 模型配置', 'Managed by Host');
-      setSummary({ loaded: true, needsModel, canConfigureModel, text, reloadStatus });
-    } catch {
-      if (aliveRef.current) setSummary(prev => ({ ...prev, loaded: true }));
-    }
+  Z.useEffect(() => {
+    const onFocusRequest = event => {
+      const detail = event?.detail;
+      if (detail && typeof detail.agentId === 'string') {
+        setFocusTarget({
+          agentId: detail.agentId,
+          agentName: typeof detail.agentName === 'string' ? detail.agentName : '',
+        });
+      }
+      sectionRef.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+    };
+    globalThis.window?.addEventListener?.('rokbot-local:model-focus-request', onFocusRequest);
+    return () => {
+      globalThis.window?.removeEventListener?.('rokbot-local:model-focus-request', onFocusRequest);
+    };
   }, []);
 
-  Q.useEffect(() => {
-    aliveRef.current = true;
-    void refreshSummary();
-    const onUpdated = () => void refreshSummary();
-    const onRequest = () => {
-      if (!globalThis.window?.__rokModelModalHostMounted) setLocalOpen(true);
-    };
-    const unsubConn = typeof globalThis.window?.localBot?.onConnectionChanged === 'function'
-      ? globalThis.window.localBot.onConnectionChanged(() => void refreshSummary())
-      : () => {};
-    globalThis.window?.addEventListener?.('rokbot-local:model-config-updated', onUpdated);
-    globalThis.window?.addEventListener?.('rokbot-local:model-config-request', onRequest);
-    return () => {
-      aliveRef.current = false;
-      try { unsubConn?.(); } catch {}
-      globalThis.window?.removeEventListener?.('rokbot-local:model-config-updated', onUpdated);
-      globalThis.window?.removeEventListener?.('rokbot-local:model-config-request', onRequest);
-    };
-  }, [refreshSummary]);
-
-  const openModal = () => {
-    if (globalThis.window?.__rokModelModalHostMounted) {
-      globalThis.window.__rokLocalModelConfigRequested = true;
-      globalThis.window.dispatchEvent(new Event('rokbot-local:model-config-request'));
-    } else {
-      setLocalOpen(true);
-    }
-  };
-
-  const statusHint = summary.reloadStatus === 'waiting' || summary.reloadStatus === 'pending'
-    ? grokText('正在等待 Host 应用配置…', 'Waiting for Host reload…')
-    : !summary.canConfigureModel
-      ? grokText('当前设备无权直接修改，可在 Host 管理后台查看或使用管理员密码配对。', 'Read-only on this device. Pair with admin password or use Host Admin.')
-      : summary.text;
-
-  return $.jsxs($.Fragment, {
-    children: [
-      $.jsx(Wn, {
-        anchorId: 'model',
-        title: grokText('对话模型', 'Chat models'),
-        children: $.jsx(X, {
-          anchorId: null,
-          label: summary.loaded ? (summary.text || grokText('模型配置', 'Model configuration')) : grokText('正在读取…', 'Loading…'),
-          description: statusHint || null,
-          variant: 'card',
-          children: $.jsx(K, {
-            onClick: openModal,
-            size: 'md',
-            style: vr.actionWeakBorder,
-            variant: 'secondary',
-            children: summary.canConfigureModel
-              ? grokText('配置模型', 'Configure model')
-              : grokText('查看配置', 'View config'),
-          }),
-        }),
-      }),
-      localOpen ? $.jsx(RokModelConfigModal, {
-        open: true,
-        onOpenChange: setLocalOpen,
-        onSaved: () => void refreshSummary(),
-      }) : null,
-    ],
+  return Q.jsx('div', {
+    ref: sectionRef,
+    'data-rokbot-section': 'model',
+    className: 'rok-model-settings-root',
+    children: Q.jsx(RokModelConfigView, {
+      active: true,
+      embedded: true,
+      focusAgentId: focusTarget.agentId,
+      focusAgentName: focusTarget.agentName,
+    }),
   });
 }
 
@@ -1706,13 +2485,13 @@ const rokUsageStyles = `
 .rok-usage-legacy-head{display:flex;justify-content:flex-end;margin-bottom:10px}
 `;
 function RokUsageCount({ value, wrap }) {
-  const locale = grokText('zh-CN', 'en'), [exact, setExact] = Q.useState(false), timer = Q.useRef(null);
+  const locale = grokText('zh-CN', 'en'), [exact, setExact] = Z.useState(false), timer = Z.useRef(null);
   const short = rokFormatCount(value, locale), full = rokFormatExactCount(value, locale);
   const shown = exact ? full : short;
   const flip = () => setExact(current => !current);
   const stop = () => { clearTimeout(timer.current); timer.current = null; };
-  Q.useEffect(() => stop, []);
-  return $.jsx('span', {
+  Z.useEffect(() => stop, []);
+  return Q.jsx('span', {
     className: 'rok-usage-count', title: full, 'data-exact': full, tabIndex: 0,
     onPointerDown: event => { if (event.pointerType !== 'mouse') { stop(); timer.current = setTimeout(() => { timer.current = null; flip(); }, 450); } },
     onPointerUp: stop, onPointerLeave: stop, onPointerCancel: stop,
@@ -1726,16 +2505,16 @@ function rokUsageJsx(node, key) {
   if (typeof node === 'string' || typeof node === 'number') return node;
   if ('count' in node) {
     const value = node.count;
-    return $.jsx(RokUsageCount, { value, wrap: node.unit === 'requests' ? text => rokWithRequestUnit(text, value, grokText('zh-CN', 'en')) : undefined }, key);
+    return Q.jsx(RokUsageCount, { value, wrap: node.unit === 'requests' ? text => rokWithRequestUnit(text, value, grokText('zh-CN', 'en')) : undefined }, key);
   }
   const props = {};
   for (const [name, value] of Object.entries(node.attrs)) props[name === 'class' ? 'className' : name === 'tabindex' ? 'tabIndex' : name] = value;
   props.children = node.children.map((child, index) => rokUsageJsx(child, index));
-  return $.jsx(node.tag, props, key);
+  return Q.jsx(node.tag, props, key);
 }
 function RokUsageCharts({ usage, period }) {
-  const box = Q.useRef(null), tips = Q.useRef([]), [width, setWidth] = Q.useState(0), locale = grokText('zh-CN', 'en');
-  Q.useEffect(() => {
+  const box = Z.useRef(null), tips = Z.useRef([]), [width, setWidth] = Z.useState(0), locale = grokText('zh-CN', 'en');
+  Z.useEffect(() => {
     const element = box.current;
     if (!element || typeof ResizeObserver !== 'function') return undefined;
     const observer = new ResizeObserver(() => setWidth(element.clientWidth));
@@ -1745,13 +2524,13 @@ function RokUsageCharts({ usage, period }) {
   }, []);
   const view = rokUsageView(usage, period, { locale, width: width || 600 });
   tips.current = view.tips;
-  return $.jsx('div', { className: 'rok-usage-host', ref: box, children: view.tree ? rokUsageJsx(view.tree, 'view') : null });
+  return Q.jsx('div', { className: 'rok-usage-host', ref: box, children: view.tree ? rokUsageJsx(view.tree, 'view') : null });
 }
 const ROK_USAGE_PERIODS = [['today', '今天', 'Today'], ['7d', '近 7 天', '7 days'], ['30d', '近 30 天', '30 days']];
 // The original summary (GET /local/usage) for a Host without the usage report.
 function RokLegacyUsage({ api }) {
-  const [usage, setUsage] = Q.useState(null), [failed, setFailed] = Q.useState(false), [period, setPeriod] = Q.useState('today');
-  Q.useEffect(() => {
+  const [usage, setUsage] = Z.useState(null), [failed, setFailed] = Z.useState(false), [period, setPeriod] = Z.useState('today');
+  Z.useEffect(() => {
     let alive = true;
     const load = () => api.getUsage({ timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone })
       .then(value => { if (!alive) return; if (value?.ok === false || !Array.isArray(value?.periods)) setFailed(true); else { setUsage(value); setFailed(false); } })
@@ -1761,144 +2540,75 @@ function RokLegacyUsage({ api }) {
     return () => { alive = false; try { release?.(); } catch {} };
   }, []);
   const current = usage?.periods?.find(item => item.id === period) ?? usage?.periods?.[0] ?? null;
-  const tabs = $.jsx('div', { className: 'rok-usage-periods', role: 'radiogroup', 'aria-label': grokText('时间段', 'Period'),
-    children: ROK_USAGE_PERIODS.filter(([id]) => !usage || usage.periods.some(item => item.id === id)).map(([id, zh, en]) => $.jsx('button', {
+  const tabs = Q.jsx('div', { className: 'rok-usage-periods', role: 'radiogroup', 'aria-label': grokText('时间段', 'Period'),
+    children: ROK_USAGE_PERIODS.filter(([id]) => !usage || usage.periods.some(item => item.id === id)).map(([id, zh, en]) => Q.jsx('button', {
       type: 'button', role: 'radio', 'aria-checked': (current?.id ?? period) === id ? 'true' : 'false', onClick: () => setPeriod(id), children: grokText(zh, en),
     }, id)) });
-  return $.jsxs($.Fragment, { children: [
-    $.jsx('div', { className: 'rok-usage-legacy-head', children: tabs }),
-    current ? $.jsx(RokUsageCharts, { usage, period: current.id }) : $.jsx(X, { anchorId: null, variant: 'card',
+  return Q.jsxs(Q.Fragment, { children: [
+    Q.jsx('div', { className: 'rok-usage-legacy-head', children: tabs }),
+    current ? Q.jsx(RokUsageCharts, { usage, period: current.id }) : Q.jsx(Y, { anchorId: null, variant: 'card',
       label: failed ? grokText('无法读取用量', 'Could not load usage') : grokText('正在读取…', 'Loading…'), description: null }),
   ] });
 }
 // The usage dashboard (rok-usage-dashboard.js, the admin page's usage-dashboard.js) owns its
 // element: ranges, filters, trend, breakdowns, requests and CSV export through getUsage({ report }).
+function rokConsumePendingUsageFilter() {
+  const win = globalThis.window;
+  if (!win || !win.__rokbotPendingUsageFilter) return null;
+  const pending = win.__rokbotPendingUsageFilter;
+  delete win.__rokbotPendingUsageFilter;
+  return pending && typeof pending === 'object' ? pending : null;
+}
+
 function RokUsageDashboard({ api, onUnsupported }) {
-  const box = Q.useRef(null);
-  Q.useEffect(() => {
+  const box = Z.useRef(null);
+  Z.useEffect(() => {
     const element = box.current;
     if (!element) return undefined;
+    const pending = rokConsumePendingUsageFilter();
+    const initialFilters = pending?.agentId ? { agentId: pending.agentId } : undefined;
     const request = async query => {
       const { timeZone, filters = {}, exportCsv, ...rest } = query;
       const value = await api.getUsage({ timeZone, report: { ...rest, ...filters, ...(exportCsv ? { export: 'csv' } : {}) } });
       if (value?.ok === false) throw Object.assign(new Error(value.error || value.message || grokText('无法读取用量', 'Could not load usage')), { status: value.status });
       return value;
     };
-    const dashboard = rokMountUsageDashboard(element, { load: request, exportCsv: request, locale: grokText('zh-CN', 'en'), onUnsupported });
+    const dashboard = rokMountUsageDashboard(element, {
+      load: request,
+      exportCsv: request,
+      locale: grokText('zh-CN', 'en'),
+      initialFilters,
+      onUnsupported,
+    });
+    if (pending) dashboard?.setFilterState?.(pending);
+    const onFilterRequest = event => {
+      const detail = event?.detail;
+      if (detail && typeof detail === 'object') dashboard?.setFilterState?.(detail);
+    };
+    globalThis.window?.addEventListener?.('rokbot-local:usage-filter-request', onFilterRequest);
     const release = typeof api.onConnectionChanged === 'function' ? api.onConnectionChanged(() => void dashboard.refresh()) : () => {};
-    return () => { try { release?.(); } catch {} dashboard.destroy(); };
+    return () => {
+      globalThis.window?.removeEventListener?.('rokbot-local:usage-filter-request', onFilterRequest);
+      try { release?.(); } catch {}
+      dashboard.destroy();
+    };
   }, []);
-  return $.jsx('div', { className: 'rok-usage-host', ref: box });
+  return Q.jsx('div', { className: 'rok-usage-host', ref: box });
 }
 function RokUsageSettings() {
-  const api = globalThis.window?.localBot, [legacy, setLegacy] = Q.useState(false);
+  const api = globalThis.window?.localBot, [legacy, setLegacy] = Z.useState(false);
   if (typeof api?.getUsage !== 'function') return null;
-  return $.jsxs($.Fragment, { children: [
-    $.jsx('style', { children: rokUsageStyles + ROK_USAGE_CHART_CSS + ROK_USAGE_DASHBOARD_CSS }),
-    $.jsx(Wn, { anchorId: 'outside-settings', title: grokText('用量', 'Usage'), children: [legacy
-      ? $.jsx(RokLegacyUsage, { api }, 'legacy')
-      : $.jsx(RokUsageDashboard, { api, onUnsupported: () => setLegacy(true) }, 'dashboard')] }),
-  ] });
+  return Q.jsx('div', {
+    'data-rokbot-section': 'usage',
+    children: Q.jsxs(Q.Fragment, {
+      children: [
+        Q.jsx('style', { children: rokUsageStyles + ROK_USAGE_CHART_CSS + ROK_USAGE_DASHBOARD_CSS }),
+        Q.jsx(J, { anchorId: 'usage', title: grokText('用量', 'Usage'), children: [legacy
+          ? Q.jsx(RokLegacyUsage, { api }, 'legacy')
+          : Q.jsx(RokUsageDashboard, { api, onUnsupported: () => setLegacy(true) }, 'dashboard')] }),
+      ],
+    }),
+  });
 }
 
-function GrokHostConnection() {
-  const [open, setOpen] = Q.useState(false), [server, setServer] = Q.useState(''), [key, setKey] = Q.useState('');
-  const [editing, setEditing] = Q.useState(false), [tailcat, setTailcat] = Q.useState(false);
-  const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState(''), [status, setStatus] = Q.useState(null);
-  const input = Q.useRef(null), submitting = Q.useRef(false), composing = Q.useRef(false), editingRef = Q.useRef(false);
-  editingRef.current = editing;
-  const applyStatus = value => { setStatus(value); if (!editingRef.current && !submitting.current) { setTailcat(value.tailcat === true); if (value.server) setServer(value.server); } };
-  const refresh = () => window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
-  const request = () => { window.__grokLocalConnectionRequested = false; setError(''); setKey(''); setEditing(false); setOpen(true); void refresh(); };
-  Q.useEffect(() => {
-    void refresh();
-    return window.localBot.onConnectionChanged(applyStatus);
-  }, []);
-  Q.useEffect(() => {
-    if (!open) return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
-  }, [open]);
-  Q.useEffect(() => {
-    // Opening the settings and the nested dialog in one commit hides the dialog from accessibility.
-    const pending = window.__grokLocalConnectionRequested ? setTimeout(request, 0) : null;
-    window.addEventListener('grokbot-local:connect-request', request);
-    return () => { clearTimeout(pending); window.removeEventListener('grokbot-local:connect-request', request); };
-  }, []);
-  const connect = async event => {
-    event.preventDefault();
-    if (submitting.current || !server.trim() || (!editing && !key.trim())) return;
-    submitting.current = true; setBusy(true); setError('');
-    try { const result = await window.localBot.pair({ server, key, tailcat, edit: editing }); if (!result.ok) throw new Error(result.error || grokText('连接失败，请检查地址和配对码后重试。', 'Could not connect. Check the address and code, then try again.')); setKey(''); setOpen(false); }
-    catch (failure) { setError(failure?.message || grokText('操作失败，请重试。', 'Something went wrong. Try again.')); }
-    finally { submitting.current = false; setBusy(false); }
-  };
-  const disconnect = async () => {
-    if (submitting.current) return;
-    submitting.current = true; setBusy(true); setError('');
-    try { await window.localBot.disconnect(); setStatus({ paired: false }); setKey(''); }
-    catch (failure) { setError(failure?.message || grokText('操作失败，请重试。', 'Something went wrong. Try again.')); }
-    finally { submitting.current = false; setBusy(false); }
-  };
-  Q.useEffect(() => { if (open && status && !status.paired) input.current?.focus(); }, [open, status?.paired]);
-  const retainFocus = event => {
-    if (event.key !== 'Tab') return;
-    const fields = [...event.currentTarget.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled])')].filter(element => element.tabIndex >= 0 && element.getClientRects().length);
-    if (!fields.length) return;
-    event.preventDefault(); event.stopPropagation();
-    const current = fields.indexOf(document.activeElement);
-    fields[(current + (event.shiftKey ? -1 : 1) + fields.length) % fields.length].focus();
-  };
-  const field = (label, value, onChange, type, placeholder, ref) => $.jsxs('label', { children: [label,
-    $.jsx('input', { className: grokInputClass, 'aria-label': label, type, value, placeholder, ref, required: true,
-      autoComplete: 'off', spellCheck: false, disabled: busy,
-      maxLength: type === 'text' ? 6 : undefined, pattern: type === 'text' ? '[A-Za-z0-9]{6}' : undefined, autoCapitalize: type === 'text' ? 'characters' : 'off', onChange: event => onChange(event.currentTarget.value),
-      onCompositionStart: () => { composing.current = true; }, onCompositionEnd: () => { composing.current = false; },
-      onKeyDown: grokBlockComposedEnter(composing) })] });
-  const paired = Boolean(status?.paired), person = status?.profile;
-  const title = paired ? grokText('连接设置', 'Connection settings') : grokText('连接你的 RokBot', 'Connect your RokBot');
-  const stateLabel = status?.state === 'online' ? grokText('已连接', 'Connected') : status?.state === 'connecting' ? grokText('正在连接', 'Connecting') : grokText('正在重新连接', 'Reconnecting');
-  return $.jsxs($.Fragment, { children: [
-    $.jsx(K, { onClick: request, size: 'md', style: vr.actionWeakBorder, variant: 'secondary', children: grokText('连接设置', 'Connection settings') }),
-    open ? $.jsxs(L.Root, { 'aria-label': title, open: true, onOpenChange: setOpen, size: 'sm',
-      className: 'grok-host-dialog', initialFocus: input, onKeyDown: retainFocus, children: [
-      $.jsx('style', { children: grokConnectionStyles }), $.jsx(L.CloseButton, {}),
-      !status ? $.jsx('div', { className: 'grok-host-content', role: 'status', children: error || grokText('正在读取连接…', 'Loading connection…') }) : paired && !editing ?
-      $.jsxs('section', { className: 'grok-host-content', children: [
-        $.jsx('header', { children: $.jsx(L.Title, { children: title }) }),
-        $.jsxs('div', { className: 'grok-host-identity', children: [
-          person?.avatarDataUrl ? $.jsx('img', { className: 'grok-host-avatar', src: person.avatarDataUrl, alt: '' }) :
-            $.jsx('span', { className: 'grok-host-avatar grok-host-avatar-fallback', 'aria-hidden': true, children: Array.from(person?.displayName || 'R')[0] }),
-          $.jsxs('div', { className: 'grok-host-person', children: [
-            $.jsx('strong', { children: person?.displayName || grokText('本地账户', 'Local account') }), $.jsx('span', { children: grokText('当前账户', 'Account') })] })] }),
-        $.jsxs('div', { className: 'grok-host-details', children: [
-          $.jsxs('div', { className: 'grok-host-detail', children: [$.jsx('span', { children: 'Host' }), $.jsx('span', { children: person?.hostName || 'RokBot Host' })] }),
-          $.jsxs('div', { className: 'grok-host-detail', children: [$.jsx('span', { children: grokText('连接状态', 'Status') }),
-            $.jsx('span', { className: 'grok-host-status', 'data-online': status.state === 'online', role: 'status', children: stateLabel })] }),
-          $.jsxs('div', { className: 'grok-host-detail', children: [$.jsx('span', { children: grokText('连接方式', 'Connection') }),
-            $.jsx('span', { children: status.tailcat ? 'Tailcat' + (status.transportPath === 'relay' ? ' · ' + grokText('中继', 'Relay') : status.transportPath === 'direct' ? ' · ' + grokText('直连', 'Direct') : '') : grokText('直接连接', 'Direct') })] })] }),
-        error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
-        $.jsxs('div', { className: 'grok-host-actions grok-host-paired-actions', children: [
-          $.jsx(L.Action, { type: 'button', onClick: disconnect, disabled: busy, pending: busy, variant: 'secondary', children: busy ? grokText('正在退出…', 'Disconnecting…') : grokText('退出连接', 'Disconnect') }),
-          $.jsx(L.Action, { type: 'button', onClick: () => setEditing(true), variant: 'secondary', children: grokText('编辑连接', 'Edit connection') }),
-          $.jsx(L.Action, { type: 'button', onClick: () => setOpen(false), variant: 'primary', children: grokText('完成', 'Done') })] })] }) :
-      $.jsxs('form', { className: 'grok-host-content', onSubmit: connect, children: [
-        $.jsxs('header', { children: [
-          $.jsx('div', { className: 'grok-host-brand', children: $.jsx('img', {
-            src: new URL('../../../local-client/icon.png', import.meta.url).href,
-            alt: 'RokBot',
-            onError: event => { event.currentTarget.style.display = 'none'; },
-          }) }),
-          $.jsx(L.Title, { children: grokText('连接你的 RokBot', 'Connect your RokBot') })] }),
-        $.jsxs('div', { className: 'grok-host-fields', children: [
-          $.jsxs('div', { className: 'grok-host-detail', children: [$.jsx('span', { children: 'Tailcat' }), $.jsx(He, { isChecked: tailcat, isDisabled: busy, label: 'Tailcat', onToggle: () => setTailcat(!tailcat), size: 'md' })] }),
-          field(tailcat ? grokText('连接链接', 'Connection link') : grokText('Host 地址', 'Host address'), server, setServer, 'url', tailcat ? 'tailcat://connect/…' : 'https://bot.example.com', input),
-          !editing && field(grokText('配对码', 'Pairing code'), key, value => setKey(value.toUpperCase()), 'text', grokText('输入新的配对码', 'Pairing code')),
-          error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null] }),
-        $.jsxs('div', { className: 'grok-host-actions', children: [
-          $.jsx(L.Action, { type: 'button', onClick: () => setOpen(false), variant: 'secondary', children: grokText('取消', 'Cancel') }),
-          $.jsx(L.Action, { type: 'submit', disabled: busy || !server.trim() || (!editing && !key.trim()), pending: busy,
-            variant: 'primary', children: busy ? grokText('正在连接…', 'Connecting…') : editing ? grokText('保存', 'Save') : grokText('连接', 'Connect') })] })] })] }) : null,
-  ] });
-}
 export { RokModelConfigModal, RokUsageSettings };

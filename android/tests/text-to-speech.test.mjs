@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   BACKEND_LOCAL_BYPASS_RPCS,
+  BACKEND_LOCAL_BYPASS_SLASHED_RPCS,
   buildBackendCallBody,
   discoverHbcAnchors,
 } from '../patchers/build-hbc-recipe.mjs';
@@ -104,7 +105,7 @@ public class TextToSpeechRpcHarness {
 });
 
 function buildSyntheticHbcWithBackendCall(extraStrings = []) {
-  const strings = ['', 'post', 'apply', ...BACKEND_LOCAL_BYPASS_RPCS, ...extraStrings];
+  const strings = ['', 'post', 'apply', '/', ...BACKEND_LOCAL_BYPASS_RPCS, ...BACKEND_LOCAL_BYPASS_SLASHED_RPCS, ...extraStrings];
   const stringFirstId = new Map(strings.map((s, idx) => [s, idx]));
   const callBody = buildBackendCallBody({ stringFirstId }, 0);
 
@@ -173,7 +174,7 @@ test('Android HBC recipes and manifest.json hashes/sizes match after regeneratio
     assert.equal(recipe.targetBytes, res.targetBytes, `${res.patch} targetBytes must match manifest`);
   }
 
-  for (const suffix of ['-3283', '']) {
+  for (const suffix of ['-3590', '-3283', '']) {
     const metaPath = path.join(recipesDir, `gateway-template${suffix}.json`);
     const metaRaw = fs.readFileSync(metaPath);
     const meta = loadGatewayTemplateMetadata(metaPath);

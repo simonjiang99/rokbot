@@ -15,19 +15,52 @@ import { installWebviewFrames } from './webview.js';
 import { installLayoutFixes, computerStageOpen, phoneBack, showConversation } from './layout.js';
 import './desktop/composer-assist.js';
 import './desktop/group-create.js';
+import './desktop/message-delete.js';
+import './desktop/coding-workbench-entry.js';
 import './desktop/settings-nav.js';
+import './desktop/about-settings.js';
 import './desktop/bot-profile.js';
+import './desktop/tasks-proactive.js';
+import './desktop/voice-call-settings.js';
+import './desktop/voice-call-replay.js';
+import './desktop/brand-text.js';
+import './desktop/list-groups.js';
 import { installComposerSuggestions } from './suggestions.js';
 import { installAnchorFallback } from './anchor-fallback.js';
 import { rokText } from './desktop/i18n.mjs';
 import { createModelBridge } from './desktop/model-bridge.mjs';
 import {
   auth, themeState, languageState, createStaging, createAttachments, createProfile,
-  createVoiceAvailability, mintVoiceCredential, createPersistence, createServices,
+  createVoiceAvailability, mintVoiceCredential, createPersistence, createServices, localFailureFor,
 } from './services.js';
 
 // Before the renderer sets any inline style (module scripts run in document order).
 const anchorFallback = installAnchorFallback();
+
+// Enable Chromium native AGC for voice calls when echoCancellation is enabled and autoGainControl is omitted.
+(() => {
+  const md = globalThis.navigator?.mediaDevices;
+  if (!md || typeof md.getUserMedia !== 'function' || md.__rokbotVoiceAgcPatched) return;
+  md.__rokbotVoiceAgcPatched = true;
+  const original = md.getUserMedia.bind(md);
+  md.getUserMedia = (constraints) => {
+    if (
+      constraints &&
+      typeof constraints === 'object' &&
+      constraints.audio &&
+      typeof constraints.audio === 'object' &&
+      !Array.isArray(constraints.audio) &&
+      constraints.audio.echoCancellation === true &&
+      constraints.audio.autoGainControl === undefined
+    ) {
+      return original({
+        ...constraints,
+        audio: { ...constraints.audio, autoGainControl: true },
+      });
+    }
+    return original(constraints);
+  };
+})();
 
 const settings = { theme: 'system', language: 'system', realtimeVoice: false, botColor: false, spellCheck: true, ...androidBoot.settings };
 const systemLocale = androidBoot.systemLocale || navigator.language || 'en';
@@ -82,14 +115,31 @@ let blurredAt = focused ? 0 : Date.now();
 const connectionListeners = new Set();
 const voiceListeners = new Set();
 let profile = null;
+let localStatus = null;
 const gateway = createGateway({
   onUnauthorized: () => { void native('unauthorized').catch(() => {}); },
-  onConnected: () => reportFocus(),
+  onConnected: () => { reportFocus(); void refreshRole(); },
   onStateChanged: () => reportConnection(),
 });
+async function refreshRole() {
+  try {
+    const status = await gateway.request('/local/status', null, timeout(10000), 'GET');
+    if (status && typeof status === 'object') {
+      localStatus = status;
+      const isMember = status.role === 'member' || status.hostConfigReadOnly === true;
+      document.documentElement.classList.toggle('rokbot-role-member', isMember);
+      document.documentElement.dataset.rokbotRole = isMember ? 'member' : 'admin';
+      reportConnection();
+    }
+  } catch {}
+}
 function connectionStatus() {
+  const role = localStatus?.role ?? connection.role ?? 'admin';
+  const hostConfigReadOnly = localStatus?.hostConfigReadOnly === true || role === 'member';
   return { paired: true, connected: true, server, tailcat: connection.tailcat === true,
     transportPath: connection.transportPath ?? 'direct',
+    role, hostConfigReadOnly,
+    ...(connection.username ? { username: connection.username } : {}),
     state: gateway.getState(), profile: profile?.current() ?? null, error: '' };
 }
 function reportConnection() {
@@ -108,6 +158,9 @@ function reportFocus() {
 profile = createProfile({ request: gateway.request, server, emit, onChange: reportConnection });
 const voice = createVoiceAvailability({ request: gateway.request, experiments, emit, getPreference: () => settings.realtimeVoice === true });
 const persistence = createPersistence(androidBoot.persistence);
+const voiceCallSettings = globalThis.RokBotVoiceCallSettings ?? null;
+const VOICE_CALL_KEY = 'rokbot:voice-call-settings';
+let voiceCallAgentId = '';
 const staging = createStaging();
 const attachments = createAttachments({ command: gateway.command, staging,
   onProgress: progress => emit('attachment-commit-progress', progress) });
@@ -202,7 +255,7 @@ async function invoke(channel, args) {
   if (channel.startsWith('dune-rpc:main:m:')) {
     const method = channel.slice('dune-rpc:main:m:'.length);
     try { return { ok: true, value: await services.call(method, args) }; }
-    catch (error) { return { ok: false, failure: { code: 'edge/handler-failed', detail: error?.message ?? String(error) } }; }
+    catch (error) { return { ok: false, failure: localFailureFor(error) ?? { code: 'edge/handler-failed', detail: error?.message ?? String(error) } }; }
   }
   const edge = /^dune-rpc:([a-z][a-z-]*):(probe|m:)/.exec(channel);
   if (edge && otherEdges.has(edge[1])) return edge[2] === 'probe' ? { ok: true, value: false }
@@ -211,7 +264,8 @@ async function invoke(channel, args) {
     const { port1, port2 } = new MessageChannel();
     const dispose = gateway.attach(port1);
     ports.add(dispose);
-    setTimeout(() => emitIpc('sand:coordinator-port', null, [port2]), 0);
+    // Account-scoped renderer commands require the port to match the signed-in workspace.
+    setTimeout(() => emitIpc('sand:coordinator-port', { accountSlot: auth.authId }, [port2]), 0);
     return undefined;
   }
   if (channel.startsWith('dune-rpc:')) return { ok: false, failure: { code: 'edge/unavailable', detail: 'Not available on Android' } };
@@ -264,7 +318,10 @@ function canvasId(value) {
 window.localBot = Object.freeze({
   locale,
   platform: 'android',
-  openManagement: () => { void native('open-external', { url: `${server}/admin` }).catch(() => {}); },
+  openManagement: () => {
+    if (localStatus?.role === 'member' || localStatus?.hostConfigReadOnly === true) return;
+    void native('open-external', { url: `${server}/admin` }).catch(() => {});
+  },
   updateProfile: async (id, fields) => {
     if (typeof id !== 'string' || !fields || Object.entries(fields).some(([key, value]) => !['title', 'description'].includes(key) || typeof value !== 'string'))
       throw new Error('Invalid Bot profile');
@@ -282,7 +339,10 @@ window.localBot = Object.freeze({
   mintVoiceCredential: async agentId => {
     try {
       if (settings.realtimeVoice !== true) throw new Error(rokText('请启用实时语音。', 'Enable realtime voice.'));
-      return { ok: true, credential: await mintVoiceCredential({ request: gateway.request }, agentId) };
+      const voice = voiceCallSettings?.requestVoice(voiceCallSettings.readPreference(persistence.readClientPersistence({ key: VOICE_CALL_KEY }), agentId));
+      const credential = await mintVoiceCredential({ request: gateway.request }, agentId, voice);
+      voiceCallAgentId = agentId;
+      return { ok: true, credential };
     // 1.1.0 reads a missing usage refusal as a usage limit; this failure is never one.
     } catch (error) { return { ok: false, fault: { reason: 'unavailable' }, usageRefusal: null, detail: error.message }; }
   },
@@ -294,7 +354,11 @@ window.localBot = Object.freeze({
       const result = await native('pair', {
         server: args?.server ?? '',
         key: args?.key ?? '',
+        ...(args?.mode !== undefined ? { mode: args.mode } : {}),
+        ...(args?.username !== undefined ? { username: args.username } : {}),
+        ...(args?.password !== undefined ? { password: args.password } : {}),
         edit: args?.edit === true,
+        ...(args?.keepPrevious === true ? { keepPrevious: true } : {}),
         ...(args?.tailcat === true ? { tailcat: true } : {}),
       });
       if (result?.ok && result.connection) {
@@ -306,6 +370,9 @@ window.localBot = Object.freeze({
     } catch (error) { return { ok: false, error: error.message }; }
   },
   disconnect: async () => { await native('disconnect'); return { ok: true }; },
+  listAccounts: () => native('accounts-list'),
+  switchAccount: accountId => native('accounts-switch', { accountId }),
+  removeAccount: accountId => native('accounts-remove', { accountId }),
   onConnectionChanged: callback => { connectionListeners.add(callback); return () => connectionListeners.delete(callback); },
   pushState: () => native('push-state'),
   configurePush: config => native('push-config', config),
@@ -314,11 +381,17 @@ window.localBot = Object.freeze({
   checkForUpdates: () => native('update-check'),
   installUpdate: expectedVersion => native('update-install', { expectedVersion: expectedVersion ?? '' }),
   getLocalStatus: () => modelBridge.getLocalStatus(),
+  listAgents: async () => {
+    const reply = await gateway.command('listAgents', {}, timeout(15000));
+    return Array.isArray(reply) ? reply : (Array.isArray(reply?.agents) ? reply.agents : []);
+  },
+  changePassword: ({ currentPassword, newPassword } = {}) => gateway.request('/local/account/password', { currentPassword, newPassword }, timeout(15000), 'POST'),
   getModelConfig: () => modelBridge.getModelConfig(),
   getUsage: payload => modelBridge.getUsage(payload),
   updateModelConfig: payload => modelBridge.updateModelConfig(payload),
   fetchModelCatalog: payload => modelBridge.fetchModelCatalog(payload),
   testModelConfig: payload => modelBridge.testModelConfig(payload),
+  forceReloadModel: payload => modelBridge.forceReloadModel(payload),
   getSuggestionsSettings: () => gateway.request('/local/suggestions/settings', null, timeout(10000), 'GET'),
   updateSuggestionsSettings: payload => gateway.request('/local/suggestions/settings', payload, timeout(10000), 'PUT'),
   addQuickPhrase: text => gateway.request('/local/suggestions/phrases', { text }, timeout(10000), 'POST'),
@@ -326,6 +399,8 @@ window.localBot = Object.freeze({
   deleteQuickPhrase: id => gateway.request(`/local/suggestions/phrases/${encodeURIComponent(id)}`, null, timeout(10000), 'DELETE'),
   reorderQuickPhrases: ids => gateway.request('/local/suggestions/phrases/reorder', { ids }, timeout(10000), 'PUT'),
   downloadAttachmentsZip: payload => services.call('downloadAttachmentsZip', payload),
+  listMessages: ({ agentId, limit } = {}) => gateway.request('/local/messages/list', { agentId, limit }, timeout(20000), 'POST'),
+  deleteMessages: ({ agentId, ids } = {}) => gateway.request('/local/messages/delete', { agentId, ids }, timeout(30000), 'POST'),
   // Canvases (desktop recipe extensions/canvas.js): the web listener serves private canvas frames
   // to this page's session, so frames load from the page's own origin.
   canvasList: ({ agentId } = {}) => gateway.request(`/local/canvases?agentId=${encodeURIComponent(agentId ?? '')}`, null, timeout(15000), 'GET'),
@@ -334,7 +409,38 @@ window.localBot = Object.freeze({
   canvasRegenerateLink: ({ id } = {}) => gateway.request(`/local/canvases/${canvasId(id)}/link`, {}, timeout(15000), 'POST'),
   canvasDelete: ({ id } = {}) => gateway.request(`/local/canvases/${canvasId(id)}`, null, timeout(15000), 'DELETE'),
   canvasOpenExternal: url => native('open-external', { url }),
+  openPluginUi: (pluginId = 'coding-agents', { sessionId, machineId } = {}) => {
+    const id = String(pluginId ?? '').trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error('Invalid plugin ID');
+    const url = new URL(`/plugin-ui/${id}/`, location.origin);
+    if (typeof sessionId === 'string' && sessionId) url.searchParams.set('session', sessionId);
+    if (typeof machineId === 'string' && machineId) url.searchParams.set('machine', machineId);
+    return native('open-external', { url: url.href });
+  },
   canvasFrameUrl: ({ id, theme } = {}) => `/canvas/app/${canvasId(id)}/frame?theme=${theme === 'dark' ? 'dark' : 'light'}`,
+  tasksOverview: () => gateway.request('/local/tasks/overview', null, timeout(15000), 'GET'),
+  tasksGet: agentId => gateway.request(`/local/tasks/${encodeURIComponent(String(agentId ?? ''))}`, null, timeout(15000), 'GET'),
+  tasksMutate: (agentId, payload) => gateway.request(`/local/tasks/${encodeURIComponent(String(agentId ?? ''))}/mutate`, payload ?? {}, timeout(15000), 'POST'),
+  tasksNudge: (agentId, payload) => gateway.request(`/local/tasks/${encodeURIComponent(String(agentId ?? ''))}/nudge`, payload ?? {}, timeout(90000), 'POST'),
+  proactiveSettingsGet: () => gateway.request('/local/proactive/settings', null, timeout(15000), 'GET'),
+  proactiveSettingsPut: payload => gateway.request('/local/proactive/settings', payload ?? {}, timeout(15000), 'PUT'),
+  proactiveHistory: opts => {
+    const params = new URLSearchParams();
+    if (opts?.agentId) params.set('agentId', String(opts.agentId));
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return gateway.request(`/local/proactive/history${qs ? `?${qs}` : ''}`, null, timeout(15000), 'GET');
+  },
+  proactiveTrigger: (agentId, payload) => gateway.request(`/local/proactive/${encodeURIComponent(String(agentId ?? ''))}/trigger`, payload ?? {}, timeout(90000), 'POST'),
+  contextInspect: (agentId, opts) => {
+    const params = new URLSearchParams();
+    params.set('includeItems', opts?.includeItems === false ? '0' : '1');
+    if (opts?.category) params.set('category', String(opts.category));
+    return gateway.request(`/local/context/${encodeURIComponent(String(agentId ?? ''))}?${params.toString()}`, null, timeout(20000), 'GET');
+  },
+  contextCompact: (agentId, payload) => gateway.request(`/local/context/${encodeURIComponent(String(agentId ?? ''))}/compact`, { force: payload?.force !== false }, timeout(300000), 'POST'),
+  onTaskProgress: callback => gateway.onChannel('task-progress', callback),
+  onAutomations: callback => gateway.onChannel('automations', callback),
 });
 
 officialPreload(name => {
@@ -345,11 +451,18 @@ officialPreload(name => {
 installWebviewFrames({ hostOrigin: () => server, vncOrigin: androidBoot.vncOrigin, tailcat: () => connection.tailcat === true, desktopTicket: gateway.desktopTicket });
 globalThis.__rokbotProfile = Object.freeze({
   getAgent: id => gateway.command('getAgent', { id }),
+  listAgents: () => gateway.command('listAgents', {}),
+  setGroupMembers: (id, memberAgentIds) => gateway.command('setGroupMembers', { id, memberAgentIds }),
   setNotify: (id, isEnabled) => gateway.command('setAgentNotifyOnUpdates', { id, isEnabled }),
   // Routines are the Host's automations; `getAgentWorkflows` lists the Bot's skills.
   getAutomations: id => gateway.command('getAgentAutomations', { id }),
+  getModelConfig: () => modelBridge.getModelConfig(),
+  getUsage: id => modelBridge.getUsage(id ? { report: { range: 'today', agent: id, limit: 0 } } : {}),
+  openSettings: () => emit('open-settings', {}),
+  openAgent,
 });
 installLayoutFixes();
+globalThis.RokBotBrandText?.installBrandTextRebrand?.({ document });
 installComposerSuggestions({ request: gateway.request, locale, getViewingAgentId: () => viewingAgentId });
 // The grouped settings navigation (same code as the desktop preload's settings-nav-loader.cjs).
 const settingsNavUi = globalThis.RokBotSettingsNav?.installSettingsNav?.({ document, locale });
@@ -359,8 +472,7 @@ if (settingsNavUi && typeof MutationObserver === 'function') {
     const target = m.target;
     if (!target) return false;
     if (target === document.documentElement && m.type === 'attributes' && m.attributeName === 'class') return true;
-    return typeof target.closest === 'function'
-      && Boolean(target.closest('.rokbot-settings-nav-host') || target.closest('[data-rokbot-settings-pane]'));
+    return typeof target.closest === 'function' && Boolean(target.closest('.rokbot-settings-nav-host, [data-rokbot-settings-pane], [data-rokbot-proactive-page], [data-rokbot-proactive-nav], [data-rokbot-about-settings], [data-rokbot-about-page], [data-rokbot-about-nav], [data-rokbot-plugins-page], [data-rokbot-plugins-nav], [data-rokbot-plugin-settings], [data-rokbot-suggestions-page], [data-rokbot-suggestions-nav], [data-rokbot-coding-entry], [data-rokbot-coding-card]'));
   };
   let navObserver = null;
   const runNavSync = () => {
@@ -378,15 +490,133 @@ if (settingsNavUi && typeof MutationObserver === 'function') {
   navObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current', 'data-active', 'class'] });
   runNavSync();
 }
+globalThis.RokBotAboutSettings?.installAboutSettings?.({
+  document,
+  window,
+  locale,
+  version: androidBoot.appVersion || '',
+});
+// The gear in the call bar (mac/clients/desktop/voice-call-settings.cjs): the voice and speed are
+// kept per Bot in the client persistence, sent with the next call and applied to the active one.
+voiceCallSettings?.installVoiceCallSettings({
+  document,
+  window,
+  locale,
+  load: async () => ({
+    agentId: voiceCallAgentId,
+    options: await gateway.request('/local/voice/options', null, timeout(10000), 'GET'),
+    preference: voiceCallSettings.readPreference(persistence.readClientPersistence({ key: VOICE_CALL_KEY }), voiceCallAgentId),
+  }),
+  save: async (agentId, voice) => {
+    if (typeof agentId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(agentId)) throw new Error('Invalid Bot id');
+    const stored = voiceCallSettings.writePreference(persistence.readClientPersistence({ key: VOICE_CALL_KEY }), agentId, voice);
+    await persistence.writeClientPersistence({ key: VOICE_CALL_KEY, value: stored });
+    const preference = voiceCallSettings.readPreference(stored, agentId);
+    const result = await gateway.request('/local/voice/preference', { agentId, voice: voiceCallSettings.requestVoice(preference) ?? {} },
+      timeout(10000), 'PUT').catch(() => ({ applied: false }));
+    return { applied: result?.applied === true, preference };
+  },
+});
+// Saved voice-call turn replay buttons (mac/clients/desktop/voice-call-replay.cjs).
+globalThis.RokBotVoiceCallReplay?.installVoiceCallReplay({
+  document,
+  window,
+  locale,
+  getViewingAgentId: () => viewingAgentId,
+  replay: async ({ agentId, speaker, text }) => {
+    const resolvedId = (typeof agentId === 'string' && agentId.trim()) ? agentId.trim() : viewingAgentId;
+    const voice = voiceCallSettings?.requestVoice?.(
+      voiceCallSettings.readPreference(persistence.readClientPersistence({ key: VOICE_CALL_KEY }), resolvedId),
+    ) ?? null;
+    return gateway.request('/local/voice/replay', {
+      agentId: resolvedId,
+      speaker,
+      text,
+      ...(voice ? { voice } : {}),
+    }, timeout(60000), 'POST');
+  },
+});
+// Task progress strip/drawer & Proactive interaction settings (mac/clients/desktop/tasks-proactive.cjs).
+const tasksProactiveController = globalThis.RokBotTasksProactive?.installTasksProactive?.({
+  document,
+  window,
+  locale,
+  getViewingAgentId: () => viewingAgentId,
+  listOverview: () => window.localBot.tasksOverview(),
+  getSnapshot: agentId => window.localBot.tasksGet(agentId),
+  mutateTask: (agentId, payload) => window.localBot.tasksMutate(agentId, payload),
+  nudgeTask: (agentId, payload) => window.localBot.tasksNudge(agentId, payload),
+  getProactiveSettings: () => window.localBot.proactiveSettingsGet(),
+  saveProactiveSettings: payload => window.localBot.proactiveSettingsPut(payload),
+  getProactiveHistory: opts => window.localBot.proactiveHistory(opts),
+  triggerProactive: (agentId, payload) => window.localBot.proactiveTrigger(agentId, payload),
+  onTaskProgress: cb => window.localBot.onTaskProgress(cb),
+});
+globalThis.__rokbotTasksProactiveController = tasksProactiveController;
+// Sidebar Coding Workbench shortcut & chat task cards + in-page drawer (mac/clients/desktop/coding-workbench-entry.cjs).
+async function resolveCodingMachineId(machineId) {
+  if (machineId) return machineId;
+  const pluginsRes = await gateway.request('/local/plugins', null, timeout(10000), 'GET').catch(() => null);
+  const machines = Array.isArray(pluginsRes?.machines) ? pluginsRes.machines : [];
+  return machines.find(m => Array.isArray(m.plugins) && m.plugins.some(p => p.id === 'coding-agents'))?.machineId || '';
+}
+globalThis.RokBotCodingEntry?.installCodingWorkbenchEntry?.({
+  document,
+  window,
+  locale,
+  openWorkbench: opts => {
+    const url = new URL('/plugin-ui/coding-agents/', location.origin);
+    if (opts?.sessionId) url.searchParams.set('session', opts.sessionId);
+    if (opts?.machineId) url.searchParams.set('machine', opts.machineId);
+    const opened = window.open(url.href, '_blank', 'noopener,noreferrer');
+    if (!opened) window.location.assign(url.href);
+  },
+  getPlugins: () => gateway.request('/local/plugins', null, timeout(10000), 'GET'),
+  getSession: async ({ machineId, sessionId }) => {
+    const targetMachine = await resolveCodingMachineId(machineId);
+    if (!targetMachine || !sessionId) return null;
+    const res = await gateway.request(
+      `/local/plugins/${encodeURIComponent(targetMachine)}/coding-agents/command`,
+      { command: 'sessions.get', args: { sessionId } },
+      timeout(10000),
+      'POST',
+    );
+    return res?.data ?? res?.result ?? res;
+  },
+  sendCommand: async ({ machineId, command, args }) => {
+    const targetMachine = await resolveCodingMachineId(machineId);
+    if (!targetMachine) throw new Error('Target machine not connected');
+    const res = await gateway.request(
+      `/local/plugins/${encodeURIComponent(targetMachine)}/coding-agents/command`,
+      { command, args: args && typeof args === 'object' ? args : {} },
+      timeout(25000),
+      'POST',
+    );
+    return res?.data ?? res?.result ?? res;
+  },
+});
 // Data for the desktop Bot details page (mac/clients/desktop/bot-profile.cjs).
 globalThis.RokBotBotProfile?.installBotProfile?.({
   document,
   window,
   locale,
   getViewingAgentId: () => viewingAgentId,
+  listAgents: () => gateway.command('listAgents', {}),
+  setGroupMembers: (id, memberAgentIds) => gateway.command('setGroupMembers', { id, memberAgentIds }),
+  openAgent,
   usage: () => modelBridge.getUsage({}),
   modelConfig: () => modelBridge.getModelConfig(),
   connection: () => window.localBot.connectionStatus(),
+  openSettings: () => emit('open-settings', {}),
+  getTaskProgress: id => window.localBot.tasksGet(id),
+  getProactiveSettings: () => window.localBot.proactiveSettingsGet(),
+  saveProactiveSettings: payload => window.localBot.proactiveSettingsPut(payload),
+  triggerProactive: (id, payload) => window.localBot.proactiveTrigger(id, payload),
+  getContext: (id, opts) => window.localBot.contextInspect(id, opts),
+  compactContext: (id, payload) => window.localBot.contextCompact(id, payload),
+  openTaskDrawer: id => tasksProactiveController?.openDrawer?.(id),
+  onTaskProgress: cb => window.localBot.onTaskProgress(cb),
+  onAutomations: cb => window.localBot.onAutomations(cb),
 });
 globalThis.RokBotGroupCreate?.installGroupCreate?.({
   document,
@@ -395,6 +625,14 @@ globalThis.RokBotGroupCreate?.installGroupCreate?.({
   listAgents: () => gateway.command('listAgents', {}),
   createGroup: body => gateway.command('createGroup', body),
   openAgent,
+});
+const messageDeleteController = globalThis.RokBotMessageDelete?.installMessageDelete?.({
+  document,
+  window,
+  locale,
+  getViewingAgentId: () => viewingAgentId,
+  listMessages: ({ agentId, limit } = {}) => gateway.request('/local/messages/list', { agentId, limit }, timeout(20000), 'POST'),
+  deleteMessages: ({ agentId, ids } = {}) => gateway.request('/local/messages/delete', { agentId, ids }, timeout(30000), 'POST'),
 });
 if (anchorFallback) log(`[webview] CSS anchor positioning fallback active (${navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] ?? 'unknown'})`);
 
@@ -405,6 +643,7 @@ function visible(element) {
   return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== 'hidden';
 }
 function back() {
+  if (messageDeleteController?.handleBack?.()) return 'handled';
   const overlay = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], [data-radix-popper-content-wrapper]')]
     .filter(visible).pop();
   if (overlay) {

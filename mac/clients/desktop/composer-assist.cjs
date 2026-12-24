@@ -55,6 +55,10 @@
   const IDLE_SETTLE_MS = 1_200;
   // Two generations for one Bot are at least this far apart (a quote added and removed at once).
   const REGENERATE_MIN_INTERVAL_MS = 4_000;
+  // Busy detection flaps while a turn runs (the Stop button and the sidebar badge blink): a change
+  // counts only once it has held — 800ms to call the Bot busy, 1200ms to call it idle again.
+  const STREAM_BUSY_HOLD_MS = 800;
+  const STREAM_IDLE_HOLD_MS = 1_200;
   // What the user just sent (a tapped suggestion) is not suggested again for a while.
   const RECENT_SENT_TTL_MS = 10 * 60_000;
   const MAX_QUOTES = 3;
@@ -509,7 +513,118 @@
       add(text) { const key = normalizeMatchKey(text); if (!key) return; items.delete(key); items.set(key, now()); prune(); },
       has(text) { prune(); return items.has(normalizeMatchKey(text)); },
       filter(list) { prune(); return (Array.isArray(list) ? list : []).filter(text => !items.has(normalizeMatchKey(text))); },
+      /** The newest remembered text, or null (the map keeps insertion order, newest last). */
+      newest() { prune(); let last = null; for (const key of items.keys()) last = key; return last; },
     };
+  }
+
+  // ---- input-area members beyond the form (no DOM) ---------------------------------------------
+  // .sand-prompt-form is not the whole input area in 1.3.0: the transcript pins its height
+  // (--transcript-bottom-inset) to the input area's measured height, which also contains the strip
+  // it does not measure. Letting the transcript claim its own reserved box (page at the bottom) keeps
+  // the strip from pushing the last message out of view and pulling it back — a flicker of the whole
+  // conversation whenever the strip appears or disappears. While the page is not pinned (the user
+  // scrolled up) nothing changes: the list simply grows downwards, so nothing jumps either.
+
+  /** The element that scrolls the conversation, with the transcript it contains. */
+  function transcriptScroller(doc) {
+    const transcript = doc.querySelector('.sand-virtual-transcript');
+    let node = transcript;
+    while (node && node !== doc.body) {
+      const style = doc.defaultView?.getComputedStyle?.(node);
+      if (style && /(auto|scroll)/.test(style.overflowY)) return { transcript, scroller: node };
+      node = node.parentElement;
+    }
+    // The virtual transcript may itself be the scroll area (role=log + overflow).
+    if (transcript && /(auto|scroll)/.test(doc.defaultView?.getComputedStyle?.(transcript)?.overflowY ?? '')) return { transcript, scroller: transcript };
+    return transcript ? { transcript, scroller: null } : null;
+  }
+
+  function findChatMain(doc) {
+    return doc.querySelector('.sand-prompt-form')?.closest?.('main.sand-chat') ?? doc.querySelector('main.sand-chat') ?? null;
+  }
+
+  function transcriptHasInset(doc) {
+    const main = findChatMain(doc);
+    if (!main) return false;
+    const raw = main.style.getPropertyValue('--transcript-bottom-inset');
+    return raw != null && raw.trim() !== '' && raw.trim() !== 'auto';
+  }
+
+  // Same tolerance as the official transcript's own bottom pin (it re-pins within 48px).
+  const TRANSCRIPT_PIN_PX = 48;
+
+  /**
+   * The rebuild of the strip above the composer changes the input area's height; the transcript's
+   * reserved bottom inset (--transcript-bottom-inset) does not follow it until a resize. If the page
+   * was at the bottom, the rebuild leaves it 3px short and the renderer pulls it back next frame — a
+   * visible jump of the whole conversation on every open. Claiming the bottom right after the rebuild
+   * (only when the page is still within the pin tolerance) keeps the view where the renderer puts it.
+   * Returns whether it scrolled. Cheap; safe to call from the mutation observer.
+   */
+  function claimTranscriptBottom(doc) {
+    if (!transcriptHasInset(doc)) return false;
+    const found = transcriptScroller(doc);
+    if (!found?.scroller) return false;
+    const el = found.scroller;
+    const slack = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (slack <= 0 || slack > TRANSCRIPT_PIN_PX) return false;   // already at the end, or the user scrolled up
+    el.scrollTop = el.scrollHeight;
+    return true;
+  }
+
+  /**
+   * Forward vertical wheel events from the floating composer dock (which sits outside the
+   * transcript scroll container) to the conversation scroller, unless an inner scrollable
+   * element (such as a multi-line draft) can still scroll in that direction.
+   */
+  function forwardComposerWheel(doc, event) {
+    if (!doc || !event || event.defaultPrevented || event.ctrlKey || event.metaKey) return false;
+    const rawTarget = event.target;
+    const target = rawTarget && typeof rawTarget === 'object' && rawTarget.nodeType === 1
+      ? rawTarget
+      : rawTarget?.parentElement;
+    if (!target || typeof target.closest !== 'function') return false;
+
+    const found = transcriptScroller(doc);
+    const scroller = found?.scroller;
+    if (!scroller || scroller.contains(target)) return false;
+
+    const main = findChatMain(doc);
+    const form = main?.querySelector?.('.sand-prompt-form') ?? doc.querySelector('.sand-prompt-form');
+    const dock = form?.parentElement && form.parentElement !== main && form.parentElement !== doc.body && !form.parentElement.contains(scroller)
+      ? form.parentElement
+      : null;
+    const composerRoot = dock ?? form;
+    const inSuggestions = Boolean(target.closest('.rokbot-suggestions'));
+    if (!inSuggestions && !(composerRoot && composerRoot.contains(target))) return false;
+
+    const win = doc.defaultView;
+    const dy = event.deltaMode === 1 ? event.deltaY * 16
+      : event.deltaMode === 2 ? event.deltaY * (scroller.clientHeight || win?.innerHeight || 600)
+      : event.deltaY;
+    if (!dy || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return false;
+
+    const boundary = dock ?? form ?? target.closest('.rokbot-suggestions');
+    for (let node = target; node && node !== doc.body; node = node.parentElement) {
+      const style = win?.getComputedStyle?.(node);
+      if (style && /(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 1) {
+        const canScrollUp = dy < 0 && node.scrollTop > 0;
+        const canScrollDown = dy > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1;
+        if (canScrollUp || canScrollDown) return false;
+        if (style.overscrollBehaviorY === 'contain' || style.overscrollBehaviorY === 'none') return false;
+      }
+      if (node === boundary) break;
+    }
+
+    if (scroller.scrollHeight <= scroller.clientHeight + 1) return false;
+    const prevTop = scroller.scrollTop;
+    scroller.scrollTop = prevTop + dy;
+    if (scroller.scrollTop !== prevTop) {
+      event.preventDefault?.();
+      return true;
+    }
+    return false;
   }
 
   // ---- when a completion may show (no DOM) -------------------------------------------------------
@@ -680,7 +795,7 @@
       const isSendLabel = label.includes('send') || label.includes('发送') || label.includes('傳送');
       const isSubmit = btn.type === 'submit' || btn.getAttribute?.('type') === 'submit';
       if (isSendLabel || isSubmit) {
-        if (label.includes('stop') || label.includes('停止') || label.includes('voice') || label.includes('语音') || label.includes('mic')) continue;
+        if (label.includes('stop') || label.includes('停止') || label.includes('voice') || label.includes('语音') || label.includes('mic') || label.includes('dictat') || label.includes('transcrib') || label.includes('record') || label.includes('speech') || label.includes('听写') || label.includes('麦克风') || label.includes('录音')) continue;
         return btn;
       }
     }
@@ -744,13 +859,30 @@
   const QUOTE_PILL_SELECTOR = '.sand-prompt-reply-pill, .sand-reply-quote-pill';
   const QUOTE_IN_MESSAGE_SELECTOR = '.sand-reply-quote, .sand-reply-quote-pill, .sand-prompt-reply-pill';
 
-  /** The quotes waiting in the composer: [{ id, text }] (what the next message replies to). */
+  /**
+   * The quotes waiting in the composer: [{ id, text }] (what the next message replies to).
+   * Scope: the composer form itself AND its siblings inside the dock. In 1.3.0 the pill is rendered
+   * inside the form (.sand-prompt-form > .sand-prompt-pad > .sand-prompt-content > .sand-prompt-reply-pill,
+   * verified in the unpacked renderer), which a parent-only scope never reached; older layouts put the
+   * pill beside the form. Both are read; the strip itself and its ghost text are ignored.
+   */
+  function composerQuoteScope(form) {
+    if (!form) return null;
+    const dock = form.parentElement ?? null;
+    return { form, dock };
+  }
+
   function readComposerQuotes(doc, form = doc?.querySelector?.('.sand-prompt-form')) {
-    const scope = form?.parentElement ?? form ?? null;
-    if (!scope || typeof scope.querySelectorAll !== 'function') return [];
+    const scope = composerQuoteScope(form);
+    if (!scope?.form || typeof scope.form.querySelectorAll !== 'function') return [];
+    const candidates = [];
+    for (const pill of scope.form.querySelectorAll(QUOTE_PILL_SELECTOR)) candidates.push(pill);
+    if (scope.dock && typeof scope.dock.querySelectorAll === 'function') {
+      for (const pill of scope.dock.querySelectorAll(QUOTE_PILL_SELECTOR)) if (!scope.form.contains(pill)) candidates.push(pill);
+    }
     const out = [];
     const seen = new Set();
-    for (const pill of scope.querySelectorAll(QUOTE_PILL_SELECTOR)) {
+    for (const pill of candidates) {
       if (pill.closest?.('.rokbot-suggestions')) continue;
       const body = pill.querySelector?.('.sand-reply-quote__body') ?? pill;
       const text = String(body.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_QUOTE_CHARS);
@@ -805,14 +937,90 @@
     } catch { return false; }
   }
 
+  // ---- transcript reading (1.3.0 rows, with a fallback for the older renderer) ----------------
+  // 1.3.0's main transcript (unpacked renderer, checked on a live page) renders each entry as
+  //   .sand-virtual-transcript__inner > .sand-virtual-transcript__row.sand-transcript-row
+  //     [data-row-key][data-index][role="article"]
+  //     > .sand-row-content > .sand-message-block > .sand-message[data-role="user|assistant"]
+  //     > .sand-message-prose     … followed by the row's own <time class="sand-row-timestamp">
+  // Timestamp separators are rows too (no message inside), so only a row with a [data-role] message
+  // is a message. data-entry-id / data-transcript-row never appear on the main page in 1.3.0.
+  const TEXT_SKIP_SELECTOR = '[data-find-skip], .sand-message-find-anchor, [aria-hidden="true"]';
+
+  const roleOf = el => {
+    const raw = String(el?.getAttribute?.('data-role') || '').toLowerCase();
+    return raw === 'user' ? 'user' : (['assistant', 'agent', 'bot'].includes(raw) ? 'assistant' : '');
+  };
+
+  /** Text of an element with [data-find-skip] / aria-hidden decorations (author name, find anchors) dropped. */
+  function textWithoutSkip(el, keepQuote = false) {
+    if (!el) return '';
+    if (typeof el.querySelector === 'function' && typeof el.cloneNode === 'function'
+      && (el.querySelector(TEXT_SKIP_SELECTOR) || (!keepQuote && el.querySelector(QUOTE_IN_MESSAGE_SELECTOR)))) {
+      const copy = el.cloneNode(true);
+      for (const node of copy.querySelectorAll(TEXT_SKIP_SELECTOR)) node.remove();
+      if (!keepQuote) for (const node of copy.querySelectorAll(QUOTE_IN_MESSAGE_SELECTOR)) node.remove();
+      return String(copy.textContent ?? '');
+    }
+    return String(el.textContent ?? '');
+  }
+
+  /**
+   * The message of a transcript row, or null for a row that carries none (a timestamp separator, a
+   * running step). The message is found anywhere in the row: the row's last child is its <time>.
+   */
+  function entryOfRow(row) {
+    if (!row || typeof row.getAttribute !== 'function' || row.getAttribute('data-row-key') === null) return null;
+    const anchor = row.querySelector?.('.sand-message-action-anchor[data-role], .sand-message[data-role]');
+    const role = roleOf(anchor);
+    return role ? { row, anchor, role } : null;
+  }
+
+  /** The message rows as the virtualised list rendered them, in order. */
+  function rowsOf(transcript) {
+    if (!transcript || typeof transcript.querySelectorAll !== 'function') return [];
+    // Direct rows: the official list puts every row inside .sand-virtual-transcript__inner (sometimes
+    // under .ui-scroll-area__content). Fall back to a descendant scan without assuming a wrapper.
+    let rows = [...transcript.querySelectorAll('.sand-transcript-row[data-row-key], .sand-virtual-transcript__row[data-row-key]')];
+    if (rows.length === 0) rows = [...transcript.querySelectorAll('[data-row-key]')];
+    // Keep DOM order and drop rows nested inside another row (defensive against duplicate wrappers).
+    const seen = new Set();
+    return rows.filter(row => {
+      if (!row || typeof row.getAttribute !== 'function') return false;
+      if ([...seen].some(other => typeof other.contains === 'function' && other.contains(row))) return false;
+      seen.add(row);
+      return true;
+    });
+  }
+
+  /** Entries of the 1.3.0 transcript: [{ row, role, id, text }] for message rows, in order. */
+  function transcriptEntries(transcript) {
+    const out = [];
+    for (const row of rowsOf(transcript)) {
+      const entry = entryOfRow(row);
+      if (!entry) continue;
+      const text = (entry.role === 'user' ? textWithoutSkip(entry.anchor, false) : textWithoutSkip(entry.anchor, true))
+        .replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      const id = String(row.getAttribute('data-row-key') || '').slice(0, 128);
+      out.push({ row, role: entry.role, id, text });
+    }
+    return out;
+  }
+
+  /** Messages for the Host when the screen is the only context (no Bot ID): the last few, by row. */
   function extractVisibleMessages(doc) {
     const transcript = doc.querySelector('.sand-virtual-transcript');
     if (!transcript) return [];
+    const entries = transcriptEntries(transcript);
+    if (entries.length > 0) {   // 1.3.0: one message per row, author/find decorations and quotes dropped
+      return entries.slice(-6).map(({ id, role, text }) => ({ id, role, text: text.slice(0, 500) }));
+    }
+    // Older renderer: per-message anchors.
     const anchors = [...transcript.querySelectorAll('.sand-message-action-anchor[data-role], [data-role="user"], [data-role="assistant"]')];
     const out = [];
     for (const el of anchors.slice(-6)) {
-      const rawRole = String(el.getAttribute('data-role') || '').toLowerCase();
-      const role = rawRole === 'user' ? 'user' : (['assistant', 'agent', 'bot'].includes(rawRole) ? 'assistant' : '');
+      const role = roleOf(el);
       if (!role) continue;
       const text = (role === 'user' ? messageTextWithoutQuote(el) : (el.textContent || '')).replace(/\s+/g, ' ').trim();
       if (!text) continue;
@@ -823,12 +1031,90 @@
 
   // streaming: a turn of the Bot on screen is running — a reply streams (Stop button in the
   // composer) or the Bot works without one on screen (the working badge on its sidebar row).
+  //
+  // signature: what the strip answers, so it must change only when the conversation does.
+  //   1.3.0 rows -> `rows:<last message row key>`. Activity indicators (a running row, a spinner, a
+  //   style attribute) and timestamp separators are outside that: they change every tick of a turn
+  //   and a signature that follows them never settles and re-renders the strip. Nor does it count
+  //   rows: the transcript is virtualised and renders only the rows in view, so the strip itself,
+  //   taking room above the composer, unmounted a row, changed the count and hid itself, then came
+  //   back once the row did, blinking forever. While the last row is still streaming, its own key
+  //   is replaced by the key of the message before it plus `streaming`: the reply is not a new state
+  //   until it is done, then the signature takes the real key.
+  //   The older renderer keeps `n:entryId-or-tail`.
+  // Busy detection flaps while a turn streams (the sidebar badge and the Stop button blink), which
+  // made the suggestion strip hide and reappear every ~1.5s. Hold a change until it has held: 800ms
+  // to call the Bot busy, 1200ms to call it idle again. The hold is kept per key (the Bot on
+  // screen), so one Bot streaming does not make another look busy.
+  function createStreamStability({ busyHoldMs = STREAM_BUSY_HOLD_MS, idleHoldMs = STREAM_IDLE_HOLD_MS, now = () => Date.now() } = {}) {
+    const perKey = new Map();   // key -> { lastRaw, rawSince, stable }
+    return {
+      observe(key, raw) {
+        const k = String(key ?? '');
+        const busy = Boolean(raw);
+        const t = now();
+        const entry = perKey.get(k);
+        if (!entry) { perKey.set(k, { lastRaw: busy, rawSince: t, stable: false }); return false; }
+        if (busy !== entry.lastRaw) { entry.lastRaw = busy; entry.rawSince = t; }
+        const held = t - entry.rawSince;
+        if (!entry.stable && busy && held >= busyHoldMs) entry.stable = true;
+        if (entry.stable && !busy && held >= idleHoldMs) entry.stable = false;
+        return entry.stable;
+      },
+    };
+  }
+
+  // The module's own hold. An empty Bot id is not isolated: it falls back to one shared bucket,
+  // because there is nothing to tell two panes apart by.
+  const streamStability = createStreamStability();
+  const streamStabilityKey = agentId => (typeof agentId === 'string' && agentId ? agentId : '');
+
+  // A row of the Bot's reply is still being written while it carries a running marker (a spinner or
+  // a running status the renderer adds beside the message; the message element never carries one).
+  // Its key is held steady while that is so: a key that changes every tick must not be read as
+  // "the conversation moved on".
+  const STREAMING_ROW_SELECTOR = '.sand-row-spinner, .sand-kit-spinner, [data-streaming="true"], [data-row-status="streaming"]';
+  const rowIsStreaming = row => {
+    if (!row) return false;
+    // A mark on the row itself (its running status when the renderer sets one).
+    const own = String(row.getAttribute?.('data-status') || row.getAttribute?.('data-row-status') || '').toLowerCase();
+    if (own === 'streaming' || own === 'running' || row.getAttribute?.('data-streaming') === 'true') return true;
+    // A running indicator inside the row. The message anchor is never one: if the lookup returns the
+    // row's own message, it is not a marker.
+    let hit = null;
+    try { hit = typeof row.querySelector === 'function' ? row.querySelector(STREAMING_ROW_SELECTOR) : null; } catch { hit = null; }
+    if (!hit) return false;
+    const anchor = (() => { try { return row.querySelector?.('.sand-message-action-anchor[data-role], .sand-message[data-role]'); } catch { return null; } })();
+    return hit !== anchor;
+  };
+
   function inspectTranscript(doc, agentId = '') {
     const transcript = doc.querySelector('.sand-virtual-transcript');
     const stopBtn = doc.querySelector('.sand-prompt-form button[aria-label*="Stop" i], .sand-prompt-form button[aria-label*="停止"]');
-    const streaming = Boolean(stopBtn) || agentWorking(doc, agentId);
+    const streaming = streamStability.observe(streamStabilityKey(agentId), Boolean(stopBtn) || agentWorking(doc, agentId));
     if (!transcript) return { hasHistory: false, signature: 'empty', lastEntryId: '', streaming, recentMessages: [] };
-    const items = [...transcript.querySelectorAll('[data-entry-id], [data-message-id], .sand-transcript-row, article, [role="article"]')];
+    const entries = transcriptEntries(transcript);
+    // 1.3.0 rows are the truth of the conversation: a row that carries no message (a running step,
+    // a separator) must not let the opaque-text fallback (which follows the clock) take over.
+    const hasRowModel = rowsOf(transcript).some(row => row.getAttribute('data-row-key') !== null);
+    if (entries.length > 0 || hasRowModel) {
+      const last = entries[entries.length - 1];
+      if (!last) return { hasHistory: false, signature: 'rows:0', lastEntryId: '', streaming, recentMessages: [] };
+      // The reply being written gets its key rewritten every tick: hold a steady placeholder for it
+      // so the signature settles. Once the reply is done the signature goes back to the row's own
+      // key — that change is one new state, not a jitter.
+      const tailStreaming = rowIsStreaming(last.row);
+      const before = entries[entries.length - 2];
+      return {
+        hasHistory: true,
+        signature: tailStreaming ? `rows:${before?.id || ''}:streaming` : `rows:${last.id || last.role}`,
+        lastEntryId: tailStreaming ? '' : last.id,
+        streaming,
+        recentMessages: extractVisibleMessages(doc),
+      };
+    }
+    // Fallbacks: the older renderer's per-message nodes, then opaque text.
+    const items = [...transcript.querySelectorAll('[data-entry-id], [data-message-id], article, [role="article"]')];
     if (items.length === 0) {
       const raw = (transcript.textContent || '').trim();
       if (!raw) return { hasHistory: false, signature: 'empty', lastEntryId: '', streaming, recentMessages: [] };
@@ -837,6 +1123,7 @@
     const last = items[items.length - 1];
     const entryId = last.getAttribute('data-entry-id') || last.getAttribute('data-message-id') || '';
     const tailText = (last.textContent || '').replace(/\s+/g, ' ').trim().slice(-64);
+    if (rowIsStreaming(last)) return { hasHistory: true, signature: `${items.length}:streaming`, lastEntryId: '', streaming, recentMessages: extractVisibleMessages(doc) };
     return { hasHistory: true, signature: `${items.length}:${entryId || tailText}`, lastEntryId: entryId, streaming, recentMessages: extractVisibleMessages(doc) };
   }
 
@@ -930,6 +1217,7 @@
     const candidatesByAgent = new Map();
     let barSignature = '';
     let barLeavingTimer = 0;
+    let barShownKey = '';        // the conversation the strip on screen was rendered for
     let settingsState = normalizeSettings({});
     let settingsSyncedAt = 0;
     let settingsInFlight = null;
@@ -942,6 +1230,7 @@
     let observedInput = null;
     let observedForm = null;
     let composerFocused = false;
+    let focusOutTimer = 0;
     let suppressUntilRefocus = false;
     let composing = false;
     let settingsUi = null;
@@ -1041,6 +1330,17 @@
       } catch {}
     };
 
+    /**
+     * Hide at once, no animation: when the conversation on screen is replaced (another Bot, another
+     * chat) the strip's height comes from the new state, so it pops in / out as it always has.
+     */
+    const hideBarNow = el => {
+      clearTimeout(barLeavingTimer);
+      el.hidden = true;
+      el.classList.remove('rokbot-suggestions--leaving', 'rokbot-suggestions--enter', 'rokbot-suggestions--swap');
+      barSignature = '';
+    };
+
     // Hide with a short fade + 3px drop (instant with reduced motion); a show in between cancels it.
     const hideBarAnimated = el => {
       if (el.hidden) return;
@@ -1054,6 +1354,7 @@
         el.classList.remove('rokbot-suggestions--leaving');
         el.hidden = true;
         barSignature = '';
+        claimTranscriptBottom(doc);
       }, BAR_FADE_MS);
     };
 
@@ -1097,10 +1398,14 @@
         || (matchMode && dismissedKey === `match:${draftText}`) || (items.length === 0 && !showSkeleton)) {
         hideBarAnimated(el);
         el.removeAttribute('aria-busy');
+        claimTranscriptBottom(doc);
         return;
       }
       const signature = `${showSkeleton ? 'S' : ''}${items.map(item => `${item.type}=${item.text}`).join('\u001f')}`;
       const wasHidden = el.hidden || el.classList.contains('rokbot-suggestions--leaving');
+      // The strip was rebuilt for another conversation on screen (another Bot, another chat): not a
+      // show, it takes the new state at once.
+      if (barShownKey !== currentKey) hideBarNow(el);
       if (!wasHidden && signature === barSignature) return;   // nothing changed: no re-render, no motion
       const zh = zhNow();
       // The strip takes room above the composer: keep the last message in view when it appears.
@@ -1119,6 +1424,7 @@
       }
       barSignature = signature;
       el.hidden = false;
+      barShownKey = currentKey;
       el.textContent = '';
       clearTimeout(leavingTimer);
 
@@ -1151,8 +1457,7 @@
             completion.clear();
             hideGhost();
             insertSuggestionText(findComposerInput(liveForm), item.text, doc);
-            barSignature = '';
-            el.hidden = true;
+            hideBarNow(el);
           });
           scroller.appendChild(chip);
           continue;
@@ -1163,8 +1468,7 @@
           recentSent.add(item.text);
           composerFocused = false;
           suppressUntilRefocus = true;
-          el.hidden = true;
-          barSignature = '';
+          hideBarNow(el);
           completion.clear();
           sendSuggestionText(liveForm, findComposerInput(liveForm), item.text, doc);
         });
@@ -1192,7 +1496,10 @@
         renderBar();
       });
       el.appendChild(dismiss);
+      // The strip takes room above the composer; the transcript's reserved inset lags one frame, so
+      // keep a page that was at the bottom there (and hold it) while the strip changes height.
       pin?.();
+      claimTranscriptBottom(doc);
     }
 
     // One request per chat state, shared by the background prefetch and the focused composer.
@@ -1309,6 +1616,38 @@
       return { form, agentId, state, quotes, key };
     }
 
+    /** What the strip of `currentKey` was answered from: the Bot, its last row and its quotes. */
+    let answerContext = null;
+    // An answer was shown / prepared for this Bot: a new message must not leave it on screen even
+    // after the chat key changed (the per-key cache is dropped with the key).
+    let answerPending = false;
+    const contextOf = (agentId, state, quotes) =>
+      ({ agentId, lastEntryId: state.lastEntryId || '', quoteKey: quoteKeyOf(quotes) });
+
+    /**
+     * Forget the answer of the current state because the conversation moved on: the user sent a
+     * message (it is on screen now), or the Bot answered with plain text (its reply is on screen).
+     * While the reply still streams, or the Bot works without writing (tool calls, rows that only
+     * changed timestamps), the answer stays — that is not a new answer to replace. Returns whether
+     * something was dropped; the caller then asks again once the turn is idle.
+     */
+    function dropStaleAnswer(agentId, state, { quotesChanged = true } = {}) {
+      const previous = answerContext;
+      const next = contextOf(agentId, state, currentQuotes);
+      answerContext = next;
+      if (!previous || !currentKey || previous.agentId !== next.agentId) return false;
+      if (quotesChanged && next.quoteKey !== previous.quoteKey) return false;   // a quote is a fresh state
+      if (!next.lastEntryId || next.lastEntryId === previous.lastEntryId) return false;
+      const hasSomething = answerPending || aiCache.has(currentKey) || pendingAi.has(currentKey) || activeAiSuggestions.length > 0;
+      if (!hasSomething) return false;
+      // What is on screen now (the last message of the state being answered): a row the user just
+      // sent, or a Bot message that is newest and no longer streaming.
+      const tail = state.recentMessages?.[state.recentMessages.length - 1];
+      const userSent = tail?.role === 'user' && recentSent.newest() === normalizeMatchKey(tail.text);
+      const botReplied = tail?.role === 'assistant' && !state.streaming;
+      return Boolean(userSent || botReplied);
+    }
+
     // Prepares the answer of an idle state in the background (the turn ended, a quote changed,
     // another chat opened) so focusing the composer shows it at once. Never while the Bot works.
     function schedulePrefetch() {
@@ -1326,6 +1665,7 @@
             prefetchFailed.add(key);
             if (prefetchFailed.size > MAX_CLIENT_CACHE) prefetchFailed.delete(prefetchFailed.values().next().value);
           }
+          if (result.ok) { answerPending = true; answerContext = contextOf(agentId, state, quotes); }
           // Prepared while the composer was already focused: show it now.
           if (result.ok && key === currentKey && !busyNow && composerFocused && loading.phase !== 'loading') {
             activeAiSuggestions = result.items;
@@ -1355,6 +1695,7 @@
       if (result.busy) { loading.reset(); onHostBusy(key); renderBar(); return; }
       if (result.ok) {
         activeAiSuggestions = result.items;
+        answerPending = true;
         loading.succeed(token, result.items);
       } else {
         // Nothing usable: the placeholders fade away silently; quick phrases stay.
@@ -1383,6 +1724,21 @@
         activeAiSuggestions = aiCache.get(nextKey) ?? [];
         failedKey = '';
         loading.reset();
+        if (answerPending) answerContext = contextOf(agentId, state, quotes);
+        barShownKey = '';   // the strip on screen answered the previous conversation
+      }
+      // The conversation moved past what the strip answers (a sent message, the Bot's new reply):
+      // its answer is stale even though the key may come back once the turn settles.
+      if (dropStaleAnswer(agentId, state, { quotesChanged: keyChanged })) {
+        answerPending = false;
+        aiCache.delete(currentKey);
+        loading.reset();
+        activeAiSuggestions = [];
+        failedKey = '';
+        // The ids of the answered state are not the transcript's entry ids here: the state is new,
+        // so it is not refused as "too frequent" by the per-Bot interval either.
+        generations.clear();
+        barSignature = '';
       }
       if (busyNow) {
         // The Bot is working (streaming, a tool call, the screen not quiet yet): no generation, no
@@ -1400,9 +1756,39 @@
       const prepared = aiCache.get(currentKey);
       if (prepared && activeAiSuggestions !== prepared && loading.phase !== 'loading') activeAiSuggestions = prepared;
       const focusedNow = !suppressUntilRefocus && (composerFocused || isInputFocused(input, doc));
-      // One round only while the composer is focused and empty.
-      if (!focusedNow || extractComposerText(input).length > 0 || dismissedKey === currentKey) { renderBar(); return; }
+      const hasDraft = extractComposerText(input).length > 0;
+      // One round only while the composer is focused and empty. A dismissed state stays hidden until
+      // its key changes. The early exit below must not also close a regeneration: when this call is
+      // the one that changed the state (another Bot, a new message, a quote added or removed) while
+      // nothing is prepared for it, a focused empty composer is exactly the case the answer exists
+      // for — the old code returned here without prefetching and without fetching.
+      if (!focusedNow || hasDraft || dismissedKey === currentKey) { renderBar(); return; }
       renderBar();
+      if (keyChanged && !aiCache.has(currentKey) && !pendingAi.has(currentKey)) {
+        clearTimeout(debounceTimer);
+        const liveKey = currentKey;
+        prefetchFailed.delete(liveKey);   // the background attempt may have failed: the focused round asks
+        // Wanted is also false while the per-Bot interval is still running (a quote right after the
+        // last generation): waitMs says when the answer may be prepared; the strip keeps what it has.
+        const verdict = settingsSyncedAt ? generationWanted(agentId, state, liveKey) : { wanted: false, waitMs: 0 };
+        // The ask runs a moment later: read the state again then (the turn may have moved).
+        const ask = () => {
+          if (!composerFocused || liveKey !== currentKey || busyNow) return;
+          const now = snapshot();
+          void fetchSuggestions(now.agentId, now.state, liveKey, now.quotes);
+        };
+        if (pendingAi.has(liveKey)) {
+          debounceTimer = setTimeout(ask, FOCUS_FETCH_DEBOUNCE_MS);
+        } else if (verdict.wanted || !settingsSyncedAt) {
+          schedulePrefetch();
+          if (settingsSyncedAt) debounceTimer = setTimeout(ask, FOCUS_FETCH_DEBOUNCE_MS);
+          else void syncSettings(true).then(() => { renderBar(); ask(); });
+        } else if (verdict.waitMs > 0) {
+          schedulePrefetch();          // prepares it; refused now, asked again when the interval allows
+          recheckSoon(verdict.waitMs);
+        }
+        return;
+      }
       clearTimeout(debounceTimer);
       const key = currentKey;
       const keyQuotes = currentQuotes;
@@ -1541,6 +1927,7 @@
 
     const onInputFocus = ev => {
       if (suppressUntilRefocus && ev?.isTrusted === false) return;
+      clearTimeout(focusOutTimer);
       suppressUntilRefocus = false;
       composerFocused = true;
       triggerIfFocused();
@@ -1555,12 +1942,17 @@
     const onInputBlur = ev => {
       const nextTarget = ev?.relatedTarget;
       if (nextTarget && bar && bar.contains(nextTarget)) return;
-      composerFocused = false;
-      suppressUntilRefocus = false;
-      clearTimeout(debounceTimer);
-      completion.clear();
-      hideGhost();
-      renderBar();
+      clearTimeout(focusOutTimer);
+      focusOutTimer = setTimeout(() => {
+        const form = doc.querySelector('.sand-prompt-form');
+        if (form?.contains(doc.activeElement) || bar?.contains(doc.activeElement)) return;
+        composerFocused = false;
+        suppressUntilRefocus = false;
+        clearTimeout(debounceTimer);
+        completion.clear();
+        hideGhost();
+        renderBar();
+      }, 180);
     };
     const onInputChange = ev => {
       if (ev?.type === 'input' && typeof ev.isComposing === 'boolean') composing = ev.isComposing;
@@ -1616,15 +2008,42 @@
     // Prime settings (a tiny GET, no model call) so phrases show immediately on first focus.
     void syncSettings(true).then(() => schedulePrefetch());
 
-    const observer = new MutationObserver(mutations => {
-      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.rokbot-suggestions') || m.target.closest('.rokbot-ghost') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host')))) return;
+    const onWheel = ev => { forwardComposerWheel(doc, ev); };
+    doc.addEventListener('wheel', onWheel, { passive: false });
+
+    let observerRaf = 0;
+    let observerDisposed = false;
+    const flushObserverSync = () => {
+      if (observerDisposed) return;
+      // A page at the bottom keeps its last message in view while the input area changes height.
+      // (The strip's own changes are handled in renderBar; this covers the transcript's re-pin.)
+      claimTranscriptBottom(doc);
       triggerIfFocused();
+    };
+    const observer = new MutationObserver(mutations => {
+      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.rokbot-suggestions') || m.target.closest('.rokbot-ghost') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-plugins-page]') || m.target.closest('[data-rokbot-plugins-nav]') || m.target.closest('[data-rokbot-plugin-settings]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('[data-rokbot-coding-entry]') || m.target.closest('[data-rokbot-coding-card]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
+      const raf = win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+      if (typeof raf !== 'function') {
+        flushObserverSync();
+        return;
+      }
+      if (observerRaf) return;
+      observerRaf = raf(() => {
+        observerRaf = 0;
+        flushObserverSync();
+      });
     });
     observer.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current', 'data-active', 'aria-selected'] });
     triggerIfFocused();
 
     return () => {
+      observerDisposed = true;
+      if (observerRaf) {
+        (win?.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(observerRaf);
+        observerRaf = 0;
+      }
       clearTimeout(debounceTimer);
+      clearTimeout(focusOutTimer);
       clearTimeout(leavingTimer);
       clearTimeout(barLeavingTimer);
       clearTimeout(prefetchTimer);
@@ -1633,6 +2052,7 @@
       observer.disconnect();
       completion.dispose();
       doc.removeEventListener('selectionchange', onSelectionChange);
+      doc.removeEventListener('wheel', onWheel);
       win?.removeEventListener?.('resize', onSelectionChange);
       win?.removeEventListener?.('scroll', onSelectionChange, true);
       settingsUi?.destroy();
@@ -1887,6 +2307,7 @@
       clearBtn.type = 'button';
       clearBtn.id = 'rokbot-setting-suggestions-clear-habits';
       clearBtn.className = 'rokbot-sug-settings__add-btn rokbot-sug-settings__danger-btn';
+      clearBtn.dataset.armed = clearArmed ? 'true' : 'false';
       clearBtn.textContent = clearArmed ? t(isZh, '确认清空', 'Confirm') : t(isZh, '清空', 'Clear');
       clearBtn.addEventListener('click', async () => {
         if (!clearArmed) { clearArmed = true; statusNote = ''; renderPage(); return; }
@@ -2050,8 +2471,19 @@
       page.setAttribute('data-rokbot-suggestions-page', '1');
       page.setAttribute('role', 'region');
       // Reuse the official header and body containers so spacing and type match the other panes.
-      const officialHeader = panel.querySelector(':scope > .sand-settings-pane-header, :scope > header, :scope > div:has(> h2)');
-      const officialBody = panel.querySelector(':scope > .sand-settings-panel__body');
+      const officialChildren = [...(panel.children || [])].filter(el =>
+        el !== page
+        && !el.classList?.contains('rokbot-sug-page')
+        && !el.classList?.contains('rokbot-about-page')
+        && !el.classList?.contains('rokbot-proactive-page')
+        && !el.classList?.contains('rokbot-plugins-page')
+      );
+      const officialHeader = officialChildren.find(el =>
+        el.classList?.contains('sand-settings-pane-header')
+        || String(el.tagName || '').toUpperCase() === 'HEADER'
+        || (String(el.tagName || '').toUpperCase() === 'DIV' && [...(el.children || [])].some(c => String(c.tagName || '').toUpperCase() === 'H2'))
+      ) || null;
+      const officialBody = officialChildren.find(el => el.classList?.contains('sand-settings-panel__body')) || null;
       const officialPane = officialBody?.querySelector('.sand-settings-pane');
       const officialSection = officialPane?.querySelector('section');
       look = {
@@ -2103,6 +2535,10 @@
       if (!navButton || !navButton.isConnected || navButton.parentElement !== nav) {
         navButton?.remove();
         navButton = buildNavButton(nav);
+      } else {
+        const label = navButton.querySelector?.('span:last-child') || navButton.querySelector?.('span');
+        const nextLabel = t(zh(), '输入建议', 'Input suggestions');
+        if (label && label.textContent !== nextLabel) label.textContent = nextLabel;
       }
       placeNavButton(nav);
       if (open) {
@@ -2118,15 +2554,43 @@
 
     // Any official entry closes the page (capture: before React handles the click).
     const onNavClick = ev => {
-      const item = ev.target?.closest?.('.sand-settings-nav__item');
-      if (!item || item === navButton || item.closest('[data-rokbot-suggestions-nav]')) return;
-      closePage();
+      if (!open) return;
+      const target = ev?.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const item = target.closest('.sand-settings-nav__item');
+      if (item) {
+        if (item !== navButton && !item.closest('[data-rokbot-suggestions-nav]')) closePage();
+        return;
+      }
+      const row = target.closest('.rokbot-settings-nav-list__row');
+      if (row) {
+        if (row.getAttribute('data-rokbot-settings-row') !== 'input-suggestions') closePage();
+        return;
+      }
+      const groupBtn = target.closest('.rokbot-settings-nav-list__group');
+      if (groupBtn) {
+        const section = groupBtn.closest('.rokbot-settings-nav-list__section');
+        const ownRow = section?.querySelector?.('[data-rokbot-settings-row="input-suggestions"]');
+        const firstRow = section?.querySelector?.('.rokbot-settings-nav-list__row');
+        if (!ownRow || (firstRow && firstRow !== ownRow)) closePage();
+      }
     };
     doc.addEventListener('click', onNavClick, true);
 
+    let settingsMountRaf = 0;
+    let settingsMountDisposed = false;
     const observer = new MutationObserver(mutations => {
-      if (mutations.every(m => m.target instanceof Element && (m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host')))) return;
-      ensureMounted();
+      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.sand-transcript') || m.target.closest('.sand-message-list') || m.target.closest('.sand-chat-messages') || m.target.closest('.sand-message') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-plugins-page]') || m.target.closest('[data-rokbot-plugins-nav]') || m.target.closest('[data-rokbot-plugin-settings]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('[data-rokbot-coding-entry]') || m.target.closest('[data-rokbot-coding-card]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
+      const raf = globalThis.requestAnimationFrame;
+      if (typeof raf !== 'function') {
+        ensureMounted();
+        return;
+      }
+      if (settingsMountRaf) return;
+      settingsMountRaf = raf(() => {
+        settingsMountRaf = 0;
+        if (!settingsMountDisposed) ensureMounted();
+      });
     });
     observer.observe(doc.documentElement, { childList: true, subtree: true });
     ensureMounted();
@@ -2137,6 +2601,11 @@
       close: closePage,
       get isOpen() { return open; },
       destroy() {
+        settingsMountDisposed = true;
+        if (settingsMountRaf) {
+          globalThis.cancelAnimationFrame?.(settingsMountRaf);
+          settingsMountRaf = 0;
+        }
         observer.disconnect();
         doc.removeEventListener('click', onNavClick, true);
         closePage();
@@ -2165,6 +2634,9 @@
     IDLE_SETTLE_MS,
     REGENERATE_MIN_INTERVAL_MS,
     createTurnGate,
+    createStreamStability,
+    STREAM_BUSY_HOLD_MS,
+    STREAM_IDLE_HOLD_MS,
     createGenerationLimiter,
     createRecentSent,
     quoteKeyOf,
@@ -2184,6 +2656,7 @@
     inspectTranscript,
     currentAgentId,
     acceptSuggestionResponse,
+    forwardComposerWheel,
     installComposerSuggestions,
     installSuggestionsSettingsPage,
   };

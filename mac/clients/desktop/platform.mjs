@@ -9,7 +9,7 @@ import { lstat, readFile } from 'node:fs/promises';
 export const isWindows = process.platform === 'win32';
 export const isLinux = process.platform === 'linux';
 export const APP_USER_MODEL_ID = 'dev.rokbot.local';
-export const SHORTCUT_NAME = 'RokBot Local.lnk';
+export const SHORTCUT_NAME = 'RokBot.lnk';
 
 export function resolveDesktopProfile({ env = process.env, appDataDir }) {
   const debugPort = typeof env.ROKBOT_LOCAL_DEBUG_PORT === 'string' && env.ROKBOT_LOCAL_DEBUG_PORT.trim()
@@ -29,6 +29,7 @@ export function resolveDesktopProfile({ env = process.env, appDataDir }) {
 // modal dimming layers used while a sheet covers the window.
 const OVERLAY_HEIGHT = 51, OVERLAY_TONE_HEIGHT = 43;
 const COVER = { rgb: [20, 20, 20], alpha: 0.95 }, TOP_BAR = { rgb: [0, 0, 0], alpha: 0.55 }, FALLBACK = [24, 24, 24];
+const MODAL_SCRIM = { rgb: [0, 0, 0], alpha: 0.52 };
 const rgb = hex => /^#[0-9a-f]{6}$/i.test(hex) ? [1, 3, 5].map(at => Number.parseInt(hex.slice(at, at + 2), 16)) : undefined;
 const blend = (layer, hex) => {
   const base = rgb(hex) ?? FALLBACK;
@@ -40,7 +41,11 @@ const symbolColor = hex => {
   return (red * 299 + green * 587 + blue * 114) / 1000 < 128 ? '#FFFFFF' : '#000000';
 };
 
-export function titleBarOverlay(background, tone = false) {
+export function titleBarOverlay(background, tone = false, { modal = false } = {}) {
+  if (!tone && modal) {
+    const scrim = blend(MODAL_SCRIM, background);
+    return { color: '#00000000', symbolColor: symbolColor(scrim), height: OVERLAY_HEIGHT };
+  }
   const color = tone ? blend(TOP_BAR, blend(COVER, background)) : background;
   return { color, symbolColor: symbolColor(color), height: tone ? OVERLAY_TONE_HEIGHT : OVERLAY_HEIGHT };
 }
@@ -52,26 +57,74 @@ export function windowChrome(background, platform = process.platform) {
 }
 
 /** The pairing window keeps its 42 px drag strip on macOS/Windows and uses native chrome on Linux. */
-export function connectWindowChrome(platform = process.platform) {
-  if (platform === 'win32') return { frame: false, titleBarStyle: 'hidden', titleBarOverlay: { color: '#111111', symbolColor: '#FFFFFF', height: 42 } };
+export function connectWindowChrome(platform = process.platform, background = '#161616') {
+  if (platform === 'win32') return { frame: false, titleBarStyle: 'hidden', titleBarOverlay: { color: background, symbolColor: symbolColor(background), height: 42 } };
   if (platform === 'linux') return {};
   return { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 15 } };
 }
 
+/** Bring a window back from hidden or minimized state and raise it to the foreground. */
+export function presentWindow(win, { platform = process.platform, focusApp } = {}) {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  // Windows may bring a hidden window back iconic when the call comes from the background.
+  if (win.isMinimized()) win.restore();
+  if (platform === 'darwin') {
+    focusApp?.({ steal: true });
+    win.moveTop?.();
+    win.focus();
+    return;
+  }
+  if (platform === 'win32') {
+    const wasAlwaysOnTop = typeof win.isAlwaysOnTop === 'function' ? win.isAlwaysOnTop() : false;
+    if (!wasAlwaysOnTop && typeof win.setAlwaysOnTop === 'function') {
+      win.setAlwaysOnTop(true);
+      win.moveTop?.();
+      win.focus();
+      win.setAlwaysOnTop(false);
+    } else {
+      win.moveTop?.();
+      win.focus();
+    }
+    return;
+  }
+  win.moveTop?.();
+  win.focus();
+}
+
+const escapeXml = value => String(value ?? '')
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;')
+  .replaceAll("'", '&apos;');
+
+/** Windows toast XML with protocol activation so Action Center clicks launch or focus RokBot. */
+export function buildWindowsToastXml({ title, body, launchUrl }) {
+  return `<toast activationType="protocol" launch="${escapeXml(launchUrl)}"><visual><binding template="ToastGeneric"><text>${escapeXml(title)}</text><text>${escapeXml(body)}</text></binding></visual><audio silent="true"/></toast>`;
+}
+
 /** Original window RPCs used by the Windows renderer's title bar. */
 export function windowHandlers(win, background, { platform = process.platform, workArea } = {}) {
-  let color = background, tone = false;
+  let color = background, tone = false, modal = false;
   const windows = platform === 'win32';
-  const apply = () => { if (windows && !win.isDestroyed()) win.setTitleBarOverlay(titleBarOverlay(color, tone)); };
+  const apply = () => { if (windows && !win.isDestroyed()) win.setTitleBarOverlay(titleBarOverlay(color, tone, { modal })); };
   const state = () => ({ isFullscreen: win.isFullScreen(), isMaximized: win.isMaximized() });
   if (windows) for (const event of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'])
     win.on(event, () => { if (!win.isDestroyed()) win.webContents.send('dune-rpc:main:e:window-state', state()); });
   return {
     setBackground(value) { color = value; apply(); },
+    setModalScrim(active) {
+      const next = active === true;
+      if (next === modal) return;
+      modal = next;
+      apply();
+    },
     handlers: windows ? {
       getWindowState: state,
       minimizeWindow: () => { win.minimize(); return null; },
-      focusWindow: () => { win.show(); win.focus(); return null; },
+      focusWindow: () => { presentWindow(win, { platform }); return null; },
       toggleMaximizeWindow: () => { if (win.isMaximized()) win.unmaximize(); else win.maximize(); return null; },
       closeWindow: () => { win.close(); return null; },
       resizeWindowWidth: ({ deltaWidth }) => {
@@ -115,7 +168,7 @@ export function ensureStartMenuShortcut({ app, shell, execPath = process.execPat
     if (!shell.writeShortcutLink(link, 'update', { appUserModelId: APP_USER_MODEL_ID })) throw new Error('Could not update the Start menu shortcut');
     return true;
   }
-  const options = { target: execPath, cwd: path.dirname(execPath), description: 'RokBot Local',
+  const options = { target: execPath, cwd: path.dirname(execPath), description: 'RokBot',
     icon: execPath, iconIndex: 0, appUserModelId: APP_USER_MODEL_ID };
   // Electron's create mode overwrites. Publish the finished link only if the destination is still free.
   const stage = mkdtempSync(path.join(path.dirname(link), '.rokbot-link-')), pending = path.join(stage, SHORTCUT_NAME);

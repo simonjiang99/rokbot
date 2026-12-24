@@ -25,6 +25,10 @@ public class NetworkInterceptor implements Interceptor {
     private static final int MAX_VOICE_REQ_BYTES = 16384;
     private static final long MAX_APP_INTENT_BYTES = 4L * 1024L * 1024L;
     private static final long MAX_SHARING_BYTES = 8192L;
+    private static final long MAX_WEBHOOK_CREDENTIAL_BYTES = 8192L;
+    /** Account avatar: a PNG the client rendered (data URL, ~4/3 of the bytes) for user-profile.json. */
+    private static final long MAX_PROFILE_PHOTO_BYTES = 3L * 1024L * 1024L;
+    private static final int MAX_TRANSCRIPT_RESPONSE_BYTES = 16 * 1024 * 1024;
 
     private final Context mContext;
 
@@ -113,15 +117,37 @@ public class NetworkInterceptor implements Interceptor {
                     && GatewayEndpointRouter.AVATAR_IMAGE_RPC.equals(path);
             boolean isAppIntent = "POST".equals(httpMethod) && getAppIntentMethod(path) != null;
             boolean isDashboard = "POST".equals(httpMethod) && getDashboardMethod(path) != null;
+            boolean isWebhookCredential = "POST".equals(httpMethod) && GatewayEndpointRouter.isWebhookCredentialAliasPath(path);
+            boolean isUserProfile = GatewayEndpointRouter.rewriteUserProfilePath(path) != null;
+            String voiceHarnessJson = "POST".equals(httpMethod)
+                    ? GatewayEndpointRouter.localVoiceHarnessResponseJson(path)
+                    : null;
+            boolean isVoiceRecord = "POST".equals(httpMethod)
+                    && GatewayEndpointRouter.isVoiceCallRecordRpc(path);
 
             String token = Storage.getToken(mContext);
-            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard) && (token == null || token.isEmpty())) {
+            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential || voiceHarnessJson != null || isVoiceRecord) && (token == null || token.isEmpty())) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
             // Auto-review switch preference reads: a paired Host has no team or cloud-agent settings.
             if ("POST".equals(httpMethod) && GatewayEndpointRouter.isLocalPreferenceRpc(path)
                     && token != null && !token.isEmpty()) {
                 return jsonOkResponse(request, "{}");
+            }
+            String runtimeSettingsStub = ("POST".equals(httpMethod) && token != null && !token.isEmpty())
+                    ? GatewayEndpointRouter.localUserRuntimeSettingsResponse(path)
+                    : null;
+            if (runtimeSettingsStub != null) {
+                return jsonOkResponse(request, runtimeSettingsStub);
+            }
+            if (voiceHarnessJson != null) {
+                return jsonOkResponse(request, voiceHarnessJson);
+            }
+            String voiceStub = ("POST".equals(httpMethod) && token != null && !token.isEmpty())
+                    ? GatewayEndpointRouter.localVoiceStubResponse(path)
+                    : null;
+            if (voiceStub != null) {
+                return jsonOkResponse(request, voiceStub);
             }
 
             String gatewayUrl;
@@ -134,7 +160,8 @@ public class NetworkInterceptor implements Interceptor {
             if (gatewayUrl != null && !gatewayUrl.isEmpty()) {
                 HttpUrl base = HttpUrl.parse(gatewayUrl);
                 if (base != null) {
-                    String rewrittenPath = rewriteRpcPath(path);
+                    String rewrittenPath = GatewayEndpointRouter.rewriteUserProfilePath(path);
+                    if (rewrittenPath == null) rewrittenPath = rewriteRpcPath(path);
 
                     Request.Builder newReq = request.newBuilder();
                     if (isTranscribe) {
@@ -171,6 +198,7 @@ public class NetworkInterceptor implements Interceptor {
                         try {
                             normalized.put("agentId", agentId);
                             normalized.put("audioProcessing", GatewayEndpointRouter.resolveAudioProcessingMode());
+                            GatewayEndpointRouter.attachVoicePreference(mContext, normalized);
                         } catch (Exception e) {
                             return jsonErrorResponse(request, 400, "Invalid voice request");
                         }
@@ -221,6 +249,45 @@ public class NetworkInterceptor implements Interceptor {
                         newReq.method("POST", createJsonRequestBody(input.toString()));
                         newReq.removeHeader("Content-Length");
                         newReq.header("Content-Type", "application/json");
+                    } else if (isWebhookCredential) {
+                        byte[] credBody = GatewayEndpointRouter.normalizeWebhookCredentialBody(
+                                readRequestBodyBytes(request.body(), MAX_WEBHOOK_CREDENTIAL_BYTES));
+                        if (credBody == null) {
+                            return jsonErrorResponse(request, 400, "Invalid webhook credential request");
+                        }
+                        newReq.method("POST", createJsonRequestBody(new String(credBody, StandardCharsets.UTF_8)));
+                        newReq.removeHeader("Content-Length");
+                        newReq.header("Content-Type", "application/json");
+                    } else if (isUserProfile) {
+                        if (GatewayEndpointRouter.USER_PROFILE_RPC.equals(path)) {
+                            // Reading the profile: no request body, the Host's JSON comes back.
+                            newReq.method("GET", null);
+                            newReq.removeHeader("Content-Length");
+                            newReq.header("Content-Type", "application/json");
+                        } else {
+                            // Done on the avatar page: the selfie the panel just rendered, or "" to clear it.
+                            byte[] photoBody = GatewayEndpointRouter.userProfilePhotoBody(
+                                    readRequestBodyBytes(request.body(), MAX_PROFILE_PHOTO_BYTES));
+                            if (photoBody == null) {
+                                return jsonErrorResponse(request, 400, Localize.t(mContext, "头像需要图片数据，或留空清除头像。", "The avatar needs image data, or an empty value to clear it."));
+                            }
+                            newReq.method("POST", createJsonRequestBody(new String(photoBody, StandardCharsets.UTF_8)));
+                            newReq.removeHeader("Content-Length");
+                            newReq.header("Content-Type", "application/json");
+                        }
+                    } else if (isVoiceRecord) {
+                        byte[] raw = observedRaw != null
+                                ? observedRaw
+                                : readRequestBodyBytes(request.body(), MAX_APP_INTENT_BYTES);
+                        if (raw == null && request.body() != null) {
+                            return jsonErrorResponse(request, 413, "Voice record payload too large");
+                        }
+                        if (GatewayEndpointRouter.GET_VOICE_CALL_RPC.equals(path)) {
+                            raw = GatewayEndpointRouter.normalizeGetVoiceCallBody(raw);
+                        }
+                        newReq.method("POST", createJsonRequestBody(raw != null ? new String(raw, StandardCharsets.UTF_8) : "{}"));
+                        newReq.removeHeader("Content-Length");
+                        newReq.header("Content-Type", "application/json");
                     } else if (observedRaw != null && request.body() != null) {
                         MediaType origType = request.body().contentType();
                         newReq.method(httpMethod, RequestBody.create(
@@ -248,9 +315,10 @@ public class NetworkInterceptor implements Interceptor {
                     }
                     newReq.header("x-rokbot-client", "android-native/1.26.0");
 
+                    Request builtReq = newReq.build();
                     Response response;
                     try {
-                        response = chain.proceed(newReq.build());
+                        response = chain.proceed(builtReq);
                     } catch (IOException e) {
                         if (isAvatarImage) {
                             Log.w("RokBotAvatar", "RunGenerateImage failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
@@ -282,15 +350,16 @@ public class NetworkInterceptor implements Interceptor {
                             return jsonErrorResponse(request, 502, Localize.t(mContext, "无法连接语音服务。", "Could not connect to the voice service."));
                         }
                         GatewayEndpointRouter.rewriteVoiceCredentialUrls(mContext, cred);
+                        VoiceCallOverlay.onVoiceCallMinted(mContext, GatewayEndpointRouter.getLastAgentId());
                         return response.newBuilder()
                             .header("Content-Type", "application/json")
                             .body(createBody("application/json", cred.toString().getBytes(StandardCharsets.UTF_8)))
                             .build();
                     }
-                    return response;
+                    return escapeAtBotTranscriptResponse(response, builtReq.url() != null ? builtReq.url().encodedPath() : path);
                 }
             }
-            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard) {
+            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential || isVoiceRecord) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
         }
@@ -313,6 +382,25 @@ public class NetworkInterceptor implements Interceptor {
                         modified = true;
                     }
                 }
+                if ("POST".equals(httpMethod) && GatewayEndpointRouter.isWebhookCredentialAliasPath(path)) {
+                    byte[] credBody = GatewayEndpointRouter.normalizeWebhookCredentialBody(
+                            readRequestBodyBytes(request.body(), MAX_WEBHOOK_CREDENTIAL_BYTES));
+                    if (credBody == null) {
+                        return jsonErrorResponse(request, 400, "Invalid webhook credential request");
+                    }
+                    String baseTargetUrl = rewrittenTailcatUrl != null ? rewrittenTailcatUrl : fullUrl;
+                    String rewrittenWebhookUrl = GatewayEndpointRouter.rewriteWebhookCredentialUrl(baseTargetUrl);
+                    if (rewrittenWebhookUrl != null) {
+                        HttpUrl webhookHttpUrl = HttpUrl.parse(rewrittenWebhookUrl);
+                        if (webhookHttpUrl != null) {
+                            directReq.url(webhookHttpUrl);
+                        }
+                    }
+                    directReq.method("POST", createJsonRequestBody(new String(credBody, StandardCharsets.UTF_8)));
+                    directReq.removeHeader("Content-Length");
+                    directReq.header("Content-Type", "application/json");
+                    modified = true;
+                }
                 String auth = request.header("Authorization");
                 if (auth == null || auth.isEmpty()) {
                     directReq.header("Authorization", "Bearer " + token);
@@ -332,7 +420,8 @@ public class NetworkInterceptor implements Interceptor {
                 }
                 Request finalReq = modified ? directReq.build() : request;
                 try {
-                    return chain.proceed(finalReq);
+                    Response finalResponse = chain.proceed(finalReq);
+                    return escapeAtBotTranscriptResponse(finalResponse, path);
                 } catch (IOException e) {
                     if (Storage.isTailcatEnabled(mContext)) {
                         TailcatManager.get().onRequestFailure(mContext);
@@ -523,5 +612,90 @@ public class NetworkInterceptor implements Interceptor {
 
     public static boolean isTargetCloudEndpoint(String host) {
         return GatewayEndpointRouter.isTargetCloudEndpoint(host);
+    }
+
+    private static boolean isAsciiAlphaNum(char c) {
+        return (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9');
+    }
+
+    public static boolean isTranscriptResponsePath(String path) {
+        return "/api/getAgentTranscriptWindow".equals(path)
+                || "/api/getAgentTranscriptTail".equals(path)
+                || "/api/getAgentTranscript".equals(path)
+                || "/api/openAgentWindowed".equals(path);
+    }
+
+    public static String escapeBotMentions(String text) {
+        if (text == null || text.indexOf('@') < 0) return text;
+        int len = text.length();
+        StringBuilder sb = null;
+        int lastCopied = 0;
+        for (int i = 0; i < len; i++) {
+            if (text.charAt(i) != '@') continue;
+            if (i > 0 && isAsciiAlphaNum(text.charAt(i - 1))) continue;
+            if (i + 4 > len) continue;
+            if (!text.regionMatches(true, i + 1, "bot", 0, 3)) continue;
+            if (i + 4 < len && isAsciiAlphaNum(text.charAt(i + 4))) continue;
+            if (sb == null) sb = new StringBuilder(len + 8);
+            sb.append(text, lastCopied, i + 1).append('\u2060');
+            lastCopied = i + 1;
+        }
+        if (sb == null) return text;
+        sb.append(text, lastCopied, len);
+        return sb.toString();
+    }
+
+    public static Response escapeAtBotTranscriptResponse(Response response, String path) {
+        if (response == null || !response.isSuccessful() || response.body() == null) {
+            return response;
+        }
+        if (!isTranscriptResponsePath(path)) {
+            return response;
+        }
+        String contentType = response.header("Content-Type");
+        if (contentType == null || !contentType.toLowerCase(Locale.US).contains("application/json")) {
+            return response;
+        }
+        String contentEncoding = response.header("Content-Encoding");
+        if (contentEncoding != null) {
+            String trimmed = contentEncoding.trim();
+            if (!trimmed.isEmpty() && !"identity".equalsIgnoreCase(trimmed)) {
+                return response;
+            }
+        }
+
+        byte[] raw = readBoundedResponseBytes(response.body(), MAX_TRANSCRIPT_RESPONSE_BYTES);
+        if (raw == null) {
+            return response;
+        }
+        if (raw.length == 0) {
+            closeQuietly(response);
+            return response.newBuilder()
+                    .header("Content-Type", contentType)
+                    .body(createBody(contentType, raw))
+                    .build();
+        }
+
+        String decoded = new String(raw, StandardCharsets.UTF_8);
+        String escaped = escapeBotMentions(decoded);
+        if (escaped.equals(decoded)) {
+            closeQuietly(response);
+            return response.newBuilder()
+                    .header("Content-Type", contentType)
+                    .body(createBody(contentType, raw))
+                    .build();
+        }
+
+        byte[] newBytes = escaped.getBytes(StandardCharsets.UTF_8);
+        closeQuietly(response);
+        Response.Builder builder = response.newBuilder()
+                .header("Content-Type", contentType)
+                .body(createBody("application/json; charset=utf-8", newBytes));
+        if (response.header("Content-Length") != null) {
+            builder.header("Content-Length", Integer.toString(newBytes.length));
+        }
+        return builder.build();
     }
 }

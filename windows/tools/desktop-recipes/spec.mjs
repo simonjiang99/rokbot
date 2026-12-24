@@ -1,4 +1,4 @@
-// Changes to the official Windows, macOS, and Linux Grok Bot 1.3.0 app.asar, built into
+// Changes to the official Windows, macOS, and Linux Grok Bot 1.11.1 app.asar, built into
 // windows/patchers/desktop/recipes, mac/patchers/desktop/recipes, and
 // linux/patchers/desktop/{x64,arm64}/recipes by build.mjs.
 // Each anchor must occur exactly once in its source; a different official build is
@@ -11,6 +11,9 @@
 import { readFileSync } from 'node:fs';
 
 const extension = name => readFileSync(new URL(`./extensions/${name}`, import.meta.url), 'utf8');
+// The session list grouping shared with the Web client and the Android build (a plain script: the
+// extension reads RokBotListGroups from the same module scope).
+const listGroupsSource = readFileSync(new URL('../../../mac/clients/desktop/list-groups.cjs', import.meta.url), 'utf8');
 // The admin page's count formatter and usage charts, shipped to the settings (Usage section).
 const publicFile = name => readFileSync(new URL(`../../../host/server/public/${name}`, import.meta.url), 'utf8');
 const usageFormat = () => publicFile('usage-format.js');
@@ -41,123 +44,135 @@ const I18N = "import { grokText } from './grok-local-i18n.js';\n";
 export const TARGETS = Object.freeze({
   windows: Object.freeze({
     target: 'windows',
-    version: '1.3.0',
+    version: '1.11.1',
     architecture: 'x64',
     label: 'Windows x64',
     recipesRelativeDir: 'windows/patchers/desktop/recipes',
     cacheRelativeDir: 'windows/.cache',
     archive: Object.freeze({
-      url: 'https://downloads.cursor.com/grokbot/stable/win32-x64/1.3.0/Grok_Bot_1.3.0_Setup.exe',
-      bytes: 128235976,
-      sha256: '0a141fff67a43684e3a70469eb6d5b0455c40241eae34858d065061e7011f1b7',
+      url: 'https://downloads.cursor.com/grokbot/stable/win32-x64/1.11.1/Grok_Bot_1.11.1_Setup.exe',
+      bytes: 130859272,
+      sha256: 'f828e9046dfb9bc29e52d33644f4fd6925d104567a8373722fe3046e3dc4675e',
     }),
     payload: Object.freeze({
       name: 'app-64.7z',
-      bytes: 127310975,
-      sha256: 'f56d738f0b5cd119827fdde706568f64a0bf3f021d2c81cf625960a96327cc72',
+      bytes: 129934254,
+      sha256: '3cdfe392d39920598b32ea69cf7f489fa833241fc641845c56bdf4543b7e7795',
     }),
-    asarSha256: '21f191ffb4858d9f4d8a57d56a3ce424b03a19b7d7b901530a50a92628ddd315',
-    asarHeaderSha256: '6db588436982502a5ac83ac5c291b5fbca850f28a0117a2d28db9cda06b61bb0',
+    asarSha256: '8d035deba58475aa7f53840948f7d42457ea474998819197059b64b9bf938731',
+    asarHeaderSha256: '4c892f52db649fab1e20b3b84c25b6bfa0745a0cd2af12f0342637a0a425bc45',
     chunks: Object.freeze({
-      sentrySdk: 'chunk-sentry-sdk-DbVOwbnU.js',
-      eagerCommon: 'index.eager-common-rGW_2t4Y.js',
-      connectedApps: 'chunk-view-Ck6m2dRl.js',
-      connectedAppsEmpty: 'chunk-view-CuDAGCFJ.js',
-      library: 'chunk-bot-store-files-library-Buv97Hok.js',
-      generalPane: 'chunk-general-pane-CZkpGQLQ.js',
-      computerView: 'chunk-view-_JwVsmv_.js',
-      updateView: 'chunk-view-BwAtZhGc.js',
-      marketplaceModel: 'chunk-marketplace-browse-model-CWOU11f0.js',
-      pluginDetail: 'chunk-plugin-detail-view-BuFNWAJl.js',
-      eagerApp: 'index.eager-app-B8R_eIgV.js',
+      sentrySdk: 'chunk-sentry-sdk-CPuTbzUG.js',
+      eagerCommon: 'index.eager-common-DZW8WKOm.js',
+      eagerPlatform: 'index.eager-platform-CgGM5ypA.js',
+      connectedApps: 'chunk-view-BPtFNVSb.js',
+      connectedAppsEmpty: 'chunk-view-D6OIV-G5.js',
+      library: 'chunk-bot-store-files-library-D1yYe6-Y.js',
+      generalPane: 'chunk-general-pane-Q16uu6SR.js',
+      accountSection: 'chunk-account-section-BLnucdLW.js',
+      referencePhotos: 'chunk-reference-photos-section-CKGqkAnN.js',
+      settingsRow: 'chunk-settings-row-CQNHiwkL.js',
+      computerView: 'chunk-view-BnG-DHEJ.js',
+      marketplaceModel: 'chunk-marketplace-browse-model-BgQyuzlq.js',
+      pluginDetail: 'chunk-plugin-detail-view-wGa769SJ.js',
+      eagerApp: 'index.eager-app-C0Zy4N4H.js',
     }),
   }),
   mac: Object.freeze({
     target: 'mac',
-    version: '1.3.0',
+    version: '1.11.1',
     bundleId: 'com.anysphere.sand',
     architecture: 'arm64',
     label: 'macOS arm64',
     recipesRelativeDir: 'mac/patchers/desktop/recipes',
     cacheRelativeDir: 'mac/.cache',
     archive: Object.freeze({
-      url: 'https://downloads.cursor.com/grokbot/stable/darwin-arm64/1.3.0/Grok_Bot_1.3.0.dmg',
-      bytes: 160753982,
-      sha256: '85914908760b4503962ac9794622a16877657be77d5a2925ba99c2fc37d80a8c',
+      url: 'https://downloads.cursor.com/grokbot/stable/darwin-arm64/1.11.1/Grok_Bot_1.11.1.dmg',
+      bytes: 165453578,
+      sha256: 'b9f6587275f23a8626d1e55325296aaf1012a72fbaec06e96c36b97e321c8779',
     }),
-    asarSha256: 'e4ee91c221544516d2d774151eb6a10a76f100ac91b1293013221620cbb51a71',
-    asarHeaderSha256: 'b7b40c35bd828e68787671a67bdb1e1e01e890112519e6196537efae2184314a',
-    frameworkSha256: '2e13e33b1a95b44be5f7ebf19bb944b31b12bb90a5074a5e4ea1af6ea35680b6',
+    asarSha256: 'e586af806d749e131851832ea76639124a7a3e2445aaf7c25507cfbe62c53a14',
+    asarHeaderSha256: '018b597635312630d34589c5fd7e3e739817611a5870b29cfe7356468b934d25',
+    frameworkSha256: '00bf30058195930313876a5ef1840fd0ce4741df16b559eda0413ca6d066ec48',
     chunks: Object.freeze({
-      sentrySdk: 'chunk-sentry-sdk-CX49MNl7.js',
-      eagerCommon: 'index.eager-common-rGW_2t4Y.js',
-      connectedApps: 'chunk-view-BZhHf36f.js',
-      connectedAppsEmpty: 'chunk-view-C2Tgre9F.js',
-      library: 'chunk-bot-store-files-library-D69l2OSw.js',
-      generalPane: 'chunk-general-pane-BYlQ0xzS.js',
-      computerView: 'chunk-view-XovHfDRc.js',
-      updateView: 'chunk-view-vZqeG1gy.js',
-      marketplaceModel: 'chunk-marketplace-browse-model-C2vE2WYs.js',
-      pluginDetail: 'chunk-plugin-detail-view-CV7-Z9ff.js',
-      eagerApp: 'index.eager-app-BrdVnhlw.js',
+      sentrySdk: 'chunk-sentry-sdk-C4NGxGf0.js',
+      eagerCommon: 'index.eager-common-DZW8WKOm.js',
+      eagerPlatform: 'index.eager-platform-CL6xatcQ.js',
+      connectedApps: 'chunk-view-DnhlEz7m.js',
+      connectedAppsEmpty: 'chunk-view-BK8be5mZ.js',
+      library: 'chunk-bot-store-files-library-fE7FqHqf.js',
+      generalPane: 'chunk-general-pane-CrTO1oVM.js',
+      accountSection: 'chunk-account-section-CkERqkse.js',
+      referencePhotos: 'chunk-reference-photos-section-CWOFPRoE.js',
+      settingsRow: 'chunk-settings-row-bTXpsrGj.js',
+      computerView: 'chunk-view-BDsCUzfX.js',
+      marketplaceModel: 'chunk-marketplace-browse-model-BmaMn4p0.js',
+      pluginDetail: 'chunk-plugin-detail-view-DvlQaFlr.js',
+      eagerApp: 'index.eager-app-CUWpadg2.js',
     }),
   }),
   'linux-x64': Object.freeze({
     target: 'linux-x64',
-    version: '1.3.0',
+    version: '1.11.1',
     architecture: 'x64',
     debArchitecture: 'amd64',
     label: 'Linux x64',
     recipesRelativeDir: 'linux/patchers/desktop/x64/recipes',
     cacheRelativeDir: 'linux/.cache',
     archive: Object.freeze({
-      url: 'https://downloads.cursor.com/grokbot/stable/bfb372966cec77c6ec2750957965f2a2268da17d/linux/x64/grok-bot_1.3.0_amd64.deb',
-      bytes: 117982212,
-      sha256: '87b046b6e4126c3eb466df59135b59c8efbb5f9f10e0de548f0d65ec8ac55528',
+      url: 'https://downloads.cursor.com/grokbot/stable/67ecf8bbbfe86f0920c3e9f52850c082312efed2/linux/x64/grok-bot_1.11.1_amd64.deb',
+      bytes: 120727012,
+      sha256: '006c9de2975afadd68fefec6a7a108a9304c50566786d327526f60639c8aaf83',
     }),
-    asarSha256: '9402c33f360945ecf12df664c5a035add0d0c5f7e386843d7c5866b2cf139485',
-    asarHeaderSha256: 'ec66ffb734359856d82ab0bb3138819565b28b34c9e74b66c81545145a892f58',
+    asarSha256: '3bdba267e4fe2c19531f0b6901a133d4efd3e1d3006382565818832811397c3b',
+    asarHeaderSha256: '650215648f65a9f845241d1a9f5635811ffdd4e4f9b1d50eec5b48f6eb5dec20',
     chunks: Object.freeze({
-      sentrySdk: 'chunk-sentry-sdk-Chwq3-ME.js',
-      eagerCommon: 'index.eager-common-rGW_2t4Y.js',
-      connectedApps: 'chunk-view-CVx0r4LU.js',
-      connectedAppsEmpty: 'chunk-view-C6R9HVP9.js',
-      library: 'chunk-bot-store-files-library-ZUkhSB2s.js',
-      generalPane: 'chunk-general-pane-DDHm5cE5.js',
-      computerView: 'chunk-view-BlOLYXAt.js',
-      updateView: 'chunk-view-C6r3bPYv.js',
-      marketplaceModel: 'chunk-marketplace-browse-model-CErNOYtN.js',
-      pluginDetail: 'chunk-plugin-detail-view-Q38AWWxL.js',
-      eagerApp: 'index.eager-app-CIV_rOgf.js',
+      sentrySdk: 'chunk-sentry-sdk-C4NGxGf0.js',
+      eagerCommon: 'index.eager-common-DZW8WKOm.js',
+      eagerPlatform: 'index.eager-platform-CL6xatcQ.js',
+      connectedApps: 'chunk-view-j9UrORmp.js',
+      connectedAppsEmpty: 'chunk-view-D2aYSxfz.js',
+      library: 'chunk-bot-store-files-library-B244JTay.js',
+      generalPane: 'chunk-general-pane-DXqsk4ek.js',
+      accountSection: 'chunk-account-section-CFq30wMn.js',
+      referencePhotos: 'chunk-reference-photos-section-LWToTVWd.js',
+      settingsRow: 'chunk-settings-row-CCWwbz_I.js',
+      computerView: 'chunk-view-ju-_zPBN.js',
+      marketplaceModel: 'chunk-marketplace-browse-model-CMizCKJn.js',
+      pluginDetail: 'chunk-plugin-detail-view-1tXfPZJY.js',
+      eagerApp: 'index.eager-app-T92gaXz1.js',
     }),
   }),
   'linux-arm64': Object.freeze({
     target: 'linux-arm64',
-    version: '1.3.0',
+    version: '1.11.1',
     architecture: 'arm64',
     debArchitecture: 'arm64',
     label: 'Linux arm64',
     recipesRelativeDir: 'linux/patchers/desktop/arm64/recipes',
     cacheRelativeDir: 'linux/.cache',
     archive: Object.freeze({
-      url: 'https://downloads.cursor.com/grokbot/stable/bfb372966cec77c6ec2750957965f2a2268da17d/linux/arm64/grok-bot_1.3.0_arm64.deb',
-      bytes: 114013936,
-      sha256: 'f9168a4a6182201a24977c18f42751cd964f8daf300289333c37c4f0baf40ed3',
+      url: 'https://downloads.cursor.com/grokbot/stable/67ecf8bbbfe86f0920c3e9f52850c082312efed2/linux/arm64/grok-bot_1.11.1_arm64.deb',
+      bytes: 116757348,
+      sha256: '12a474242bb3ff56cec3846a98f41d7c803e02b7d363cfc53fd204a224a133e1',
     }),
-    asarSha256: '1ff460cb559ba047f715990e1d29073d806f965e11c681a699a680e6af816cb6',
-    asarHeaderSha256: '9ef17f3fe3e8ec7454ce4757131df261012c7a3e1f35cbed259a1c90f0f4f01b',
+    asarSha256: '793789d97e1afe42ef6567605f5050d0e695e6e5cb15fec32c41f296ab14e047',
+    asarHeaderSha256: '3cbd0d488b217a37e685844eb074439430939776a22e64c65245f0565e0aa5d2',
     chunks: Object.freeze({
-      sentrySdk: 'chunk-sentry-sdk-BDHhjGY8.js',
-      eagerCommon: 'index.eager-common-rGW_2t4Y.js',
-      connectedApps: 'chunk-view-BELWKkQz.js',
-      connectedAppsEmpty: 'chunk-view-DaCGfQc5.js',
-      library: 'chunk-bot-store-files-library-DGqR0Q_x.js',
-      generalPane: 'chunk-general-pane-BArjKVys.js',
-      computerView: 'chunk-view-juNoUmx2.js',
-      updateView: 'chunk-view-lRMTtlEF.js',
-      marketplaceModel: 'chunk-marketplace-browse-model-F9CQJAcQ.js',
-      pluginDetail: 'chunk-plugin-detail-view-DgAUY13Q.js',
-      eagerApp: 'index.eager-app-DqvMmste.js',
+      sentrySdk: 'chunk-sentry-sdk-C4NGxGf0.js',
+      eagerCommon: 'index.eager-common-DZW8WKOm.js',
+      eagerPlatform: 'index.eager-platform-CL6xatcQ.js',
+      connectedApps: 'chunk-view-B3Tbjlde.js',
+      connectedAppsEmpty: 'chunk-view-BdblmqHr.js',
+      library: 'chunk-bot-store-files-library-Bsw9E0JQ.js',
+      generalPane: 'chunk-general-pane-Bnjh67um.js',
+      accountSection: 'chunk-account-section-Dl6c3FDx.js',
+      referencePhotos: 'chunk-reference-photos-section-RVj4av9H.js',
+      settingsRow: 'chunk-settings-row-X9XRDpam.js',
+      computerView: 'chunk-view-B9FlU65A.js',
+      marketplaceModel: 'chunk-marketplace-browse-model-BzskVJEe.js',
+      pluginDetail: 'chunk-plugin-detail-view-BVKKihqK.js',
+      eagerApp: 'index.eager-app-By5Y1Pql.js',
     }),
   }),
 });
@@ -168,13 +183,13 @@ export function targetMeta(target = 'windows') {
   return meta;
 }
 
-// The local-exec daemon of each official build this repository patches: 1.3.0 (spec targets)
-// and the retained 1.2.3 and 0.71.2 recipes (build-retained-local-exec.mjs). `tail` is the
-// daemon's own start-up, replaced by the extension and the exports the local client uses.
+// The local-exec daemon of each official build this repository patches: 1.11.1 (spec targets)
+// and the retained 1.7.0, 1.3.0, 1.2.3, and 0.71.2 recipes (build-retained-local-exec.mjs). `tail`
+// is the daemon's own start-up, replaced by the extension and the exports the local client uses.
 //
-// The official path resolver (1.3.0 j4, 1.2.3 f4, 0.71.2 X8) refuses every path outside the
-// local-exec workspace ("Path is outside the allowed local-exec root and was refused"). Read,
-// ls and download (CopyToBox) use rokbotLocalReadPath instead: anywhere on the computer except
+// The official path resolver (1.11.1 a5, 1.7.0 TS, 1.3.0 j4, 1.2.3 f4, 0.71.2 X8) refuses every path
+// outside the local-exec workspace ("Path is outside the allowed local-exec root and was refused").
+// Read, ls and download (CopyToBox) use rokbotLocalReadPath instead: anywhere on the computer except
 // a fixed deny list of credential stores (extensions/local-exec-transfer.js). Upload
 // (CopyFromBox) keeps the original resolver, with a refusal that names the workspace. Shell is
 // not affected: it only resolves a working directory. Every call site runs after
@@ -185,6 +200,22 @@ const refusals = (error, requested, root) => [
   [`throw new ${error}(\`Path resolves through a symlink to outside the allowed local-exec root and was refused: \${${requested}}\`)`, `throw new ${error}(rokbotLocalWriteRefusal(${requested},${root},!0))`],
 ];
 export const LOCAL_EXEC_DAEMON = Object.freeze({
+  '1.11.1': Object.freeze({
+    reads: readSide('a5', ['let g=await a5({root:r,path:h.path});h.path=g;', '(h.path=await a5({root:r,path:h.path}),await d.execute(p,h))',
+      'async download(e,t){let n=await a5({root:this.root,path:t})']),
+    refusals: refusals('cb', 't', 'e'),
+    tail: ['sCr().catch(r=>{let e=r instanceof Error?r:new Error(String(r));process.stderr.write(`[sand-local-exec-daemon] fatal:',
+      'finally(()=>process.exit(1))});'],
+    exports: 'module.exports={Provider:rokbotEnhanceLocalExecProvider(Xb),ComputerUse:Eb,findComputerHelper:Vu,decideLocalUse:Ase,isLocalUseBlocked:oNe,retireApproval:rNe,parseApproval:ITt};',
+  }),
+  '1.7.0': Object.freeze({
+    reads: readSide('TS', ['let g=await TS({root:r,path:h.path});h.path=g;', '(h.path=await TS({root:r,path:h.path}),await d.execute(p,h))',
+      'async download(e,t){let n=await TS({root:this.root,path:t})']),
+    refusals: refusals('lA', 't', 'e'),
+    tail: ['Xrr().catch(r=>{let e=r instanceof Error?r:new Error(String(r));process.stderr.write(`[sand-local-exec-daemon] fatal:',
+      'finally(()=>process.exit(1))});'],
+    exports: 'module.exports={Provider:rokbotEnhanceLocalExecProvider(TA),ComputerUse:AA,findComputerHelper:Hc,decideLocalUse:IX,isLocalUseBlocked:ixe,retireApproval:sxe,parseApproval:Jmt};',
+  }),
   '1.3.0': Object.freeze({
     reads: readSide('j4', ['let g=await j4({root:r,path:h.path});h.path=g;', '(h.path=await j4({root:r,path:h.path}),await d.execute(p,h))',
       'async download(e,t){let n=await j4({root:this.root,path:t})']),
@@ -225,6 +256,15 @@ export function localExecDaemonEntry(version) {
 
 export function specForTarget(target = 'windows') {
   const { chunks } = targetMeta(target);
+  const relyingParty = target === 'mac' ? 'y6' : 'yY';
+  const coordinatorEntry = {
+    path: 'dist/node-agent-coordinator/local-browser.cjs', source: 'dist/node-agent-coordinator/main.cjs',
+    edits: [
+      { cutFrom: 'Cje().catch(r=>{process.stderr.write(`node-agent-coordinator: composition failure:',
+        text: `\nmodule.exports={passkeyProvider:i_e,signer:OQ,findSigner:PQ,relyingParty:${relyingParty},interval:Ci,reconnect:Ije,deadline:dt,watchdog:Lo,delivery:sr,expiry:Xa};\n` },
+    ],
+  };
+
   return [
     // The local client (mac/clients/desktop) reuses a few original main-process modules. Each
     // copy stops before the original entry point runs and exports what the client needs.
@@ -232,225 +272,263 @@ export function specForTarget(target = 'windows') {
       path: 'dist/electron-main/local-browser.cjs', source: 'dist/electron-main/main-app.cjs',
       edits: [
         { prepend: 'require("./local-shared.cjs");\n' },
-        { cutFrom: 'var Wxt=y(Dy()),jxt=y(uxt()),be=(0,$xt.readMainCoreHandoff)();',
-          text: '\nmodule.exports={requestPasskey:WKe,requestPin:VKe,updatePasskey:Mnn,finishPasskey:Dnn};\n' },
+        { cutFrom: 'var cnn=A(Otn()),Me=(0,ann.readMainCoreHandoff)();',
+          text: '\nmodule.exports={requestPasskey:imt,requestPin:amt,updatePasskey:A6n,finishPasskey:k6n};\n' },
       ],
     },
     {
       path: 'dist/electron-main/local-shared.cjs', source: 'dist/electron-main/main-core.cjs',
       edits: [
-        { cutFrom: 'p8({killSwitch:process.env.CURSOR_DISABLE_HALF_OPEN_ASYNC_ITERATOR_FIX});var BZ=eke(),CYe=S8({scope:"sand-desktop"});',
-          text: '\nmodule.exports={activateLocale:BA};\n' },
+        { cutFrom: 'AZ({killSwitch:process.env.CURSOR_DISABLE_HALF_OPEN_ASYNC_ITERATOR_FIX});var c3=NIe(),Q1e=IZ({scope:"sand-desktop"});',
+          text: '\nmodule.exports={activateLocale:Np};\n' },
       ],
     },
     localExecDaemonEntry(targetMeta(target).version),
-    {
-      path: 'dist/node-agent-coordinator/local-browser.cjs', source: 'dist/node-agent-coordinator/main.cjs',
-      edits: [
-        { cutFrom: 'mbe().catch(n=>{process.stderr.write(`node-agent-coordinator: composition failure:',
-          text: '\nmodule.exports={passkeyProvider:cW,signer:g5,findSigner:f5,relyingParty:pW,interval:Ds,reconnect:pbe,deadline:at,watchdog:oo,delivery:Kt,expiry:Vi};\n' },
-      ],
-    },
+    coordinatorEntry,
 
     { path: asset('grok-local-i18n.js'), source: null, edits: [{ append: extension('grok-local-i18n.js') }] },
     { path: asset('rok-usage-format.js'), source: null, edits: [{ append: usageFormat() }] },
     { path: asset('rok-usage-charts.js'), source: null, edits: [{ append: usageCharts() }] },
     { path: asset('rok-usage-dashboard.js'), source: null, edits: [{ append: usageDashboard() }] },
 
-    // No crash reports leave the local client.
+    // No crash reports leave the local client; realtime voice calls go to the Host relay
+    // (host/server/voice-session.mjs) and play through a native-rate AudioContext.
     edit(chunks.sentrySdk, [
       { replaceAll: 'const noop=()=>{};export function initSandSentrySdk(){return{captureException:noop,captureMessage:noop,setTag:noop,withScope:noop}}' },
     ]),
     edit(chunks.eagerCommon, [
-      { insertBefore: 'if(Rt(e[0])){if(Nt.size===0)It({kind:`exception`,args:e})', text: 'return;' },
-      { insertBefore: 'if(Nt.size===0)It({kind:`message`,args:e})', text: 'return;' },
+      { insertBefore: 'if(!xE(e[0]))return;let t=gE();t.length===0&&yE({kind:`exception`,args:e})', text: 'return;' },
+      { insertBefore: 'let t=gE();t.length===0&&yE({kind:`message`,args:e})', text: 'return;' },
+      { replace: 've=async(t,n)=>{t.runBy!==`xai`&&await e.source.setVoiceCallPresence({id:t.agentId,callId:t.callId,isOnTheLine:n,acceptsOverheard:t.acceptsOverheard})}',
+        text: 've=async(t,n)=>Promise.resolve()' },
+      { insertAfter: 'Pe=async(t,n,r,i,a)=>{if(!V.canHangUp(t.phase))return;', text: 'n===`hung-up`&&t.session?.localVoiceEndCall?.();' },
+      { replace: 'w=e=>!e.didConnect||e.runBy===`xai`?null:(e.journalLine??=', text: 'w=e=>!0?null:(e.journalLine??=' },
+      { insertBefore: 'let n=y();if(n===null||n.phase===`ending`||n.runBy===`xai`||n.agentId!==t.agentId||n.callId!==t.callId', text: 'return;' },
+      { insertBefore: 'let i=y();if(i===null||!V.isCallerOnTheLine(i.phase)||i.runBy===`xai`||i.agentId!==t||n!==i.thread.sessionId)return;Ie(i,r);', text: 'return;' },
+      // Turning realtime voice off in Settings ends the current call.
+      { insertAfter: 'Be=e.transcript.observeEntriesFeed({onAppended:Re,onBaseline:ze,onFetched:({agentId:e,sessionId:t,read:n})=>ze({agentId:e,sessionId:t,entries:n})})',
+        text: ',grokVoicePreferenceRelease=window.localBot.onVoicePreferenceChanged(enabled=>{enabled||void de()})' },
+      { replace: 'dispose(){Be();', text: 'dispose(){grokVoicePreferenceRelease(),Be();' },
+      // The local client mints a short-lived ticket for this Host; only that address is dialable.
+      { replace: 'let i=await t.ports.mintVoiceCallCredential(e);',
+        text: 'let i=await window.localBot.mintVoiceCredential(this.dial.agentId);grokVoiceEndpoint=i.ok?i.credential.websocketUrl:null;' },
+      { replace: 'function P9(e,t){return{session:async n=>e.voiceCallHarnessSession({dial:t,args:{...n,agentId:mC(n.agentId)}}),callTool:async n=>e.voiceCallHarnessTool({dial:t,invocation:{...n,agentId:mC(n.agentId)}})}}',
+        text: 'function P9(e,t){return{session:async()=>({instructions:``,tools:[],hasOverheard:!1,greeting:{direction:``,withLandedWork:``}}),callTool:async()=>{throw Error(`Voice tools are managed by the Host`)}}}' },
+      { replace: ',n7=class e{static DIALABLE_ORIGIN=`wss://api.x.ai/`;static isDialableURL(t){return t.startsWith(e.DIALABLE_ORIGIN)}',
+        text: ';let grokVoiceEndpoint=null;var n7=class e{static isDialableURL(t){return typeof t==`string`&&t===grokVoiceEndpoint}' },
+      // Play speech directly to native hardware-rate AudioContext.destination (Chromium wide AEC
+      // handles echo cancellation without a 24 kHz MediaStreamAudioDestination -> AudioElement hop),
+      // and notify the Host on playback.done & session.close.
+      { replace: 'let s=r.createMediaStreamDestination(),c=new e(r,a,o,s,t);return c.hold(n,i),',
+        text: 'let p=new AudioContext,s=p.createMediaStreamDestination(),c=new e(r,a,o,s,t);return c.playContext=p,c.hold(n,i),' },
+      { replace: 'schedule(e,t){if(e.length===0)return null;let n=this.context.createBuffer(1,e.length,d9);n.copyToChannel(e,0);let r=this.context.createBufferSource();r.buffer=n,r.connect(this.context.destination),r.connect(this.speakerTap);let i=Math.max(this.context.currentTime,this.playbackCursor);return r.start(i),this.scheduledSpeech.add(r),this.playbackCursor=i+n.duration,t!==void 0&&t.itemId!==null&&this.items.schedule(r,{itemId:t.itemId,startsAt:i,endsAt:this.playbackCursor}),r.onended=()=>{this.scheduledSpeech.delete(r),this.items.rendered(r),t?.onRendered?.(),this.scheduledSpeech.size>0||(this.speakingSpans.clear(),this.speechEnded())},{startsAt:i,endsAt:this.playbackCursor}}',
+        text: 'schedule(e,t){if(e.length===0)return null;let p=this.playContext??this.context;p.state===`suspended`&&void p.resume().catch(()=>{});let n=p.createBuffer(1,e.length,d9);n.copyToChannel(e,0);let r=p.createBufferSource();r.buffer=n,r.connect(p.destination),r.connect(this.speakerTap);let c=p.currentTime,i=this.playbackCursor>c?this.playbackCursor:c+.05;return r.start(i),this.scheduledSpeech.add(r),this.playbackCursor=i+n.duration,t!==void 0&&t.itemId!==null&&this.items.schedule(r,{itemId:t.itemId,startsAt:i,endsAt:this.playbackCursor}),r.onended=()=>{r.disconnect(),this.scheduledSpeech.delete(r),this.items.rendered(r),t?.onRendered?.(),this.scheduledSpeech.size>0||(this.speakingSpans.clear(),this.speechEnded())},{startsAt:i,endsAt:this.playbackCursor}}' },
+      { replace: 'unheardSpeech(){let e=this.context.currentTime,t=[];',
+        text: 'unheardSpeech(){let e=(this.playContext??this.context).currentTime,t=[];' },
+      { replace: 'this.captureSink.disconnect(),this.speakerTap.disconnect(),',
+        text: 'this.captureSink.disconnect(),this.speakerTap.disconnect(),this.playContext?.close(),' },
+      { replace: 'responseHeard=[];socket;router;responses;', text: 'responseHeard=[];localVoiceHeard=new Set;localVoiceGeneration=0;socket;router;responses;' },
+      { replace: 'onCallerInterrupted:()=>{this.cancelUserFirstOpen(),', text: 'onCallerInterrupted:()=>{this.localVoiceGeneration++,this.localVoiceHeard.clear(),this.cancelUserFirstOpen(),' },
+      { replace: 'onAssistantResponseEnded:e=>{this.openResponseId=void 0,this.sendTruncations(',
+        text: 'onAssistantResponseEnded:e=>{this.openResponseId=void 0,e||void this.localVoicePlaybackDone(),this.sendTruncations(' },
+      { replace: 't.speak(e,this.responses.speaksForNudgeId,n),this.args.handlers.onAudioReceived?.()',
+        text: 't.speak(e,this.responses.speaksForNudgeId,n),e.itemId!==null&&this.localVoiceHeard.add(e.itemId),this.args.handlers.onAudioReceived?.()' },
+      { insertAfter: 'thisResponseHasBeenHeard(){for(let e of this.responseHeard.splice(0))e()}',
+        text: 'async localVoicePlaybackDone(){let items=[...this.localVoiceHeard],generation=this.localVoiceGeneration,audio=this.audio;if(audio===null||items.length===0)return;try{await audio.whenScheduledSpeechEnds()}catch{return}if(this.phase.kind!==`live`||generation!==this.localVoiceGeneration||this.router.callerIsSpeaking||this.socketSilentlyDiscardsFrames())return;for(let item_id of items)this.socket.send(JSON.stringify({type:`response.playback.done`,item_id}));this.localVoiceHeard.clear()}localVoiceEndCall(){this.socketSilentlyDiscardsFrames()||this.socket.send(JSON.stringify({type:`session.close`}))}' },
+      { replace: 't.kind===`event`&&(t.event.type===`response.created`&&(this.openResponseId=t.event.responseId),this.router.route(t.event),',
+        text: 't.kind===`event`&&((t.event.type===`response.created`||t.event.type===`response.cancelled`)&&(this.localVoiceGeneration++,this.localVoiceHeard.clear()),t.event.type===`response.created`&&(this.openResponseId=t.event.responseId),this.router.route(t.event),' },
+      { replace: 'openAfterUserFirstGrace(){let e=this.pendingConnectGreeting;e!==null&&(this.pendingConnectGreeting=null,this.responses.greet({...e,instructions:e.instructions===null?null:bg.greetingIn({direction:e.instructions,spokenLanguage:this.greetingLanguage})}))}',
+        text: 'openAfterUserFirstGrace(){this.cancelUserFirstOpen()}' },
+      { replace: 'resumption:{enabled:!0}', text: 'resumption:{enabled:!1}' },
+    ]),
+    edit(chunks.eagerPlatform, [
+      // No Sentry boot loader.
+      { insertAfter: 'function YAt(e,t,n=JAt){', text: 'return{load:async()=>{},setTag:()=>{}};' },
+      // Multi-select batch image download hooks (store registered by eagerApp's batch-image-download.js).
+      { replace: 'resolveMedia:(n,r)=>e.desktop.resolveAttachmentMedia(t(n),r)',
+        text: 'resolveMedia:(n,r)=>(globalThis.__rokTrackResolvedMedia??((_,p)=>p))(t(n),e.desktop.resolveAttachmentMedia(t(n),r))' },
+      { replace: 'await e.desktop.setViewingAgent({agentId:r,',
+        text: 'globalThis.__rokSetActiveAgentId?.(r),await e.desktop.setViewingAgent({agentId:r,' },
+      // Generated list-arrangement groups are synthetic sidebar sections.
+      { replace: 'isSynthetic:e.id===JE,', text: 'isSynthetic:e.id===JE||String(e.id||``).startsWith(`rokbot:`),' },
+      // Bot library limits: 20 MiB per file, 100 files and 100 MiB per Bot.
+      { replace: 'var aMn=26214400,oMn=1073741824;', text: 'var aMn=20971520,oMn=104857600;' },
+      { replace: 'e.sizeBytes>26214400?{kind:`too-large`}:t.fileCount>=200?{kind:`too-many-files`}:t.totalBytes+e.sizeBytes>1073741824?',
+        text: 'e.sizeBytes>20971520?{kind:`too-large`}:t.fileCount>=100?{kind:`too-many-files`}:t.totalBytes+e.sizeBytes>104857600?' },
+      // Bot avatar style: RokBot dynamic styles by default, with user-selectable style including official.
+      { replace: 'function PB(e){PB.d=1348371184;',
+        text: 'function PB(e){return RokUseAvatarStyle()===`official`?(0,Y.jsx)(PB_orig,e):(0,Y.jsx)(RokGrokBotMark,e)}function PB_orig(e){PB_orig.d=1348371184;' },
+      { replace: 'function FB(e){FB.d=210169673;',
+        text: 'function FB(e){return RokUseAvatarStyle()===`official`?(0,Y.jsx)(FB_orig,e):(0,Y.jsx)(RokGrokBotMarkMirror,e)}function FB_orig(e){FB_orig.d=210169673;' },
+      // Canonical RokBot settings deep-link anchors & usage tab remapping.
+      { replace: '[`usage`,`usage`],', text: '[`usage`,`general`],' },
+      { replace: '[`usage-and-billing`,`usage`],', text: '[`usage-and-billing`,`general`],' },
+      { replace: '...Dg.map(e=>[e,`usage`]),[`manage-plan`,`usage`],[`personal-usage`,`usage`],[`usage-breakdown`,`usage`],',
+        text: '...Dg.map(e=>[e,`general`]),[`manage-plan`,`usage`],[`personal-usage`,`general`],[`usage-breakdown`,`general`],' },
+      { replace: '[`import-memory`,`general`],[`selfie`,`general`],[`texting-link-phone`,`general`],[`texting-number`,`general`]]',
+        text: '[`import-memory`,`general`],[`selfie`,`general`],[`texting-link-phone`,`general`],[`texting-number`,`general`],[`input-suggestions`,`general`],[`proactive-interaction`,`general`],[`migrate`,`general`],[`about`,`updates`],[`avatar-style`,`general`],[`list-arrangement`,`general`],[`voice`,`general`],[`connection`,`general`],[`remote-desktop`,`computer`],[`rokbot-updates`,`updates`],[`rokbot-about`,`updates`]]' },
+      { append: extension('avatar-style.js') },
     ]),
 
     // Connected apps: only apps the Host can serve, a local empty state and the Host's share link.
     edit(chunks.connectedApps, [
-      { replace: 'c=r?n.filter(sl):n;', text: 'c=n.filter(sl);' },
-      { replace: 'onSelect:()=>y(xn(D)),children:N', text: 'onSelect:()=>y(r.shareUrl),children:N' },
+      { replace: 'l=i?n.filter(Bl):n,', text: 'l=n.filter(Bl),' },
+      { replace: 'onSelect:()=>S(Pr(I)),children:ne', text: 'onSelect:()=>S(i.shareUrl),children:ne' },
+      // #247: `.command` occurs once here; `?.` leaves the descriptor's command and failure slot
+      // undefined, the "nothing to offer, nothing failed" state the page renders for `ready`.
+      { replace: '.command', text: '?.command' },
     ]),
     edit(chunks.connectedAppsEmpty, [
       { prepend: I18N },
-      { replace: 'i=r({id:`kxskKD`})', text: 'i=grokText(`暂无连接应用`,`No connected apps`)' },
+      { replace: 'o=i({id:`kxskKD`})', text: 'o=grokText(`暂无连接应用`,`No connected apps`)' },
     ]),
 
     // Bot library: the Host accepts 20 MiB per file, 100 files and 100 MiB per Bot. Host Bots
     // keep one shared library and no per-user store; files can be picked as well as dropped.
     edit(chunks.library, [
-      { prepend: `${I18N}import { eO as GrokButton } from './${chunks.eagerApp}';\n` },
-      { replace: 'oe=26214400,k=1073741824', text: 'oe=20971520,k=104857600' },
-      { replace: 'e.sizeBytes>26214400?{kind:`too-large`}:t.fileCount>=200?{kind:`too-many-files`}:t.totalBytes+e.sizeBytes>1073741824?',
-        text: 'e.sizeBytes>20971520?{kind:`too-large`}:t.fileCount>=100?{kind:`too-many-files`}:t.totalBytes+e.sizeBytes>104857600?' },
+      { prepend: `${I18N}import { Gy as GrokButton } from './${chunks.eagerPlatform}';\n` },
       { replace: 'values:{limit:200,names:t}', text: 'values:{limit:100,names:t}' },
-      { replace: 'let he;return t[57]!==J||t[58]!==$?(he=(0,V.jsxs)(V.Fragment,{children:[J,$]}),t[57]=J,t[58]=$,t[59]=he):he=t[59],he}',
-        text: 'return(0,V.jsxs)(V.Fragment,{children:[k?(0,V.jsx)(GrokLibraryUpload,{upload:N,disabled:P}):null,$]})}' },
+      { replace: 'let me;return t[55]!==q||t[56]!==$?(me=(0,B.jsxs)(B.Fragment,{children:[q,$]}),t[55]=q,t[56]=$,t[57]=me):me=t[57],me}',
+        text: 'return(0,B.jsxs)(B.Fragment,{children:[k?(0,B.jsx)(GrokLibraryUpload,{upload:N,disabled:P}):null,$]})}' },
       { append: extension('library.js') },
     ]),
 
-    // Settings > General: the account card shows this Host and opens the connection dialog;
+    // Settings > General account card: split into chunk-account-section in 1.11.1.
+    edit(chunks.accountSection, [
+      { prepend: `${I18N}import { _g as RokAccountToggle } from './${chunks.eagerPlatform}';\n` },
+      { replace: '(X=(0,$.jsx)(`span`,{className:Y,children:U}),',
+        text: '(X=typeof U==`string`?(0,$.jsx)(GrokAccountName,{className:Y,name:U,onCommit:name=>i.updateName(name)}):(0,$.jsx)(`span`,{className:Y,children:U}),' },
+      { replace: '(oe=(0,$.jsx)(`span`,{className:ae,children:D}),',
+        text: '(oe=(0,$.jsx)(`span`,{className:ae,children:(0,$.jsx)(GrokAccountHost,{})}),' },
+      { replace: '(ue=R?(0,$.jsx)(l,{disabled:S,onClick:g?()=>void i.cancelLoginFlight():()=>void d(),size:`md`,variant:`secondary`,children:g?(0,$.jsx)(n,{id:`dEgA5A`}):(0,$.jsx)(n,{id:`MPPZ54`})}):null,',
+        text: '(ue=(0,$.jsx)(GrokHostConnection,{}),' },
+      { append: extension('account-section.js') },
+    ]),
+
+    // Settings > General & Updates (merged into chunk-general-pane in 1.11.1):
     // model configuration & realtime voice are local settings; the Host's token usage per model;
-    // no security key proxy (drop w=ba, keep T=bo).
+    // no security key proxy (drop A=ft, keep O=un); RokBot 1.11.1 local version card.
     edit(chunks.generalPane, [
       { prepend: I18N },
       { prepend: USAGE_FORMAT },
-      { replace: '(H=(0,$.jsx)(`span`,{className:V,children:z}),',
-        text: '(H=typeof z==`string`?(0,$.jsx)(GrokAccountName,{className:V,name:z,onCommit:name=>n.updateName(name)}):(0,$.jsx)(`span`,{className:V,children:z}),' },
-      { replace: '(oe=(0,$.jsx)(`span`,{className:U,children:A}),', text: '(oe=(0,$.jsx)(`span`,{className:U,children:(0,$.jsx)(GrokAccountHost,{})}),' },
-      { replace: '(G=D?(0,$.jsx)(K,{disabled:P,onClick:c?()=>void n.cancelLoginFlight():()=>void s(),size:`md`,style:vr.actionWeakBorder,variant:`secondary`,children:c?(0,$.jsx)(Y,{id:`dEgA5A`}):(0,$.jsx)(Y,{id:`MPPZ54`})}):null,',
-        text: '(G=(0,$.jsx)(GrokHostConnection,{}),' },
-      // Notification sounds are a development-only section upstream; show it without DEV markers.
-      { replace: ':(n=t?(0,$.jsx)($i,{}):null,', text: ':(n=(0,$.jsx)($i,{}),' },
-      { replace: '(f=(0,$.jsx)(Mt,{children:d}),', text: '(f=d,' },
-      { replace: 'label:x(n({id:`EJ5f2m`}))', text: 'label:n({id:`EJ5f2m`})' },
-      { replace: '"aria-label":x(n({id:`FK/hQQ`}))', text: '"aria-label":n({id:`FK/hQQ`})' },
-      // Auto-review: a short description, and no team-rule hints.
-      { replace: '(g=a(l==null?{id:`De8ppO`}:{id:`QqKsGg`}),', text: '(g=l==null?grokText(`运行操作前检查，需要时询问。`,`Review actions and ask when needed.`):a({id:`QqKsGg`}),' },
-      { replace: '(0,$.jsx)(Kn,{children:(0,$.jsx)(Y,{id:`NFRGrQ`})})', text: 'null' },
-      { replace: '(0,$.jsx)(b,{as:`span`,color:`tertiary`,level:`sm`,children:h})]}):null', text: 'null]}):null' },
-      { replace: 'children:[l,f,p,m,x,S,h,g,_,v,y,b,C,w,T,E,D]',
-        text: 'children:[l,f,(0,$.jsx)(RokAvatarStyleSettings,{}),(0,$.jsx)(RokListArrangementSettings,{}),(0,$.jsx)(RokModelSettings,{}),(0,$.jsx)(RokUsageSettings,{}),(0,$.jsx)(GrokRealtimeVoiceSettings,{}),p,m,x,S,h,g,_,v,y,b,C,T,E,D]' },
+      // Notification sounds are gated upstream; show them unconditionally without DEV badges.
+      { replace: 'return e[0]===t?n=e[1]:(n=t?(0,Q.jsx)(Jt,{}):null,e[0]=t,e[1]=n),n}', text: 'return(0,Q.jsx)(Jt,{})}' },
+      { replace: '(_=(0,Q.jsx)(A,{children:g}),', text: '(_=g,' },
+      { replace: 'label:G(n({id:`EJ5f2m`}))', text: 'label:n({id:`EJ5f2m`})' },
+      { replace: '"aria-label":G(n({id:`FK/hQQ`}))', text: '"aria-label":n({id:`FK/hQQ`})' },
+      { replace: 'children:[f,h,g,_,w,v,b,x,S,C,n,T,E,D,O,k,A,j]',
+        text: 'children:[f,h,(0,Q.jsx)(RokAvatarStyleSettings,{}),(0,Q.jsx)(RokListArrangementSettings,{}),(0,Q.jsx)(RokModelSettings,{}),(0,Q.jsx)(RokUsageSettings,{}),(0,Q.jsx)(GrokRealtimeVoiceSettings,{}),g,_,w,v,b,x,S,C,n,T,E,D,O,k,j]' },
+      { replace: '(t=(0,Q.jsx)(J,{anchorId:`grok-bot-updates`,children:(0,Q.jsx)(dr,{})}),',
+        text: '(t=(0,Q.jsx)(J,{anchorId:`grok-bot-updates`,children:(0,Q.jsx)(GrokLocalVersion,{})}),' },
+      { replace: '(h=(0,Q.jsx)(dr,{trackPlacement:`last`}),',
+        text: '(h=(0,Q.jsx)(GrokLocalVersion,{}),' },
       { append: extension('general-pane.js') },
+      { append: extension('update-view.js') },
+    ]),
+
+    // Auto-review description & team-rule hints: split into chunk-reference-photos-section in 1.11.1.
+    edit(chunks.referencePhotos, [
+      { prepend: I18N },
+      { replace: '(g=a({id:`De8ppO`}),',
+        text: '(g=grokText(`运行操作前检查，需要时询问。`,`Review actions and ask when needed.`),' },
+      { replace: '(0,$.jsx)(Te,{children:(0,$.jsx)(Z,{id:`NFRGrQ`})})', text: 'null' },
+      { replace: '(0,$.jsx)(R,{as:`span`,color:`tertiary`,level:`sm`,children:h})]}):null', text: 'null]}):null' },
     ]),
 
     // Settings > Computer: the Host manages the Bot's computer; this computer's access stays.
     edit(chunks.computerView, [
-      { prepend: I18N },
-      { replace: '(0,Q.jsxs)(`div`,{...n,children:[i,a,o,s]})', text: '(0,Q.jsxs)(`div`,{...n,children:[(0,Q.jsx)(GrokRemoteDesktop,{}),i,a,o]})' },
+      { prepend: `${I18N}import { a as RokRemoteRow } from './${chunks.settingsRow}';\nimport { Gy as RokRemoteButton, mb as RokRemoteTypeStyles } from './${chunks.eagerPlatform}';\n` },
+      { replace: '(0,h.jsxs)(`div`,{...n,children:[p,_,v,y]})',
+        text: '(0,h.jsxs)(`div`,{...n,children:[(0,h.jsx)(GrokRemoteDesktop,{}),p,_,v]})' },
       { append: extension('computer-view.js') },
-    ]),
-
-    // Settings > Updates: RokBot 1.3.0 local version card (hooked by update-config.mjs & renderer-patches.mjs).
-    edit(chunks.updateView, [
-      { prepend: I18N },
-      { replace: '(t=(0,x.jsx)(_,{children:(0,x.jsx)(T,{})}),', text: '(t=(0,x.jsx)(_,{children:(0,x.jsx)(GrokLocalVersion,{})}),' },
-      { append: extension('update-view.js') },
     ]),
 
     // Marketplace: apps the Host provides form their own category without public links.
     edit(chunks.marketplaceModel, [
-      { replace: 'var u=[`credentials`,', text: 'var u=[`host`,`credentials`,' },
-      { replace: 'd={LOGIN_AND_CREDENTIAL_MANAGEMENT:`credentials`,', text: 'd={HOST:`host`,LOGIN_AND_CREDENTIAL_MANAGEMENT:`credentials`,' },
-      { replace: 'var T={credentials:{id:`D1dENt`},', text: 'var T={host:{id:`Host`,message:`Host`},credentials:{id:`D1dENt`},' },
+      { replace: 'var m={credentials:{id:`D1dENt`},', text: 'var m={host:{id:`Host`,message:`Host`},credentials:{id:`D1dENt`},' },
     ]),
     edit(chunks.pluginDetail, [
-      { replace: 'function Vt(e,t){if(e.marketplace?.ownership===`user`)return null;',
-        text: 'function Vt(e,t){if(e.category===`Host`)return null;if(e.marketplace?.ownership===`user`)return null;' },
+      { replace: 'function Jt(e,t){if(e.marketplace?.ownership===`user`)return null;',
+        text: 'function Jt(e,t){if(e.category===`Host`)return null;if(e.marketplace?.ownership===`user`)return null;' },
     ]),
 
     edit(chunks.eagerApp, [
       { prepend: I18N },
-      { replace: 'let f;e[5]===Symbol.for(`react.memo_cache_sentinel`)?(f=(0,Z.jsx)(bXr,{}),e[5]=f):f=e[5];',
-        text: 'let f=(0,Z.jsxs)(Z.Fragment,{children:[(0,Z.jsx)(bXr,{}),(0,Z.jsx)(RokNeedsModelBanner,{}),(0,Z.jsx)(RokModelConfigHost,{}),(0,Z.jsx)(RokBatchImageHost,{}),(0,Z.jsx)(RokCanvasStageHost,{})]});' },
-      // Canvases (extensions/canvas.js): a RokBot canvas link (`/canvas/app/<id>`) is an ordinary
-      // link to the link classifier, and the link component draws it as a canvas card that opens
+      { replace: 'function s1n(){s1n.d=2141;',
+        text: 'function s1n(){return(0,$.jsxs)($.Fragment,{children:[(0,$.jsx)(s1n_orig,{}),(0,$.jsx)(RokNeedsModelBanner,{}),(0,$.jsx)(RokModelConfigHost,{}),(0,$.jsx)(RokBatchImageHost,{}),(0,$.jsx)(RokCanvasStageHost,{})]})}function s1n_orig(){s1n_orig.d=2141;' },
+      // Canvases (extensions/canvas.js): a RokBot canvas link (`/canvas/app/<id>`) is not classified
+      // as a built-in canvas/doc locator, and the link component draws it as a canvas card that opens
       // the canvas inside the app; Bot details list the Bot's canvases after its routines.
-      { insertAfter: 'function H6n(e,t){', text: 'if(rokCanvasLinkId(e)!=null)return{kind:`external`};' },
-      { replace: 'function CZ(e){CZ.d=1477;', text: 'function CZ(e){return rokCanvasLinkId(e.href)!=null?(0,Z.jsx)(RokCanvasLinkCard,e):(0,Z.jsx)(CZ_orig,e)}function CZ_orig(e){CZ_orig.d=1477;' },
-      { replace: '(ge=(0,Z.jsxs)(`div`,{...ue,children:[de,fe,pe,me,he]})', text: '(ge=(0,Z.jsxs)(`div`,{...ue,children:[de,fe,pe,me,(0,Z.jsx)(RokBotCanvasSection,{agentId:n,headingId:`${y}-canvases`}),he]})' },
-      // Multi-select batch image download: track resolved images per conversation; the entry sits in the
-      // chat header (only while the conversation has images) and in the Media Viewer.
-      { replace: 'resolveMedia:(n,r)=>e.desktop.resolveAttachmentMedia({...n,...t?{inRoom:t}:{},viewSlot:e.accountSlot},r)',
-        text: 'resolveMedia:(n,r)=>rokTrackResolvedMedia(n,e.desktop.resolveAttachmentMedia({...n,...t?{inRoom:t}:{},viewSlot:e.accountSlot},r))' },
-      { replace: 'await e.desktop.setViewingAgent({agentId:r,',
-        text: 'rokSetActiveAgentId(r),await e.desktop.setViewingAgent({agentId:r,' },
-      { replace: '(0,BS.createPortal)((0,Z.jsxs)(Z.Fragment,{children:[Ht,Bt]}),g.actionsSlot)',
-        text: '(0,BS.createPortal)((0,Z.jsxs)(Z.Fragment,{children:[Ht,(0,Z.jsx)(RokMediaViewerBatchButton,{sources:n,captions:r,embedded:!0}),Bt]}),g.actionsSlot)' },
-      { replace: 'children:[Bt,(0,Z.jsx)(IC,{"aria-label":p({id:`bpMYYF`}),className:`sand-media-viewer__close`',
-        text: 'children:[(0,Z.jsx)(RokMediaViewerBatchButton,{sources:n,captions:r,embedded:!1}),Bt,(0,Z.jsx)(IC,{"aria-label":p({id:`bpMYYF`}),className:`sand-media-viewer__close`' },
-      { replace: 'children:[m==null?null:(0,Z.jsx)(l3n,{...m}),(0,Z.jsx)(G2,{agentId:n.id}),',
-        text: 'children:[m==null?null:(0,Z.jsx)(l3n,{...m}),(0,Z.jsx)(G2,{agentId:n.id}),(0,Z.jsx)(RokChatHeaderBatchButton,{agentId:n.id}),' },
-      { replace: 'VU={FEATURED:{id:`FkMol5`},', text: 'VU={HOST:{id:`Host`,message:`Host`},FEATURED:{id:`FkMol5`},' },
+      { insertAfter: 'function xct(e,t){', text: 'if(rokCanvasLinkId(e)!=null)return null;' },
+      { replace: 'function aU(e){aU.d=4159024983;', text: 'function aU(e){return rokCanvasLinkId(e.href)!=null?(0,$.jsx)(RokCanvasLinkCard,e):(0,$.jsx)(aU_orig,e)}function aU_orig(e){aU_orig.d=4159024983;' },
+      { replace: 'isFeedHeld:W,upcoming:A?.upcoming}),', text: 'isFeedHeld:W,upcoming:A?.upcoming}),(0,$.jsx)(RokBotCanvasSection,{agentId:n.id,headingId:`${Ln}-canvases`}),' },
+      // Multi-select batch image download: the entry sits in the chat header (only while the
+      // conversation has images) and in the Media Viewer.
+      { replace: '(0,yh.createPortal)((0,$.jsxs)(ja,{appearance:m.headerAppearance,children:[$t,Zt]}),m.actionsSlot)',
+        text: '(0,yh.createPortal)((0,$.jsxs)(ja,{appearance:m.headerAppearance,children:[$t,(0,$.jsx)(RokMediaViewerBatchButton,{sources:n,captions:r,embedded:!0}),Zt]}),m.actionsSlot)' },
+      { replace: 'stageClass:rt.mediaViewer,stageStyle:YW.stage,topBarActions:Zt,children:Mn})',
+        text: 'stageClass:rt.mediaViewer,stageStyle:YW.stage,topBarActions:(0,$.jsxs)($.Fragment,{children:[(0,$.jsx)(RokMediaViewerBatchButton,{sources:n,captions:r,embedded:!1}),Zt]}),children:Mn})' },
+      { replace: '(Ct=(0,$.jsxs)(`div`,{...lt,children:[bt,xt,St]}),',
+        text: '(Ct=(0,$.jsxs)(`div`,{...lt,children:[(0,$.jsx)(RokChatHeaderBatchButton,{agentId:n}),bt,xt,St]}),' },
+      { replace: 'var $dn=[`credentials`,', text: 'var $dn=[`host`,`credentials`,' },
+      { replace: 'efn={LOGIN_AND_CREDENTIAL_MANAGEMENT:`credentials`,', text: 'efn={HOST:`host`,LOGIN_AND_CREDENTIAL_MANAGEMENT:`credentials`,' },
+      { replace: 'T4={FEATURED:{id:`FkMol5`},', text: 'T4={HOST:{id:`Host`,message:`Host`},FEATURED:{id:`FkMol5`},' },
       // Account menu: connection settings instead of adding a cloud account; no mobile app offer.
-      { replace: '(et=(0,Z.jsxs)(Rw.Section,{children:[Ye,Xe,$e]}),', text: '(et=(0,Z.jsxs)(Rw.Section,{children:[Xe,$e]}),' },
-      { replace: 'onSelect:ze,children:(0,Z.jsx)($o,{id:`MPPZ54`})}):null,',
-        text: 'onSelect:()=>{window.__grokLocalConnectionRequested=true;c(`general`);window.dispatchEvent(new Event(`grokbot-local:connect-request`))},children:grokText(`连接设置`,`Connection settings`)}):null,' },
+      { replace: '(ht=(0,$.jsxs)(Gs.Section,{children:[lt,ut,dt,mt]}),', text: '(ht=(0,$.jsxs)(Gs.Section,{children:[ut,dt,mt]}),' },
+      { replace: 'onSelect:$e,children:(0,$.jsx)($m,{id:`MPPZ54`})}):null,',
+        text: 'onSelect:()=>{window.__grokLocalConnectionRequested=true;l(`general`);window.dispatchEvent(new Event(`grokbot-local:connect-request`))},children:grokText(`账户与连接`,`Account & connection`)}):null,' },
       // Signing out disconnects from the Host; nothing stays on a cloud computer.
-      { replace: 'description:toe(e)===null?xi._({id:`5qRD8O`}):xi._({id:`W51kAS`})', text: 'description:``' },
+      { replace: 'description:In(e)===null?ge._({id:`5qRD8O`}):ge._({id:`W51kAS`})', text: 'description:``' },
       // Bot settings: title, instructions and library files are kept on the Host; the Host
       // chooses the voice, so neither the Bot nor a call offers voice settings.
-      { replace: 'return t[26]!==v||t[27]!==y?(b=(0,Z.jsxs)(`div`,{className:c,children:[v,y]}),t[26]=v,t[27]=y,t[28]=b):b=t[28],b',
-        text: 'return t[26]!==v||t[27]!==y?(b=(0,Z.jsxs)(`div`,{className:c,children:[v,y,(0,Z.jsx)(GrokLocalSettings,{agent:n})]}),t[26]=v,t[27]=y,t[28]=b):b=t[28],b' },
-      { insertAfter: 'function dP(e){', text: 'return null;' },
-      // No crash reporter, heap samples or idle sampling.
-      { insertAfter: 'function Het(e,t,n=Vet){', text: 'return{load:async()=>{},setTag:()=>{}};' },
-      { insertAfter: 'function Efi(e,t,n={}){', text: 'return()=>{};' },
-      { insertAfter: 'function Nfi(e,t=document){', text: 'return{sampleIdleMinutes:()=>void 0,stop:()=>{}};' },
-      // Realtime calls go to the Host relay (host/server/voice-session.mjs).
-      { replace: 'ce=(t,n)=>e.source.setVoiceCallPresence({id:t.agentId,callId:t.callId,isOnTheLine:n,acceptsOverheard:t.acceptsOverheard})',
-        text: 'ce=(t,n)=>Promise.resolve()' },
-      { insertAfter: 'Te=async(t,n,r,i)=>{if(!hY.canHangUp(t.phase))return;', text: 'n===`hung-up`&&t.session?.localVoiceEndCall?.();' },
-      { replace: 'P=e=>e.didConnect?(e.journalLine??=', text: 'P=e=>!1?(e.journalLine??=' },
-      { insertBefore: 'let n=A();if(n===null||n.phase===`ending`||n.agentId!==t.agentId||n.callId!==t.callId', text: 'return;' },
-      { insertBefore: 'let i=A();if(i===null||!hY.isCallerOnTheLine(i.phase)||i.agentId!==t||n!==i.thread.sessionId)return;Oe(i,r);', text: 'return;' },
-      // Turning realtime voice off in Settings ends the current call.
-      { insertAfter: 'je=e.transcript.observeEntriesFeed({onAppended:ke,onBaseline:Ae,onFetched:({agentId:e,sessionId:t,read:n})=>Ae({agentId:e,sessionId:t,entries:n})})',
-        text: ',grokVoicePreferenceRelease=window.localBot.onVoicePreferenceChanged(enabled=>{enabled||void te()})' },
-      { replace: 'dispose(){je();', text: 'dispose(){grokVoicePreferenceRelease(),je();' },
-      // The local client mints a short-lived ticket for this Host; only that address is dialable.
-      { replace: 'let r=await e.desktop.mintVoiceCallCredential();',
-        text: 'let r=await window.localBot.mintVoiceCredential(this.dial.agentId);grokVoiceEndpoint=r.ok?r.credential.websocketUrl:null;' },
-      { replace: 'function Edi(e){return Tdi(e.desktop,wdi(e))}',
-        text: 'function Edi(e){return{session:async()=>({instructions:``,tools:[],hasOverheard:!1,greeting:{direction:``,withLandedWork:``}}),callTool:async()=>{throw Error(`Voice tools are managed by the Host`)}}}' },
-      { replace: 'var ihi=class e{static DIALABLE_ORIGIN=`wss://api.x.ai/`;static isDialableURL(t){return t.startsWith(e.DIALABLE_ORIGIN)}',
-        text: 'let grokVoiceEndpoint=null;var ihi=class e{static isDialableURL(t){return typeof t==`string`&&t===grokVoiceEndpoint}' },
-      // Speech plays through a media element, and the Host hears playback.done & session.close.
-      { replace: 'let s=r.createMediaStreamDestination(),c=new e(r,a,o,s,t);return c.hold(n,i),c}',
-        text: 'let s=r.createMediaStreamDestination(),speaker=new Audio;speaker.autoplay=!0,speaker.srcObject=s.stream,await speaker.play();let c=new e(r,a,o,s,t);return c.localOutput=speaker,c.hold(n,i),c}' },
-      { replace: 'n.connect(this.context.destination),n.connect(this.speakerTap);', text: 'n.connect(this.speakerTap);' },
-      { replace: 'teardown(){this.dropScheduledSpeech(),', text: 'teardown(){this.localOutput?.pause(),this.localOutput&&(this.localOutput.srcObject=null),this.dropScheduledSpeech(),' },
-      { replace: 'responseHeard=[];socket;router;responses;', text: 'responseHeard=[];localVoiceHeard=new Set;localVoiceGeneration=0;socket;router;responses;' },
-      { replace: 'onCallerInterrupted:()=>{this.cancelUserFirstOpen(),', text: 'onCallerInterrupted:()=>{this.localVoiceGeneration++,this.localVoiceHeard.clear(),this.cancelUserFirstOpen(),' },
-      { replace: 'onAssistantResponseEnded:e=>{this.sendTruncations(', text: 'onAssistantResponseEnded:e=>{e||void this.localVoicePlaybackDone(),this.sendTruncations(' },
-      { replace: 't.speak(e,this.responses.speaksForNudgeId),this.args.handlers.onAudioReceived?.()',
-        text: 't.speak(e,this.responses.speaksForNudgeId),e.itemId!==null&&this.localVoiceHeard.add(e.itemId),this.args.handlers.onAudioReceived?.()' },
-      { insertAfter: 'thisResponseHasBeenHeard(){for(let e of this.responseHeard.splice(0))e()}',
-        text: 'async localVoicePlaybackDone(){let items=[...this.localVoiceHeard],generation=this.localVoiceGeneration,audio=this.audio;if(audio===null||items.length===0)return;try{await audio.whenScheduledSpeechEnds()}catch{return}if(this.phase.kind!==`live`||generation!==this.localVoiceGeneration||this.router.callerIsSpeaking||this.socketSilentlyDiscardsFrames())return;for(let item_id of items)this.socket.send(JSON.stringify({type:`response.playback.done`,item_id}));this.localVoiceHeard.clear()}localVoiceEndCall(){this.socketSilentlyDiscardsFrames()||this.socket.send(JSON.stringify({type:`session.close`}))}' },
-      { replace: 't.kind===`event`&&this.router.route(t.event)',
-        text: 't.kind===`event`&&((t.event.type===`response.created`||t.event.type===`response.cancelled`)&&(this.localVoiceGeneration++,this.localVoiceHeard.clear()),this.router.route(t.event))' },
-      { replace: 'openAfterUserFirstGrace(){let e=this.pendingConnectGreeting;e!==null&&(this.pendingConnectGreeting=null,this.responses.greet(e))}',
-        text: 'openAfterUserFirstGrace(){this.cancelUserFirstOpen()}' },
-      { replace: 'resumption:{enabled:!0}', text: 'resumption:{enabled:!1}' },
+      { replace: 'return t[29]!==S||t[30]!==g?(C=(0,$.jsxs)(`div`,{...h,children:[g,S]}),t[29]=S,t[30]=g,t[31]=C):C=t[31],C}',
+        text: 'return t[29]!==S||t[30]!==g?(C=(0,$.jsxs)(`div`,{...h,children:[g,S,(0,$.jsx)(GrokLocalSettings,{agent:n})]}),t[29]=S,t[30]=g,t[31]=C):C=t[31],C}' },
+      { insertAfter: 'function yX(e){', text: 'return null;' },
+      // No heap samples or idle sampling.
+      { insertAfter: 'function R2n(e,t,n={}){', text: 'return()=>{};' },
+      { insertAfter: 'function G2n(e,t=document){', text: 'return{sampleIdleMinutes:()=>void 0,stop:()=>{}};' },
       { append: `\nconst ROK_LIBRARY_CHUNK = './${chunks.library}';\nconst ROK_GENERAL_PANE_CHUNK = './${chunks.generalPane}';\n` },
-      // Session list arrangement: "activity" ranks Bots on their last message in the groups
-      // waiting on you / unread / read (extensions/list-arrangement.js). The generated groups
-      // are sections the user cannot rename or delete, and open cards also mark a row.
-      { replace: 'let{visibleAgents:ie,hiddenAgents:ae}=re,oe;',
-        text: 'let{visibleAgents:ie,hiddenAgents:ae}=re,oe;({visibleAgents:ie,sidebarSections:A,setSectionCollapsed:P,editSections:j}=RokUseArrangedSidebar({visibleAgents:ie,sidebarSections:A,setSectionCollapsed:P,editSections:j}));' },
-      { replace: 'isSynthetic:e.id===Cd,', text: 'isSynthetic:e.id===Cd||rokListIsGroupId(e.id),' },
-      { replace: 'function MTt(e,t){let n=null;return e.awaitingUserResponse==null?',
-        text: 'function MTt(e,t){let n=null;return e.awaitingUserResponse==null&&e.pendingAction==null?' },
+      // Session list arrangement: "activity" ranks Bots on their last message in the four groups
+      // of the Android client, Needs attention / In progress / Unread / Read
+      // (extensions/list-arrangement.js). The membership rule is the Android one and lives in
+      // mac/clients/desktop/list-groups.cjs, which is appended right before the extension so the
+      // two lists cannot drift apart. The generated groups are sections the user cannot rename or
+      // delete, and open cards also mark a row.
+      { replace: '{visibleAgents:re,hiddenAgents:ie}=J?iDe(Y,n):Y,ae=jm(tb),',
+        text: '{visibleAgents:re,hiddenAgents:ie}=J?iDe(Y,n):Y;({visibleAgents:re,sidebarSections:L,setSectionCollapsed:V,editSections:R}=RokUseArrangedSidebar({visibleAgents:re,sidebarSections:L,setSectionCollapsed:V,editSections:R}));let ae=jm(tb),' },
+      { replace: 'function kC(e,t){let n=null;return e.awaitingUserResponse==null?',
+        text: 'function kC(e,t){let n=null;return e.awaitingUserResponse==null&&e.pendingAction==null?' },
       // The wind chime toggle sits left of Search in the list header (Web phones: left of the
       // Search field, web/client/android.css).
-      { replace: ':null,p,f==null?(0,Z.jsx)(le,{content:g({id:`2hjDEV`})',
-        text: ':null,(0,Z.jsx)(RokListModeButton,{}),p,f==null?(0,Z.jsx)(le,{content:g({id:`2hjDEV`})' },
+      { replace: '}):null,m,p,v?null:T]})',
+        text: '}):null,(0,$.jsx)(RokListModeButton,{}),m,p,v?null:T]})' },
       // A generated group has no section menu: it cannot be renamed, moved or deleted.
-      { replace: 'De=(0,Z.jsxs)(zw,{children:[ue,Ee]})', text: 'De=(0,Z.jsxs)(zw,{children:[ue,rokListIsGroupId(n.id)?null:Ee]})' },
+      { replace: '_e=(0,$.jsxs)(bo,{children:[O,xe]})', text: '_e=(0,$.jsxs)(bo,{children:[O,rokListIsGroupId(n.id)?null:xe]})' },
       // It is neither dragged (only the drag listeners are left off, so the header stays an
       // enabled fold button) nor a drop target for Bots: the order comes from the messages.
-      { replace: 'let le=o?void 0:j,ue;', text: 'let le=o||rokListIsGroupId(n.id)?void 0:j,ue;' },
-      { replace: 'P={id:O.dndId,data:O.payload}', text: 'P={id:O.dndId,data:O.payload,disabled:rokListIsGroupId(n.id)}' },
-      // Bot avatar style: RokBot dynamic styles by default, with user-selectable style including official.
-      { replace: 'function bT(e){bT.d=3834;',
-        text: 'function bT(e){return RokUseAvatarStyle()===`official`?(0,Z.jsx)(bT_orig,e):(0,Z.jsx)(RokGrokBotMark,e)}function bT_orig(e){bT_orig.d=3834;' },
-      { replace: 'function xT(e){xT.d=3835;',
-        text: 'function xT(e){return RokUseAvatarStyle()===`official`?(0,Z.jsx)(xT_orig,e):(0,Z.jsx)(RokGrokBotMarkMirror,e)}function xT_orig(e){xT_orig.d=3835;' },
-      // Static Bot avatars (GO with isStatic, its default): the "+ New group chat"
-      // recipient picker, its footer marks and chips, mentions and other small lists draw
-      // the official still mark as an <img> instead of the GrokBotMark (bT), so the
-      // RokBot style above never reached them. Unless the style is "official", a Bot
-      // without its own picture now takes the paused bT path like the sidebar does; a
+      { replace: 'let x=a?void 0:I,T;', text: 'let x=a||rokListIsGroupId(n.id)?void 0:I,T;' },
+      { replace: 'z={id:N.dndId,data:N.payload}', text: 'z={id:N.dndId,data:N.payload,disabled:rokListIsGroupId(n.id)}' },
+      // Static Bot avatars (Jg with isStatic, its default): unless the style is "official", a Bot
+      // without its own picture now takes the styled mark path like the sidebar does; a
       // custom picture (dataUrl) still renders as that picture. The style hook is
       // read unconditionally at the top so the hook order never changes.
-      { replace: 'function GO(e){GO.d=133;',
-        text: 'function GO(e){let rokStyledStill=RokUseAvatarStyle()!==`official`;GO.d=133;' },
-      { replace: 'if(A!=null||g&&!v){', text: 'if(A!=null||g&&!v&&!rokStyledStill){' },
+      { replace: 'function Jg(e){Jg.d=1375299093;',
+        text: 'function Jg(e){let rokStyledStill=globalThis.__rokUseAvatarStyle?.()!==`official`;Jg.d=1375299093;' },
+      { replace: 'if(P!=null||v&&!b){', text: 'if(P!=null||v&&!b&&!rokStyledStill){' },
+      // Settings deep-link pill previews, safe descriptor fallbacks, and RokBot target opening.
+      { replace: 'function p$(e){return kXt(e)?f$[e]:u$[e].label}',
+        text: 'function p$(e){return kXt(e)?f$[e]:(u$[e]?.label??rokSettingsLabelDescriptor(e))}' },
+      { replace: 'function AXt(e){return kXt(e)?null:u$[e].description}',
+        text: 'function AXt(e){return kXt(e)?null:(u$[e]?.description??null)}' },
+      { replace: 'function h$(e,t,n,r){switch(e.route){case`messages`:return GXt(r);case`settings`:{',
+        text: 'function h$(e,t,n,r){switch(e.route){case`messages`:return GXt(r);case`settings`:{let rokP=rokSettingsLinkPreview(e.id,e.id,r);if(rokP!=null)return rokP;' },
+      { replace: 'function oEn({id:e},t,n){let r=Bu(e);return n6(o$(r,n),{focusSetting:{anchor:r,arrival:t}})}',
+        text: 'function oEn({id:e},t,n){let rokO=rokPrepareSettingsOpen(e,n);if(rokO!=null)return n6(rokO.tab,{focusSetting:{anchor:rokO.anchor,arrival:t}});let r=Bu(e);return n6(o$(r,n),{focusSetting:{anchor:r,arrival:t}})}' },
       { append: extension('eager-app.js') },
-      { append: extension('list-arrangement.js') },
-      { append: extension('avatar-style.js') },
+      { append: `\n${listGroupsSource}\n${extension('list-arrangement.js')}` },
       { append: extension('batch-image-download.js') },
       { append: extension('canvas.js') },
+      { append: extension('settings-links.js') },
     ]),
 
     // The render-trace hook installs a React DevTools stub for the vendor's render sampling.

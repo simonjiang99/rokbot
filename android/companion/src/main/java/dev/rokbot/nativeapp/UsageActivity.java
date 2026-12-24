@@ -45,7 +45,8 @@ import java.util.Map;
  */
 public class UsageActivity extends Activity {
     private static final String STATE_RANGE = "usage_range", STATE_FROM = "usage_from", STATE_TO = "usage_to",
-            STATE_MODE = "usage_mode", STATE_DIMENSION = "usage_dimension", STATE_FILTERS = "usage_filters";
+            STATE_MODE = "usage_mode", STATE_DIMENSION = "usage_dimension", STATE_FILTERS = "usage_filters",
+            STATE_SCOPE = "usage_scope";
     private static final int REQUEST_EXPORT = 7311;
     /** Optional intent extras: the range to open on (today / 7d / 30d / all / custom + from / to). */
     public static final String EXTRA_RANGE = "dev.rokbot.nativeapp.extra.USAGE_RANGE",
@@ -63,11 +64,16 @@ public class UsageActivity extends Activity {
         {UsageReport.MODE_TYPE, "按类型", "By type"},
         {UsageReport.MODE_REQUESTS, "请求", "Requests"},
     };
+    private static final String[][] SCOPES = {
+        {"self", "我的用量", "My usage"},
+        {"all", "全部用户", "All users"},
+    };
 
     private final Handler mMain = new Handler(Looper.getMainLooper());
     private UiChrome.Palette mP;
     private boolean mZh;
     private LinearLayout mTabs;
+    private LinearLayout mScopeHolder;
     private TextView mRangeLine;
     private LinearLayout mFilterBar;
     private LinearLayout mContent;
@@ -79,6 +85,7 @@ public class UsageActivity extends Activity {
     // What is asked for.
     private String mRangeId = UsageModel.DEFAULT_PERIOD;
     private String mFrom, mTo;
+    private String mScope;
     private final Map<String, String> mFilters = new LinkedHashMap<>();
     private int mOffset;
     private String mMode = UsageReport.MODE_MODEL;
@@ -116,6 +123,7 @@ public class UsageActivity extends Activity {
             mRangeId = savedInstanceState.getString(STATE_RANGE, mRangeId);
             mFrom = savedInstanceState.getString(STATE_FROM);
             mTo = savedInstanceState.getString(STATE_TO);
+            mScope = savedInstanceState.getString(STATE_SCOPE);
             mMode = savedInstanceState.getString(STATE_MODE, UsageReport.MODE_MODEL);
             mDimension = savedInstanceState.getString(STATE_DIMENSION, "model");
             Bundle filters = savedInstanceState.getBundle(STATE_FILTERS);
@@ -134,6 +142,7 @@ public class UsageActivity extends Activity {
         outState.putString(STATE_RANGE, mRangeId);
         outState.putString(STATE_FROM, mFrom);
         outState.putString(STATE_TO, mTo);
+        if (mScope != null) outState.putString(STATE_SCOPE, mScope);
         outState.putString(STATE_MODE, mMode);
         outState.putString(STATE_DIMENSION, mDimension);
         Bundle filters = new Bundle();
@@ -179,6 +188,12 @@ public class UsageActivity extends Activity {
         mTabs.setLayoutParams(tlp);
         root.addView(mTabs);
 
+        mScopeHolder = new LinearLayout(this);
+        mScopeHolder.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shlp.topMargin = dp(8);
+        root.addView(mScopeHolder, shlp);
+
         mRangeLine = text(mP.textMuted, 12, false);
         mRangeLine.setContentDescription("usage_range_line");
         mRangeLine.setPadding(dp(4), dp(8), dp(4), 0);
@@ -213,6 +228,24 @@ public class UsageActivity extends Activity {
             mTabs.addView(tab, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         mTabs.setVisibility(mTabs.getChildCount() > 1 ? View.VISIBLE : View.GONE);
+    }
+
+    private void renderScopeBar() {
+        if (mScopeHolder == null) return;
+        mScopeHolder.removeAllViews();
+        boolean show = mUsage == null && mReport != null && mReport.canViewAllUsers;
+        mScopeHolder.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        String activeScope = mScope != null ? mScope : mReport.scope;
+        mScopeHolder.addView(segmented(SCOPES, activeScope, "usage_scope_", id -> {
+            mScope = id;
+            if ("self".equals(id)) {
+                mFilters.remove("user");
+                if ("user".equals(mDimension)) mDimension = "model";
+            }
+            mOffset = 0;
+            reload(true);
+        }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private TextView segment(String label, boolean selected, float sp) {
@@ -355,6 +388,7 @@ public class UsageActivity extends Activity {
         final List<String> keys = new ArrayList<>();
         List<String> labels = new ArrayList<>();
         for (String key : UsageReport.FILTER_KEYS) {
+            if ("user".equals(key) && !mReport.showUserDimension()) continue;
             List<UsageReport.Option> options = mReport.options.get(key);
             if (options == null || options.isEmpty()) continue;
             keys.add(key);
@@ -392,6 +426,7 @@ public class UsageActivity extends Activity {
     private void render() {
         if (mContent == null) return;
         renderTabs();
+        renderScopeBar();
         renderRangeLine();
         renderFilters();
         mContent.removeAllViews();
@@ -675,7 +710,7 @@ public class UsageActivity extends Activity {
         return tv;
     }
 
-    /** 总花费, 总 Token, 请求次数, 平均耗时, 失败率, 缓存命中率, each with its change. */
+    /** 总花费, 总 Token, 请求次数, 平均耗时, Token 速度, 首次延迟, 失败率, 缓存命中率, each with its change. */
     private View summaryCards(UsageReport.Report r) {
         UsageReport.Totals s = r.totals;
         TextView cost = value(UsageReport.formatCost(s.cost, r.priced, mZh));
@@ -691,8 +726,27 @@ public class UsageActivity extends Activity {
         TextView duration = value(UsageReport.formatDuration(s.avgDurationMs, mZh));
         if (s.avgDurationMs == null) duration.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         View durationCard = card(t("平均耗时", "Avg. duration"), duration,
-                stack(changeLine(r, "avgDurationMs"), note(UsageReport.recordedNote(s.durationRecorded, s.requests, mZh))));
+                stack(changeLine(r, "avgDurationMs"),
+                        note(UsageReport.latencyPercentilesNote(s, mZh)),
+                        note(UsageReport.recordedNote(s.durationRecorded, s.requests, mZh))));
         durationCard.setContentDescription("usage_card_duration");
+
+        Double outTps = UsageReport.effectiveOutputTps(s);
+        Double totalTps = UsageReport.effectiveTotalTps(s);
+        TextView throughput = value(UsageReport.formatThroughput(outTps, mZh));
+        if (outTps == null) throughput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        View throughputCard = card(t("Token 速度", "Token speed"), throughput,
+                stack(changeLine(r, "outputTokensPerSec"),
+                        totalTps != null ? note(t("总吞吐 ", "Total ") + UsageReport.formatThroughput(totalTps, mZh)) : null));
+        throughputCard.setContentDescription("usage_card_throughput");
+
+        TextView ttft = value(UsageReport.formatDuration(s.avgTtftMs, mZh));
+        if (s.avgTtftMs == null) ttft.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        View ttftCard = card(t("首次延迟", "First-token latency"), ttft,
+                stack(changeLine(r, "avgTtftMs"),
+                        s.p50TtftMs != null ? note("P50 " + UsageReport.formatDuration(s.p50TtftMs, mZh)) : null,
+                        note(UsageReport.recordedNote(s.ttftRecorded, s.requests, mZh))));
+        ttftCard.setContentDescription("usage_card_ttft");
 
         TextView failure = value(UsageReport.formatRate(s.failureRate, UsageReport.missing(mZh)));
         if (s.failureRate == null) failure.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
@@ -706,7 +760,7 @@ public class UsageActivity extends Activity {
         View hitCard = card(t("缓存命中率", "Cache hit rate"), hit,
                 note(t("缓存命中 ", "Cache read ") + UsageModel.formatCount(s.cached, mZh) + " Token"));
         hitCard.setContentDescription("usage_card_cache");
-        return grid(costCard, tokens, requests, durationCard, failureCard, hitCard);
+        return grid(costCard, tokens, requests, durationCard, throughputCard, ttftCard, failureCard, hitCard);
     }
 
     /** Token 构成: uncached input / cache read / output / reasoning as one stacked bar and a legend. */
@@ -830,11 +884,21 @@ public class UsageActivity extends Activity {
         {"kind", "场景", "Scene"},
         {"agent", "Bot", "Bot"},
     };
+    private static final String[][] DIMENSION_TABS_WITH_USER = {
+        {"model", "模型", "Model"},
+        {"provider", "服务商", "Provider"},
+        {"profile", "配置", "Profile"},
+        {"kind", "场景", "Scene"},
+        {"agent", "Bot", "Bot"},
+        {"user", "用户", "User"},
+    };
 
     private View breakdownBlock(UsageReport.Report r, boolean animate) {
         LinearLayout block = block(t("维度拆分", "Breakdown"));
         block.setContentDescription("usage_breakdown");
-        block.addView(segmented(DIMENSION_TABS, mDimension, "usage_dimension_", id -> {
+        boolean showUser = r.showUserDimension();
+        if (!showUser && "user".equals(mDimension)) mDimension = "model";
+        block.addView(segmented(showUser ? DIMENSION_TABS_WITH_USER : DIMENSION_TABS, mDimension, "usage_dimension_", id -> {
             mDimension = id;
             mAnimateNext = true;
             render();
@@ -895,6 +959,8 @@ public class UsageActivity extends Activity {
         sorts.add(new String[] {UsageReport.SORT_TOTAL, "Token", "Tokens"});
         sorts.add(new String[] {UsageReport.SORT_REQUESTS, "请求", "Requests"});
         sorts.add(new String[] {UsageReport.SORT_DURATION, "耗时", "Duration"});
+        sorts.add(new String[] {UsageReport.SORT_THROUGHPUT, "速度", "Speed"});
+        sorts.add(new String[] {UsageReport.SORT_TTFT, "首次延迟", "TTFT"});
         sorts.add(new String[] {UsageReport.SORT_FAILURE, "失败率", "Failures"});
         if (r.priced) sorts.add(new String[] {UsageReport.SORT_COST, "花费", "Cost"});
         LinearLayout sortRow = new LinearLayout(this);
@@ -976,8 +1042,15 @@ public class UsageActivity extends Activity {
         StringBuilder meta = new StringBuilder();
         meta.append(UsageModel.formatCount(row.total, mZh)).append(" Token · ")
             .append(UsageModel.withRequestUnit(UsageModel.formatCount(row.requests, mZh), row.requests, mZh))
-            .append(" · ").append(t("平均 ", "avg ")).append(UsageReport.formatDuration(row.avgDurationMs, mZh))
-            .append(" · ").append(t("失败 ", "failed ")).append(UsageReport.formatRate(row.failureRate, UsageReport.missing(mZh)));
+            .append(" · ").append(t("平均 ", "avg ")).append(UsageReport.formatDuration(row.avgDurationMs, mZh));
+        Double rowTps = UsageReport.effectiveOutputTps(row);
+        if (rowTps != null) {
+            meta.append(" · ").append(t("速度 ", "speed ")).append(UsageReport.formatThroughput(rowTps, mZh));
+        }
+        if (row.avgTtftMs != null) {
+            meta.append(" · ").append(t("首字 ", "TTFT ")).append(UsageReport.formatDuration(row.avgTtftMs, mZh));
+        }
+        meta.append(" · ").append(t("失败 ", "failed ")).append(UsageReport.formatRate(row.failureRate, UsageReport.missing(mZh)));
         if (r.priced) meta.append(" · ").append(t("花费 ", "cost ")).append(UsageReport.formatCost(row.cost, true, mZh));
         TextView metaView = text(mP.textMuted, 11, false);
         metaView.setText(meta.toString());
@@ -1082,7 +1155,12 @@ public class UsageActivity extends Activity {
         TextView who = text(mP.textPrimary, 14, true);
         who.setSingleLine(true);
         who.setEllipsize(TextUtils.TruncateAt.END);
-        who.setText((q.agent != null ? q.agent : q.agentId != null ? q.agentId : "Bot " + missing) + " · " + UsageReport.kindLabel(q.kind, mZh));
+        String whoText = (q.agent != null ? q.agent : q.agentId != null ? q.agentId : "Bot " + missing) + " · " + UsageReport.kindLabel(q.kind, mZh);
+        if (r.showUserDimension()) {
+            String userLabel = q.user != null ? q.user : q.userId;
+            if (userLabel != null && !userLabel.isEmpty()) whoText = userLabel + " · " + whoText;
+        }
+        who.setText(whoText);
         who.setPadding(0, dp(4), 0, 0);
         card.addView(who);
 
@@ -1114,6 +1192,24 @@ public class UsageActivity extends Activity {
         duration.setText(UsageReport.formatDuration(q.durationMs == null ? null : (double) q.durationMs, mZh));
         nums.addView(duration);
         card.addView(nums);
+
+        if (q.ttftMs != null || q.outputTokensPerSec != null || q.generationMs != null) {
+            StringBuilder perf = new StringBuilder();
+            if (q.ttftMs != null) {
+                perf.append(t("首次延迟 ", "TTFT ")).append(UsageReport.formatDuration((double) q.ttftMs, mZh));
+            }
+            if (q.outputTokensPerSec != null) {
+                if (perf.length() > 0) perf.append(" · ");
+                perf.append(t("速度 ", "Speed ")).append(UsageReport.formatThroughput(q.outputTokensPerSec, mZh));
+            }
+            if (q.generationMs != null) {
+                if (perf.length() > 0) perf.append(" · ");
+                perf.append(t("生成 ", "Gen ")).append(UsageReport.formatDuration((double) q.generationMs, mZh));
+            }
+            TextView perfView = note(perf.toString());
+            perfView.setPadding(0, dp(3), 0, 0);
+            card.addView(perfView);
+        }
 
         if (r.priced) {
             TextView cost = note(t("花费 ", "Cost ") + UsageReport.formatCost(q.cost, true, mZh));
@@ -1240,7 +1336,7 @@ public class UsageActivity extends Activity {
         final int generation = ++mGeneration;
         mLoading = true;
         UiChrome.setIconButtonBusy(mRefreshButton, true);
-        final String range = mRangeId, from = mFrom, to = mTo;
+        final String range = mRangeId, from = mFrom, to = mTo, scope = mScope;
         final Map<String, String> filters = new LinkedHashMap<>(mFilters);
         final int offset = mOffset;
         new Thread(() -> {
@@ -1248,7 +1344,9 @@ public class UsageActivity extends Activity {
             UsageModel.Usage usage = null;
             String error = null;
             try {
-                JSONObject json = HostApiClient.getUsageReport(this, range, from, to, filters, offset, UsageReport.PAGE_SIZE);
+                JSONObject json = scope == null
+                        ? HostApiClient.getUsageReport(this, range, from, to, filters, offset, UsageReport.PAGE_SIZE)
+                        : HostApiClient.getUsageReport(this, range, from, to, filters, offset, UsageReport.PAGE_SIZE, scope);
                 report = UsageReport.parse(json);
             } catch (HostApiClient.ApiException e) {
                 if (e.statusCode == 404) {
@@ -1325,13 +1423,15 @@ public class UsageActivity extends Activity {
         }
         if (mReport == null) return;
         Toast.makeText(this, t("正在准备 CSV…", "Preparing CSV…"), Toast.LENGTH_SHORT).show();
-        final String range = mRangeId, from = mFrom, to = mTo;
+        final String range = mRangeId, from = mFrom, to = mTo, scope = mScope;
         final Map<String, String> filters = new LinkedHashMap<>(mFilters);
         new Thread(() -> {
             JSONObject result = null;
             String error = null;
             try {
-                result = HostApiClient.exportUsageCsv(this, range, from, to, filters);
+                result = scope == null
+                        ? HostApiClient.exportUsageCsv(this, range, from, to, filters)
+                        : HostApiClient.exportUsageCsv(this, range, from, to, filters, scope);
             } catch (Throwable t) {
                 error = message(t);
             }

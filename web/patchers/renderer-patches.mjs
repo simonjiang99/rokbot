@@ -20,11 +20,87 @@ const ACTIVITY_TIME = name => `${name}=${name}??globalThis.rokbotActivityTime?.(
 const anchorKeep = inset => inset.map(([name, value]) => `"--rokbot-anchor-${name}":${value}`).join(',');
 
 export const RENDERER_PATCHES = {
+  '1.11.1': [
+    {
+      file: 'assets/index.eager-app-C0Zy4N4H.js',
+      input: 'windows-recipe',
+      sha256: '2a3372f1ce61d50b5be0ce8170ea9c88a3843532a3aa6b3976a4a2d80c2e3336',
+      edits: [
+        ['function mh(e){return e.windowWidth>=Zwe(e.sidebar,zwe)}', 'function mh(e){return!0}'],
+        ['function Qwe(e){return Math.max(0,Zwe(e.sidebar,zwe)-e.windowWidth)}', 'function Qwe(e){return 0}'],
+        ['function $we(e){let t=e.expandedWidth+424+(e.openInfoPaneWidth??0);return Math.max(0,t-e.windowWidth)}', 'function $we(e){return 0}'],
+        ['(ge=V==null?{}:{onTeachClick:V},', '(ge={},'],
+        ['let fn=o.isRosterTabStop?0:-1,pn;n[134]===Xe?pn=n[135]:(pn=Xe?(0,$.jsx)(JAn,{}):null,n[134]=Xe,n[135]=pn);',
+          'let fn=o.isRosterTabStop?0:-1,pn;n[134]===Xe?pn=n[135]:(pn=Xe?(0,$.jsx)(JAn,{}):null,n[134]=Xe,n[135]=pn);' +
+          `${ACTIVITY_TIME('pn')}r.lastActivityAt)??null;`],
+      ],
+    },
+    {
+      file: 'assets/chunk-computer-preview-guests-CjM2i-CF.js',
+      input: 'original',
+      sha256: 'b840b8fd8568be3a163bedfb74d3a0d414f12960019371a8a594c1516328e283',
+      edits: [
+        ['var S=r(),C={positionAnchor:u,top:`anchor(top)`,right:`anchor(right)`,bottom:`anchor(bottom)`,left:`anchor(left)`},' +
+          'w={positionAnchor:o,top:`anchor(top)`,left:`anchor(left)`,width:`anchor-size(width)`,height:`anchor-size(height)`},',
+        'var S=r(),C={positionAnchor:u,top:`anchor(top)`,right:`anchor(right)`,bottom:`anchor(bottom)`,left:`anchor(left)`,' +
+          anchorKeep([['top', '`anchor(top)`'], ['right', '`anchor(right)`'], ['bottom', '`anchor(bottom)`'], ['left', '`anchor(left)`']]) + '},' +
+          'w={positionAnchor:o,top:`anchor(top)`,left:`anchor(left)`,width:`anchor-size(width)`,height:`anchor-size(height)`,' +
+          anchorKeep([['top', '`anchor(top)`'], ['left', '`anchor(left)`'], ['width', '`anchor-size(width)`'], ['height', '`anchor-size(height)`']]) + '},'],
+      ],
+    },
+    {
+      file: 'assets/chunk-general-pane-Q16uu6SR.js',
+      input: 'windows-recipe',
+      sha256: 'ba22e0363fbca10701112a6d91e6502e45f345202ce3f0632abbb21832d7190c',
+      edits: [
+        ['function fr(){fr.d=1601;let e=(0,X.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,Q.jsx)(J,{anchorId:`grok-bot-updates`,children:(0,Q.jsx)(GrokLocalVersion,{})}),e[0]=t):t=e[0],t}',
+          'function fr(){fr.d=1601;let e=(0,X.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,Q.jsx)(J,{anchorId:`grok-bot-updates`,children:globalThis.__rokbotAndroidBoot?.updateStatus?.delivery==="in-app"?(0,Q.jsx)(dr,{}):(0,Q.jsx)(GrokLocalVersion,{})}),e[0]=t):t=e[0],t}'],
+      ],
+    },
+  ],
+  '1.7.0': [
+    {
+      file: 'assets/index.eager-app-BDcuaw5P.js',
+      input: 'windows-recipe',
+      sha256: '2b3282028c45731f74d8015c5fc722bafd0f44d8d13fa0316ddd98c6a7b63705',
+      edits: [
+        ['function Og(e){return e.windowWidth>=Dg(e.sidebar,mg)}', 'function Og(e){return!0}'],
+        ['function mxe(e){return Math.max(0,Dg(e.sidebar,mg)-e.windowWidth)}', 'function mxe(e){return 0}'],
+        ['function hxe(e){let t=e.expandedWidth+pg+(e.openInfoPaneWidth??0);return Math.max(0,t-e.windowWidth)}', 'function hxe(e){return 0}'],
+        ['(ce=R==null?{}:{onTeachClick:R},', '(ce={},'],
+        ['let Zt=o.isRosterTabStop?0:-1,Qt;n[124]===Ge?Qt=n[125]:(Qt=Ge?(0,Q.jsx)(gCn,{}):null,n[124]=Ge,n[125]=Qt);',
+          'let Zt=o.isRosterTabStop?0:-1,Qt;n[124]===Ge?Qt=n[125]:(Qt=Ge?(0,Q.jsx)(gCn,{}):null,n[124]=Ge,n[125]=Qt);' +
+          `${ACTIVITY_TIME('Qt')}r.lastActivityAt)??null;`],
+      ],
+    },
+    {
+      file: 'assets/chunk-computer-screen-preview-D8SN34oB.js',
+      input: 'original',
+      sha256: '6b1a251c4dd89ae4a200fb089bd078d9af1798b4b86cdc3a160ff053852d22ee',
+      edits: [
+        ['var ye={positionAnchor:B,top:`anchor(top)`,right:`anchor(right)`,bottom:`anchor(bottom)`,left:`anchor(left)`},' +
+          'be={positionAnchor:z,top:`anchor(top)`,left:`anchor(left)`,width:`anchor-size(width)`,height:`anchor-size(height)`},',
+        'var ye={positionAnchor:B,top:`anchor(top)`,right:`anchor(right)`,bottom:`anchor(bottom)`,left:`anchor(left)`,' +
+          anchorKeep([['top', '`anchor(top)`'], ['right', '`anchor(right)`'], ['bottom', '`anchor(bottom)`'], ['left', '`anchor(left)`']]) + '},' +
+          'be={positionAnchor:z,top:`anchor(top)`,left:`anchor(left)`,width:`anchor-size(width)`,height:`anchor-size(height)`,' +
+          anchorKeep([['top', '`anchor(top)`'], ['left', '`anchor(left)`'], ['width', '`anchor-size(width)`'], ['height', '`anchor-size(height)`']]) + '},'],
+      ],
+    },
+    {
+      file: 'assets/chunk-view-CA585xtH.js',
+      input: 'windows-recipe',
+      sha256: 'c3b93534ddcb8e9c1252ba1d82cbe50e236ea76a4a7f5bee415aa7e6ad6abafa',
+      edits: [
+        ['function I(){I.d=1626;let e=(0,C.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,E.jsx)(a,{children:(0,E.jsx)(GrokLocalVersion,{})}),e[0]=t):t=e[0],t}',
+          'function I(){I.d=1626;let e=(0,C.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,E.jsx)(a,{children:globalThis.__rokbotAndroidBoot?.updateStatus?.delivery==="in-app"?(0,E.jsx)(P,{}):(0,E.jsx)(GrokLocalVersion,{})}),e[0]=t):t=e[0],t}'],
+      ],
+    },
+  ],
   '1.3.0': [
     {
       file: 'assets/index.eager-app-B8R_eIgV.js',
       input: 'windows-recipe',
-      sha256: 'b3c019b9a0ac719f6abecaaea4860cf2a96b07c68faf877a39ada1932100c8ad',
+      sha256: 'b669239aee3b2cf2f7f9e03fec37a4efa24cc383e018ccbab4c450b42a123da9',
       edits: [
         ['function jE(e){return e.windowWidth>=zlt(e.sidebar,280)}', 'function jE(e){return!0}'],
         ['function Blt(e){return Math.max(0,zlt(e.sidebar,280)-e.windowWidth)}', 'function Blt(e){return 0}'],

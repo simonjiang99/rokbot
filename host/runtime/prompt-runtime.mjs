@@ -1,6 +1,12 @@
 import { join } from 'node:path';
 import { readJson, writePrivate } from '../server/storage.mjs';
 import { promptDigest, promptId, promptRoles, validatePrompt } from '../server/prompt-settings.mjs';
+import { rebrandPromptText } from './recovered-prompt-tools.mjs';
+import {
+  ROKBOT_APP_UI_DIRECTIVE_MARKER,
+  buildRokBotAppUiDirective,
+  rewriteRokBotSettingsGuidance,
+} from './rokbot-settings-catalog.mjs';
 
 function memoryAccessDirective(memoryRoot) {
   const root = memoryRoot.replace(/\/+$/, '') || '/';
@@ -13,17 +19,39 @@ function memoryAccessDirective(memoryRoot) {
   ].join(' ');
 }
 
+function taskProgressDirective() {
+  return [
+    'Task progress & proactive collaboration:',
+    'When handling multi-step, long-running, or background-delegated work, create a brief 3-6 step plan upfront with CreateTrackedTasks (starting with step 1 as in_progress) and keep the checklist strictly in sync via UpdateTrackedTasks.',
+    'Whenever you finish a step, start the next step, hit a blocker (for_review), or complete the plan, call UpdateTrackedTasks immediately — especially right before sending any progress or completion message via SendToUser, so the task progress card never lags behind what you tell the user.',
+    'Promptly mark finished, superseded, or abandoned tracked tasks as done or canceled with UpdateTrackedTasks so only active current tasks remain open. When the user asks to stop, cancel, pause, or take over work — or whenever you terminate running processes — immediately call UpdateTrackedTasks to mark all stopped/abandoned tasks as canceled or done before replying.',
+    'When blocked on a decision, ambiguity, or approval, ask clearly via RequestUserForm or concise options instead of guessing or stalling silently.',
+  ].join(' ');
+}
+
+// The original voice runtime asks for plain text in each hidden voice-call turn,
+// while the base prompt makes SendToUser the only channel. State the exception at
+// the same level so a model that ranks system instructions first can speak.
+export const VOICE_CALL_DIRECTIVE = [
+  "Voice calls are enabled. A hidden turn that introduces itself as the user's active voice call request is the one exception to SendToUser being your only voice: while the caller is on the line, your plain assistant text on that turn is read aloud to them, and a SendToUser message is not.",
+  'On such a turn, give the spoken answer as plain text and do not also put it in SendToUser. Use SendToUser there only for something that must appear on screen, such as a link or file they asked for.',
+  'Every other turn follows the normal SendToUser rule.',
+].join(' ');
+
 /** Only base instructions are catalogued. Profile, memory, skills and user content stay in the original assembler. */
 export async function installLocalPromptPolicy(directory, library, {
   pollMs = 1000,
   revision = 'local',
   memoryRoot = process.env.SAND_DATA_ROOT ?? '/data/runtime/host-data',
   memoryMounts = (process.env.ROKBOT_HOST_MEMORY_MOUNTS ?? process.env.GROKBOT_HOST_MEMORY_MOUNTS) === '1',
+  taskProgressGuide = (process.env.ROKBOT_TASK_PROGRESS_PROMPT ?? '1') !== '0' && Boolean(library),
+  appUiGuide = (process.env.ROKBOT_APP_UI_PROMPT ?? '1') !== '0' && Boolean(library),
   modelIdentity = null,
 } = {}) {
   const settingsPath = join(directory, 'prompt-settings.json'), catalogPath = join(directory, 'prompt-catalog.json');
+  const voicePath = join(directory, 'voice.json');
   let settings = { version: 1, entries: {} }, catalog = await readJson(catalogPath, { version: 1, entries: [] }), tail = Promise.resolve(), reading = false;
-  let stopped = false;
+  let stopped = false, voiceCalls = false;
   const flush = () => {
     const snapshot = JSON.stringify(catalog);
     tail = tail.catch(() => {}).then(() => writePrivate(catalogPath, snapshot));
@@ -31,19 +59,22 @@ export async function installLocalPromptPolicy(directory, library, {
   };
   function observe(role, original, observed = true) {
     if (!promptRoles.includes(role) || typeof original !== 'string') return null;
-    try { validatePrompt(original); } catch { return null; }
-    const id = promptId(role, original), old = catalog.entries.find(item => item.id === id);
+    const normalized = rebrandPromptText(original);
+    try { validatePrompt(normalized); } catch { return null; }
+    const id = promptId(role, normalized), old = catalog.entries.find(item => item.id === id);
     if (old) {
       if (observed && !old.observed) { old.observed = true; old.observedAt = Date.now(); void flush(); }
       return id;
     }
-    catalog.entries.push({ id, role, original, digest: promptDigest(original), observedAt: Date.now(), observed,
+    catalog.entries.push({ id, role, original: normalized, digest: promptDigest(normalized), observedAt: Date.now(), observed,
       source: `${revision} · system-prompt-assembly` });
     catalog.entries = catalog.entries.slice(-100); void flush(); return id;
   }
   async function refresh() {
     if (stopped || reading) return; reading = true;
     try {
+      // The admin service owns voice.json; only its enabled switch matters here.
+      try { voiceCalls = (await readJson(voicePath, null))?.enabled === true; } catch { voiceCalls = false; }
       const value = await readJson(settingsPath, { version: 1, entries: {} });
       if (value.version !== 1 || !value.entries || typeof value.entries !== 'object') throw new Error('Invalid prompt settings');
       settings = value;
@@ -59,7 +90,7 @@ export async function installLocalPromptPolicy(directory, library, {
   await tail;
   const policy = {
     snapshot() {
-      const frozen = structuredClone(settings.entries);
+      const frozen = structuredClone(settings.entries), voice = voiceCalls;
       let id, assembly, tools;
       function publish() {
         if (!id || !assembly) return;
@@ -69,21 +100,28 @@ export async function installLocalPromptPolicy(directory, library, {
         void flush();
       }
       const render = (role, original) => {
-        id = observe(role, original); if (!id) return original;
+        const normalized = rebrandPromptText(original);
+        id = observe(role, normalized); if (!id) return normalized;
         const selected = frozen[id]?.revisions?.at(-1)?.content;
-        let rendered = original;
+        let rendered = normalized;
         if (selected !== undefined) {
-          try { rendered = validatePrompt(selected); } catch { rendered = original; }
+          try { rendered = validatePrompt(selected); } catch { rendered = normalized; }
         }
+        rendered = rewriteRokBotSettingsGuidance(rendered);
         const directives = [];
         if (typeof modelIdentity === 'string' && modelIdentity && (role === 'parent' || role === 'automation')) directives.push(modelIdentity);
         if (role === 'parent' && memoryMounts) directives.push(memoryAccessDirective(memoryRoot));
-        if (!directives.length) return rendered;
-        try {
-          return validatePrompt([rendered.trimEnd(), ...directives].join('\n\n'));
-        } catch {
-          return rendered;
+        if (role === 'parent' && taskProgressGuide) directives.push(taskProgressDirective());
+        if (role === 'parent' && appUiGuide && !rendered.includes(ROKBOT_APP_UI_DIRECTIVE_MARKER)) directives.push(buildRokBotAppUiDirective());
+        if (role === 'parent' && voice) directives.push(VOICE_CALL_DIRECTIVE);
+        for (const directive of directives) {
+          try {
+            rendered = validatePrompt(`${rendered.trimEnd()}\n\n${directive}`);
+          } catch {
+            // Too long for the prompt limit; keep what fits.
+          }
         }
+        return rendered;
       };
       render.recordAssembly = value => { assembly = value; publish(); };
       render.recordTools = values => {

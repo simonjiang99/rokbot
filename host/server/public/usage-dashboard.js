@@ -1,17 +1,19 @@
 // The usage dashboard: the Host's usage report (GET /local/usage/report, host/runtime/usage-report.mjs)
 // as one interactive view for the admin overview and the desktop / web settings (Usage section).
 // Plain DOM and SVG, no dependencies: mountUsageDashboard(root, { load, exportCsv }) owns `root`.
-// Range switch (today / 7 / 30 days / all / custom dates), filters, summary cards compared with the
-// previous range, the trend per hour or day (by model, by token type, requests), breakdowns per
-// model / provider / profile / scene / bot with a ring chart and sortable tables, and the requests
-// a page at a time with CSV export. Styles: usage-dashboard.css. The desktop gets this file as
-// rok-usage-dashboard.js and the CSS as ROK_USAGE_DASHBOARD_CSS (windows/tools/desktop-recipes/spec.mjs).
+// Range switch (today by default; 7 / 30 days / all / custom dates), filter chips, a Magpie-style
+// totals hero (requests primary with change pill, compact secondary stats, range footer), the trend
+// per hour or day (by model, by token type, requests) with a slim token-mix band beneath it,
+// breakdowns per model / provider / profile / scene / bot with a ring chart and sortable tables,
+// and the requests a page at a time with CSV export. Styles: usage-dashboard.css. The desktop gets
+// this file as rok-usage-dashboard.js and the CSS as ROK_USAGE_DASHBOARD_CSS
+// (windows/tools/desktop-recipes/spec.mjs).
 import { formatCount, formatExactCount, usageLanguage } from './usage-format.js';
 import { usageTicks } from './usage-charts.js';
 
 export const NONE = '(none)';
 export const USAGE_RANGE_IDS = Object.freeze(['today', '7d', '30d', 'all', 'custom']);
-export const USAGE_DIMENSION_IDS = Object.freeze(['model', 'provider', 'profile', 'kind', 'agent']);
+export const USAGE_DIMENSION_IDS = Object.freeze(['model', 'provider', 'profile', 'kind', 'agent', 'user']);
 const SERIES = 7, PAGE = 20;
 
 const TEXT = {
@@ -20,9 +22,12 @@ const TEXT = {
     rangeLabel: '时间范围', compare: '对比 {0}', noCompare: '全部记录，无对比', zone: '时区 {0}',
     refresh: '刷新', export: '导出 CSV', exporting: '正在导出…', exported: '已导出 {0} 条', exportFailed: '导出失败',
     filter: '筛选', clear: '清除筛选', filterBy: '按{0}筛选', remove: '移除筛选 {0}',
-    dims: { model: '模型', provider: '服务商', profile: '配置', kind: '场景', agent: 'Bot', status: '状态' },
+    dims: { model: '模型', provider: '服务商', profile: '配置', kind: '场景', agent: 'Bot', user: '用户', status: '状态' },
+    scopeLabel: '统计范围', scopeSelf: '我的用量', scopeAll: '全部用户',
     cost: '总花费', costUnset: '未配置单价', costPartial: '{0} / {1} 次请求有单价', total: '总 Token', requests: '请求次数',
-    latency: '平均耗时', failure: '失败率', hitRate: '缓存命中率', failedCount: '失败 {0} 次', cancelledCount: '取消 {0} 次',
+    latency: '平均耗时', latencyTitle: '延迟统计', failure: '失败率', hitRate: '缓存命中率', hitShort: '缓存命中',
+    throughput: 'Token 吞吐', tps: '吞吐', totalTpsSub: '总吞吐 {0}', ttft: '首字 {0}', p50: 'P50 {0}', p95: 'P95 {0}',
+    failedCount: '失败 {0} 次', cancelledCount: '取消 {0} 次',
     recordedOf: '{0} / {1} 次请求有记录', notRecorded: '未记录', vsPrevious: '上一周期 {0}', newSince: '上一周期为 0',
     exact: '精确值 {0}', tokenParts: 'Token 构成', uncached: '未命中输入', cached: '缓存命中', cacheWrite: '缓存写入',
     output: '输出', reasoning: '推理', outputPlain: '输出（不含推理）', input: '输入',
@@ -30,7 +35,7 @@ const TEXT = {
     other: '其他模型', unknownModel: '未记录模型', tipTotal: '合计', okRequests: '成功', failedRequests: '失败',
     breakdown: '用量拆分', share: '占比', avgLatency: '平均耗时', failRate: '失败率', name: '名称', sortBy: '按{0}排序',
     clickToFilter: '点一行即按它筛选', otherItems: '其他 {0} 项',
-    list: '请求明细', time: '时间', scene: '场景', bot: 'Bot', model: '模型', tokens: 'Token', duration: '耗时', state: '状态',
+    list: '请求明细', time: '时间', user: '用户', scene: '场景', bot: 'Bot', model: '模型', tokens: 'Token', duration: '耗时', state: '状态',
     page: '第 {0}–{1} 条，共 {2} 条', prev: '上一页', next: '下一页', emptyList: '没有符合条件的请求',
     status: { ok: '成功', error: '失败', cancelled: '已取消' },
     empty: '这段时间还没有模型请求', emptyFiltered: '没有符合筛选条件的请求', loadFailed: '无法读取用量', retry: '重试',
@@ -43,9 +48,12 @@ const TEXT = {
     rangeLabel: 'Range', compare: 'vs {0}', noCompare: 'All records, no comparison', zone: 'Time zone {0}',
     refresh: 'Refresh', export: 'Export CSV', exporting: 'Exporting…', exported: 'Exported {0} rows', exportFailed: 'Export failed',
     filter: 'Filter', clear: 'Clear filters', filterBy: 'Filter by {0}', remove: 'Remove filter {0}',
-    dims: { model: 'Model', provider: 'Provider', profile: 'Profile', kind: 'Scene', agent: 'Bot', status: 'Status' },
+    dims: { model: 'Model', provider: 'Provider', profile: 'Profile', kind: 'Scene', agent: 'Bot', user: 'User', status: 'Status' },
+    scopeLabel: 'Scope', scopeSelf: 'My usage', scopeAll: 'All users',
     cost: 'Total cost', costUnset: 'No prices set', costPartial: '{0} of {1} requests priced', total: 'Total tokens', requests: 'Requests',
-    latency: 'Avg. latency', failure: 'Failure rate', hitRate: 'Cache hit rate', failedCount: '{0} failed', cancelledCount: '{0} cancelled',
+    latency: 'Avg. latency', latencyTitle: 'Latency', failure: 'Failure rate', hitRate: 'Cache hit rate', hitShort: 'Cache hit',
+    throughput: 'Throughput', tps: 'Throughput', totalTpsSub: 'Total {0}', ttft: 'TTFT {0}', p50: 'P50 {0}', p95: 'P95 {0}',
+    failedCount: '{0} failed', cancelledCount: '{0} cancelled',
     recordedOf: 'Recorded for {0} of {1} requests', notRecorded: 'Not recorded', vsPrevious: 'Previous {0}', newSince: 'Previous was 0',
     exact: 'Exact {0}', tokenParts: 'Token mix', uncached: 'Uncached input', cached: 'Cache read', cacheWrite: 'Cache write',
     output: 'Output', reasoning: 'Reasoning', outputPlain: 'Output (no reasoning)', input: 'Input',
@@ -53,7 +61,7 @@ const TEXT = {
     other: 'Other models', unknownModel: 'Model not recorded', tipTotal: 'Total', okRequests: 'Succeeded', failedRequests: 'Failed',
     breakdown: 'Breakdown', share: 'Share', avgLatency: 'Avg. latency', failRate: 'Failure', name: 'Name', sortBy: 'Sort by {0}',
     clickToFilter: 'Click a row to filter by it', otherItems: '{0} more',
-    list: 'Requests', time: 'Time', scene: 'Scene', bot: 'Bot', model: 'Model', tokens: 'Tokens', duration: 'Latency', state: 'Status',
+    list: 'Requests', time: 'Time', user: 'User', scene: 'Scene', bot: 'Bot', model: 'Model', tokens: 'Tokens', duration: 'Latency', state: 'Status',
     page: '{0}–{1} of {2}', prev: 'Previous', next: 'Next', emptyList: 'No matching requests',
     status: { ok: 'OK', error: 'Failed', cancelled: 'Cancelled' },
     empty: 'No model requests in this range', emptyFiltered: 'No requests match the filters', loadFailed: 'Could not load usage', retry: 'Retry',
@@ -116,11 +124,52 @@ export function formatChange(ratio, locale) {
   return { text: `${ratio > 0 ? '+' : '−'}${shown}%`, direction: ratio > 0 ? 'up' : 'down' };
 }
 
-/** Whether a change is good, bad or neutral: more latency or failures is bad, less is good. */
+/** Whether a change is good, bad or neutral: more latency or failures is bad; higher hit rate or throughput is good. */
 export function changeTone(key, direction) {
   if (!direction || direction === 'flat') return 'neutral';
   if (key === 'avgDurationMs' || key === 'failureRate') return direction === 'up' ? 'bad' : 'good';
+  if (key === 'cacheHitRate' || key === 'outputTokensPerSec') return direction === 'up' ? 'good' : 'bad';
   return 'neutral';
+}
+
+export function rowCacheHitRate(row) {
+  if (!row || typeof row !== 'object') return null;
+  if (typeof row.cacheHitRate === 'number' && Number.isFinite(row.cacheHitRate)) return row.cacheHitRate;
+  return typeof row.input === 'number' && row.input > 0 && typeof row.cached === 'number' ? row.cached / row.input : null;
+}
+
+export function rowOutputTps(row) {
+  if (!row || typeof row !== 'object') return null;
+  if (row.status === 'error' || row.status === 'cancelled') return null;
+  if (typeof row.outputTokensPerSec === 'number' && Number.isFinite(row.outputTokensPerSec)) return row.outputTokensPerSec;
+  const durMs = typeof row.generationMs === 'number' && row.generationMs > 0 ? row.generationMs : row.durationMs;
+  if (typeof durMs === 'number' && durMs > 0 && typeof row.output === 'number' && row.output > 0) {
+    return Math.round((row.output / (durMs / 1000)) * 10) / 10;
+  }
+  if (typeof row.avgDurationMs === 'number' && row.avgDurationMs > 0 && typeof row.durationRecorded === 'number' && row.durationRecorded > 0 && typeof row.output === 'number' && row.output > 0) {
+    return Math.round((row.output / ((row.avgDurationMs * row.durationRecorded) / 1000)) * 10) / 10;
+  }
+  return null;
+}
+
+export function rowTotalTps(row) {
+  if (!row || typeof row !== 'object') return null;
+  if (row.status === 'error' || row.status === 'cancelled') return null;
+  if (typeof row.totalTokensPerSec === 'number' && Number.isFinite(row.totalTokensPerSec)) return row.totalTokensPerSec;
+  if (typeof row.durationMs === 'number' && row.durationMs > 0 && typeof row.total === 'number' && row.total > 0) {
+    return Math.round((row.total / (row.durationMs / 1000)) * 10) / 10;
+  }
+  if (typeof row.avgDurationMs === 'number' && row.avgDurationMs > 0 && typeof row.durationRecorded === 'number' && row.durationRecorded > 0 && typeof row.total === 'number' && row.total > 0) {
+    return Math.round((row.total / ((row.avgDurationMs * row.durationRecorded) / 1000)) * 10) / 10;
+  }
+  return null;
+}
+
+export function formatThroughput(tps, locale) {
+  if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0) return null;
+  const shown = tps >= 1000 ? formatCount(tps, locale)
+    : tps.toLocaleString(numberLocale(locale), { maximumFractionDigits: tps < 100 ? 1 : 0 });
+  return `${shown} tok/s`;
 }
 
 /** A cost: "¥12.35" / "$0.0042" with the currency, or a plain number without one. */
@@ -137,23 +186,30 @@ export function formatCost(value, currency, locale) {
 /** Breakdown rows sorted by `key` (a number field or "name"); rows without the value go last. */
 export function sortUsageRows(rows, key = 'total', direction = 'desc', label = row => row.label ?? '') {
   const sign = direction === 'asc' ? 1 : -1;
+  const metric = (row, k) => (k === 'cacheHitRate' ? rowCacheHitRate(row) : k === 'outputTokensPerSec' ? rowOutputTps(row) : row[k]);
   return rows.slice().sort((a, b) => {
     if (key === 'name') {
       if ((a.key === NONE) !== (b.key === NONE)) return a.key === NONE ? 1 : -1;
       return sign * String(label(a)).localeCompare(String(label(b)));
     }
-    const x = a[key], y = b[key], missingX = typeof x !== 'number', missingY = typeof y !== 'number';
+    const x = metric(a, key), y = metric(b, key), missingX = typeof x !== 'number', missingY = typeof y !== 'number';
     if (missingX || missingY) return missingX === missingY ? 0 : missingX ? 1 : -1;
     return sign * (x - y) || b.total - a.total;
   });
 }
 
+/** Default range for the usage dashboard: today first so live activity leads on open. */
+export function defaultRangeFor() {
+  return 'today';
+}
+
 /** The query string of a report request: range, custom dates, filters and the page. */
-export function usageQuery({ timeZone, range = '7d', from, to, filters = {}, offset = 0, limit = PAGE, exportCsv = false } = {}) {
+export function usageQuery({ timeZone, range = defaultRangeFor(), from, to, filters = {}, scope = null, offset = 0, limit = PAGE, exportCsv = false } = {}) {
   const query = new URLSearchParams();
   if (timeZone) query.set('timeZone', timeZone);
   query.set('range', range);
   if (range === 'custom') { query.set('from', from); query.set('to', to); }
+  if (scope === 'self' || scope === 'all') query.set('scope', scope);
   for (const key of [...USAGE_DIMENSION_IDS, 'status']) if (filters[key]) query.set(key, filters[key]);
   if (exportCsv) query.set('export', 'csv');
   else { query.set('offset', String(offset)); query.set('limit', String(limit)); }
@@ -266,11 +322,17 @@ function countNode(document, value, locale, className = 'rud-count', { interacti
   return node;
 }
 
+// Mount popovers inside the enclosing modal dialog popup when rendered inside one (so Base UI
+// inert/outside-pointer blocking never locks out the menu or date picker), otherwise <body>.
+function popoverHost(document, anchor) {
+  return anchor?.closest?.('[data-component="base-dialog-popup"], .sand-settings-dialog, dialog, [role="dialog"]') ?? document.body;
+}
+
 // A popover menu in the page's own style (not a native select): `items` are { label, hint,
 // selected, onSelect } or { heading }. Anchored below (or above) `anchor`; Escape, Tab, a click
 // outside, scrolling or resizing close it. Arrow keys move, Enter chooses.
 function openMenu(document, anchor, items, { label, className = '' } = {}) {
-  const window = document.defaultView;
+  const window = document.defaultView, host = popoverHost(document, anchor);
   const menu = el(document, 'div', { class: `rud-menu ${className}`, role: 'menu', 'aria-label': label, tabindex: -1 });
   const entries = [];
   for (const item of items) {
@@ -299,16 +361,40 @@ function openMenu(document, anchor, items, { label, className = '' } = {}) {
     else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); anchor.focus(); }
     else if (event.key === 'Tab') close();
   });
-  document.body.append(menu);
+  host.append(menu);
   anchor.setAttribute('aria-expanded', 'true');
-  place(window, anchor, menu);
+  place(window, anchor, menu, host);
   document.addEventListener('pointerdown', outside, true); window.addEventListener('resize', close); window.addEventListener('scroll', onScroll, true);
   (entries.find(entry => entry.getAttribute('aria-checked') === 'true') ?? entries[0])?.focus({ preventScroll: true });
-  return close;
+  return Object.assign(close, { anchor });
 }
-// Below the anchor, or above it when there is more room there; kept inside the window.
-function place(window, anchor, panel) {
-  const box = anchor.getBoundingClientRect(), width = panel.offsetWidth, height = panel.offsetHeight;
+// Below the anchor, or above it when there is more room there; kept inside the host/window.
+function place(window, anchor, panel, host) {
+  const box = anchor.getBoundingClientRect?.();
+  if (!box) return;
+  const width = panel.offsetWidth || 220, height = panel.offsetHeight || 260;
+  if (host && host !== anchor.ownerDocument?.body && typeof host.getBoundingClientRect === 'function') {
+    panel.style.position = 'absolute';
+    const hostRect = host.getBoundingClientRect();
+    const sx = host.offsetWidth && hostRect.width ? hostRect.width / host.offsetWidth : 1;
+    const sy = host.offsetHeight && hostRect.height ? hostRect.height / host.offsetHeight : 1;
+    const availW = host.clientWidth || host.offsetWidth || window.innerWidth;
+    const availH = host.clientHeight || host.offsetHeight || window.innerHeight;
+    const anchorLeft = (box.left - hostRect.left) / sx + (host.scrollLeft || 0);
+    const anchorTop = (box.top - hostRect.top) / sy + (host.scrollTop || 0);
+    const anchorBottom = (box.bottom - hostRect.top) / sy + (host.scrollTop || 0);
+    const viewTop = host.scrollTop || 0;
+    const below = viewTop + availH - anchorBottom - 8;
+    const above = anchorTop - viewTop - 8;
+    const up = below < Math.min(height, 240) && above > below;
+    const maxH = Math.max(160, Math.min(420, up ? above : below) - 4);
+    panel.style.maxHeight = `${maxH}px`;
+    const minLeft = (host.scrollLeft || 0) + 8;
+    const maxLeft = Math.max(minLeft, (host.scrollLeft || 0) + availW - width - 8);
+    panel.style.left = `${Math.max(minLeft, Math.min(anchorLeft, maxLeft))}px`;
+    panel.style.top = up ? `${Math.max(viewTop + 8, anchorTop - 6 - Math.min(height, maxH))}px` : `${anchorBottom + 6}px`;
+    return;
+  }
   const below = window.innerHeight - box.bottom - 8, above = box.top - 8, up = below < Math.min(height, 240) && above > below;
   panel.style.maxHeight = `${Math.max(160, Math.min(420, up ? above : below) - 4)}px`;
   panel.style.left = `${Math.max(8, Math.min(box.left, window.innerWidth - width - 8))}px`;
@@ -318,7 +404,7 @@ function place(window, anchor, panel) {
 // The custom range picker: one month, a click picks the start and a second click the end
 // (either order), days after `today` are disabled. Calls onApply(from, to).
 function openRangePicker(document, anchor, { from, to, today, locale, onApply }) {
-  const window = document.defaultView, text = textFor(locale), zh = usageLanguage(locale) === 'zh';
+  const window = document.defaultView, host = popoverHost(document, anchor), text = textFor(locale), zh = usageLanguage(locale) === 'zh';
   let start = from ?? null, end = to ?? null, hover = null;
   let [year, month] = dateParts(end ?? today);
   const panel = el(document, 'div', { class: 'rud-menu rud-picker', role: 'dialog', 'aria-label': text.ranges.custom, tabindex: -1 });
@@ -369,12 +455,12 @@ function openRangePicker(document, anchor, { from, to, today, locale, onApply })
   const outside = event => { if (!panel.contains(event.target) && !anchor.contains(event.target)) close(); };
   panel.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); anchor.focus(); } });
   draw();
-  document.body.append(panel);
+  host.append(panel);
   anchor.setAttribute('aria-expanded', 'true');
-  place(window, anchor, panel);
+  place(window, anchor, panel, host);
   document.addEventListener('pointerdown', outside, true); window.addEventListener('resize', close);
   panel.focus({ preventScroll: true });
-  return close;
+  return Object.assign(close, { anchor });
 }
 
 // ------------------------------------------------------------------------------- charts
@@ -392,7 +478,7 @@ function columnPath(x, top, width, height, radius) {
  * and tips per bucket ({ title, rows: [{ series | tone, name, value }], total }).
  */
 function trendChart(document, report, mode, width, locale) {
-  const text = textFor(locale), buckets = report.buckets ?? [], unit = report.range?.unit ?? 'day', series = seriesOf(report);
+  const text = textFor(locale), buckets = report.buckets ?? [], unit = report.range?.unit ?? (report.range?.id === 'today' ? 'hour' : 'day'), series = seriesOf(report);
   const layers = bucket => {
     if (mode === 'requests') return [{ key: 'ok', cls: 'rud-fill-ok', value: bucket.requests - bucket.failed, name: text.okRequests },
       { key: 'failed', cls: 'rud-fill-failed', value: bucket.failed, name: text.failedRequests }];
@@ -497,16 +583,18 @@ function ringChart(document, rows, total, { size = 148, limit = 6, colorOf, cent
  * called). `exportCsv(query)` returns { filename, csv } or is missing (no export button).
  * Returns { refresh, destroy }.
  */
-export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d', onUnsupported, now = () => new Date() } = {}) {
+export function mountUsageDashboard(root, { load, exportCsv, locale, range = defaultRangeFor(), scope = null, initialFilters = {}, onUnsupported, now = () => new Date() } = {}) {
   const document = root.ownerDocument, window = document.defaultView, text = textFor(locale);
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const state = { range, from: null, to: null, filters: {}, offset: 0, trend: 'model', dimension: 'model', sort: { key: 'total', direction: 'desc' },
+  const state = { range, scope, from: null, to: null, filters: { ...(initialFilters && typeof initialFilters === 'object' ? initialFilters : {}) },
+    offset: 0, trend: 'model', dimension: 'model', sort: { key: 'total', direction: 'desc' },
     report: null, loading: false, error: null, generation: 0, width: 0, exporting: false, notice: null };
   let closeMenu = null, tipNode = null, destroyed = false;
   const view = el(document, 'div', { class: 'rok-usage-view rud', 'data-state': 'loading' });
   root.replaceChildren(view);
 
-  const query = (extra = {}) => ({ timeZone, range: state.range, from: state.from, to: state.to, filters: { ...state.filters }, offset: state.offset, limit: PAGE, ...extra });
+  const showUserDimension = report => Boolean(report?.scope === 'all' && (report.multiUser === true || (report.dimensions?.user?.length ?? 0) > 1));
+  const query = (extra = {}) => ({ timeZone, range: state.range, ...(state.scope ? { scope: state.scope } : {}), from: state.from, to: state.to, filters: { ...state.filters }, offset: state.offset, limit: PAGE, ...extra });
   async function fetchReport({ page = false } = {}) {
     const generation = ++state.generation;
     state.loading = true; state.error = null;
@@ -543,7 +631,10 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
         ? formatSpan(state.from, state.to, locale, (state.report?.today ?? '').slice(0, 4)) : text.ranges[id]));
       button.addEventListener('click', () => {
         if (id === 'custom') {
+          const sameOpen = closeMenu?.anchor === button && button.getAttribute('aria-expanded') === 'true';
           closeMenu?.();
+          closeMenu = null;
+          if (sameOpen) return;
           const today = state.report?.today ?? isoToday();
           closeMenu = openRangePicker(document, button, { from: state.from, to: state.to, today, locale,
             onApply: (from, to) => { state.range = 'custom'; state.from = from; state.to = to; state.offset = 0; void fetchReport(); } });
@@ -561,8 +652,33 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
       event.preventDefault(); buttons[(at + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length].focus();
     });
     const filter = el(document, 'button', { type: 'button', class: 'rud-button', 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, icon(document, 'filter'), el(document, 'span', {}, text.filter));
-    filter.addEventListener('click', () => openFilterMenu(filter));
-    const actions = [filter];
+    filter.addEventListener('click', () => {
+      const sameOpen = closeMenu?.anchor === filter && filter.getAttribute('aria-expanded') === 'true';
+      closeMenu?.();
+      closeMenu = null;
+      if (!sameOpen) openFilterMenu(filter);
+    });
+    const actions = [];
+    if (state.report?.canViewAllUsers === true) {
+      const currentScope = state.scope ?? state.report?.scope ?? 'self';
+      const scopeSwitch = el(document, 'div', { class: 'rud-segmented rud-small rud-scope', role: 'radiogroup', 'aria-label': text.scopeLabel },
+        [['self', text.scopeSelf], ['all', text.scopeAll]].map(([id, label]) => el(document, 'button', {
+          type: 'button', role: 'radio', class: 'rud-segment', 'data-scope': id,
+          'aria-checked': currentScope === id ? 'true' : 'false',
+          onclick: () => {
+            if (currentScope === id) return;
+            state.scope = id;
+            if (id === 'self') {
+              delete state.filters.user;
+              if (state.dimension === 'user') state.dimension = 'model';
+            }
+            state.offset = 0;
+            void fetchReport();
+          },
+        }, label)));
+      actions.push(scopeSwitch);
+    }
+    actions.push(filter);
     if (exportCsv) {
       const button = el(document, 'button', { type: 'button', class: 'rud-button', disabled: state.exporting || !state.report?.requests?.total },
         icon(document, 'download'), el(document, 'span', {}, state.exporting ? text.exporting : text.export));
@@ -579,7 +695,9 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
   function openFilterMenu(anchor) {
     closeMenu?.();
     const options = state.report?.options ?? {};
-    const order = ['agent', 'kind', 'model', 'provider', 'profile', 'status'];
+    const order = showUserDimension(state.report)
+      ? ['user', 'agent', 'kind', 'model', 'provider', 'profile', 'status']
+      : ['agent', 'kind', 'model', 'provider', 'profile', 'status'];
     const items = [];
     for (const dimension of order) {
       const values = options[dimension] ?? [];
@@ -606,58 +724,94 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     }), entries.length > 1 ? el(document, 'button', { type: 'button', class: 'rud-link', onclick: () => { state.filters = {}; state.offset = 0; void fetchReport(); } }, text.clear) : null);
   }
 
-  // ---- summary cards
+  // ---- totals hero
   function change(key) {
     const report = state.report, ratio = report.changes?.[key];
     const value = formatChange(ratio, locale);
     if (!value) return null;
     const before = report.previousTotals?.[key];
-    const previous = key === 'avgDurationMs' ? formatDuration(before, locale) : key === 'failureRate' ? formatPercent(before, locale)
+    const previous = key === 'avgDurationMs' ? formatDuration(before, locale)
+      : key === 'failureRate' || key === 'cacheHitRate' ? formatPercent(before, locale)
+      : key === 'outputTokensPerSec' ? formatThroughput(before, locale)
       : key === 'cost' ? formatCost(before, report.currency, locale) : formatExactCount(before, locale);
     return el(document, 'span', { class: `rud-change rud-${changeTone(key, value.direction)} rud-${value.direction}`, title: fill(text.vsPrevious, previous ?? '—') },
       value.direction === 'flat' ? null : el(document, 'svg', { class: 'rud-change-arrow', viewBox: '0 0 10 10', width: 10, height: 10, 'aria-hidden': 'true' },
         el(document, 'path', { d: value.direction === 'up' ? 'M5 1.5L9 7H1z' : 'M5 8.5L1 3h8z', fill: 'currentColor' })), value.text);
   }
-  function card(key, label, value, { sub, changeKey = key, muted = false, wide = false } = {}) {
-    return el(document, 'div', { class: `rud-card${muted ? ' rud-muted' : ''}${wide ? ' rud-wide' : ''}`, 'data-card': key },
-      el(document, 'div', { class: 'rud-card-label' }, label),
-      el(document, 'div', { class: 'rud-card-value' }, value),
-      el(document, 'div', { class: 'rud-card-foot' }, changeKey ? change(changeKey) : null, sub ? el(document, 'span', { class: 'rud-card-sub' }, sub) : null));
+  function heroStat(key, label, value, { sub, changeKey = key, muted = false } = {}) {
+    return el(document, 'div', { class: `rud-hero-stat${muted ? ' rud-muted' : ''}`, 'data-stat': key },
+      el(document, 'div', { class: 'rud-hero-stat-label' }, label),
+      el(document, 'div', { class: 'rud-hero-stat-row' },
+        el(document, 'div', { class: 'rud-hero-stat-value' }, value),
+        changeKey ? change(changeKey) : null),
+      sub ? el(document, 'div', { class: 'rud-hero-stat-sub' }, sub) : null);
   }
-  function cards() {
-    const report = state.report, totals = report.totals, recorded = report.recorded ?? {};
+  // Unified mobile-style KPI cards + hero: requests leads, then 6 compact metric cards (including hit rate, throughput, latency).
+  function hero() {
+    const report = state.report, totals = report.totals;
     const partial = (count, all) => count && count < all ? fill(text.recordedOf, formatExactCount(count, locale), formatExactCount(all, locale)) : null;
     const costValue = report.priced ? formatCost(totals.cost ?? 0, report.currency, locale) : null;
     const latency = formatDuration(totals.avgDurationMs, locale), failure = formatPercent(totals.failureRate, locale);
-    const list = [
-      card('cost', text.cost, costValue ?? text.costUnset, { muted: !costValue, changeKey: costValue ? 'cost' : null,
-        sub: costValue && totals.costRecorded < totals.requests ? fill(text.costPartial, formatExactCount(totals.costRecorded, locale), formatExactCount(totals.requests, locale)) : null }),
-      card('total', text.total, countNode(document, totals.total, locale), { sub: totals.total >= 10000 ? `${formatExactCount(totals.total, locale)} ${text.tokensUnit}` : null }),
-      card('requests', text.requests, countNode(document, totals.requests, locale), {
-        sub: totals.cancelled ? fill(text.cancelledCount, formatExactCount(totals.cancelled, locale)) : null }),
-      card('latency', text.latency, latency ?? text.notRecorded, { changeKey: 'avgDurationMs', muted: !latency, sub: partial(totals.durationRecorded, totals.requests) }),
-      card('failure', text.failure, failure ?? text.notRecorded, { changeKey: 'failureRate', muted: !failure,
-        sub: failure ? [fill(text.failedCount, formatExactCount(totals.failed, locale)), partial(totals.statusRecorded, totals.requests)].filter(Boolean).join(' · ') : null }),
-      card('hit', text.hitRate, formatPercent(totals.cacheHitRate, locale) ?? '—', { changeKey: null,
-        sub: `${text.cached} ${formatCount(totals.cached, locale)} / ${text.input} ${formatCount(totals.input, locale)}` }),
-    ];
-    void recorded;
-    return el(document, 'div', { class: 'rud-cards' }, list);
+    const hitRate = formatPercent(rowCacheHitRate(totals), locale);
+    const outTps = formatThroughput(rowOutputTps(totals), locale), totalTps = formatThroughput(rowTotalTps(totals), locale);
+    const p50 = formatDuration(totals.p50DurationMs, locale), p95 = formatDuration(totals.p95DurationMs, locale);
+    const ttft = formatDuration(totals.avgTtftMs, locale);
+    const latencySub = [ttft ? fill(text.ttft, ttft) : null, p50 ? fill(text.p50, p50) : null, p95 ? fill(text.p95, p95) : null, partial(totals.durationRecorded, totals.requests)].filter(Boolean).join(' · ') || null;
+    const tpsSub = totalTps ? fill(text.totalTpsSub, totalTps) : null;
+    const primary = el(document, 'div', { class: 'rud-hero-main', 'data-stat': 'requests' },
+      el(document, 'div', { class: 'rud-hero-label' }, text.requests),
+      el(document, 'div', { class: 'rud-hero-figure' },
+        countNode(document, totals.requests, locale, 'rud-count rud-hero-value'),
+        change('requests')),
+      totals.cancelled ? el(document, 'div', { class: 'rud-hero-sub' }, fill(text.cancelledCount, formatExactCount(totals.cancelled, locale))) : null);
+    const secondary = el(document, 'div', { class: 'rud-hero-stats' }, [
+      heroStat('total', text.total, countNode(document, totals.total, locale), {
+        sub: totals.total >= 10000 ? `${formatExactCount(totals.total, locale)} ${text.tokensUnit}` : null,
+      }),
+      heroStat('cost', text.cost, costValue ?? text.costUnset, {
+        muted: !costValue, changeKey: costValue ? 'cost' : null,
+        sub: costValue && totals.costRecorded < totals.requests ? fill(text.costPartial, formatExactCount(totals.costRecorded, locale), formatExactCount(totals.requests, locale)) : null,
+      }),
+      heroStat('latency', text.latencyTitle, latency ?? text.notRecorded, {
+        changeKey: 'avgDurationMs', muted: !latency, sub: latencySub,
+      }),
+      heroStat('failure', text.failure, failure ?? text.notRecorded, {
+        changeKey: 'failureRate', muted: !failure,
+        sub: failure ? [fill(text.failedCount, formatExactCount(totals.failed, locale)), partial(totals.statusRecorded, totals.requests)].filter(Boolean).join(' · ') : null,
+      }),
+      heroStat('hit', text.hitRate, hitRate ?? '—', {
+        muted: !hitRate, changeKey: 'cacheHitRate',
+        sub: `${text.cached} ${formatCount(totals.cached, locale)} / ${text.input} ${formatCount(totals.input, locale)}`,
+      }),
+      heroStat('throughput', text.throughput, outTps ?? text.notRecorded, {
+        muted: !outTps, changeKey: 'outputTokensPerSec',
+        sub: tpsSub,
+      }),
+    ]);
+    return el(document, 'section', { class: 'rud-hero', 'aria-label': text.title },
+      el(document, 'div', { class: 'rud-hero-top' }, primary, secondary),
+      rangeLine());
   }
+  // Slim one-row band beneath the trend so token composition stays visible without competing with the chart.
   function mix() {
     const totals = state.report.totals, parts = tokenParts(totals), sum = totals.input + totals.output;
+    if (!sum) return null;
     const names = { uncached: text.uncached, cached: text.cached, output: text.outputPlain, reasoning: text.reasoning };
     const bar = el(document, 'div', { class: 'rud-mix-bar', role: 'img', 'aria-label': parts.map(part => `${names[part.key]} ${formatPercent(part.share, locale)}`).join('，') },
       parts.filter(part => part.value > 0).map(part => el(document, 'span', { class: `rud-mix-part rud-fill-${part.key}`, style: { 'flex-grow': String(part.value) }, title: `${names[part.key]} ${formatExactCount(part.value, locale)}` })));
-    const legend = el(document, 'div', { class: 'rud-mix-legend' }, parts.map(part => el(document, 'div', { class: 'rud-mix-item' },
-      el(document, 'i', { class: `rud-key rud-fill-${part.key}`, 'aria-hidden': 'true' }),
-      el(document, 'span', { class: 'rud-mix-name' }, names[part.key]),
-      el(document, 'strong', {}, countNode(document, part.value, locale)),
-      el(document, 'span', { class: 'rud-mix-share' }, formatPercent(part.share, locale) ?? '0%'))),
-    totals.cacheWrite ? el(document, 'div', { class: 'rud-mix-item rud-mix-note' }, el(document, 'i', { class: 'rud-key', 'aria-hidden': 'true' }),
-      el(document, 'span', { class: 'rud-mix-name' }, text.cacheWrite), el(document, 'strong', {}, countNode(document, totals.cacheWrite, locale)),
-      el(document, 'span', { class: 'rud-mix-share' }, `${formatPercent(totals.input ? totals.cacheWrite / totals.input : 0, locale)} · ${text.input}`)) : null);
-    return section(text.tokenParts, null, sum ? [bar, legend] : el(document, 'p', { class: 'rud-note' }, text.empty), 'rud-mix');
+    const legend = el(document, 'div', { class: 'rud-mix-legend' },
+      el(document, 'span', { class: 'rud-mix-title' }, text.tokenParts),
+      parts.map(part => el(document, 'span', { class: 'rud-mix-item' },
+        el(document, 'i', { class: `rud-key rud-fill-${part.key}`, 'aria-hidden': 'true' }),
+        el(document, 'span', { class: 'rud-mix-name' }, names[part.key]),
+        el(document, 'strong', {}, countNode(document, part.value, locale)),
+        el(document, 'span', { class: 'rud-mix-share' }, formatPercent(part.share, locale) ?? '0%'))),
+      totals.cacheWrite ? el(document, 'span', { class: 'rud-mix-item rud-mix-note' },
+        el(document, 'i', { class: 'rud-key', 'aria-hidden': 'true' }),
+        el(document, 'span', { class: 'rud-mix-name' }, text.cacheWrite),
+        el(document, 'strong', {}, countNode(document, totals.cacheWrite, locale)),
+        el(document, 'span', { class: 'rud-mix-share' }, `${formatPercent(totals.input ? totals.cacheWrite / totals.input : 0, locale)} · ${text.input}`)) : null);
+    return el(document, 'section', { class: 'rud-mix', 'aria-label': text.tokenParts }, bar, legend);
   }
   function section(title, accessory, body, className = '') {
     return el(document, 'section', { class: `rud-block ${className}` },
@@ -667,7 +821,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
 
   // ---- trend
   function trend() {
-    const report = state.report, unit = report.range.unit;
+    const report = state.report, unit = report.range?.unit ?? (report.range?.id === 'today' ? 'hour' : 'day');
     const modes = el(document, 'div', { class: 'rud-segmented rud-small', role: 'radiogroup', 'aria-label': text.trend },
       [['model', text.byModel], ['type', text.byType], ['requests', text.byRequests]].map(([id, label]) => el(document, 'button', { type: 'button', role: 'radio',
         class: 'rud-segment', 'aria-checked': state.trend === id ? 'true' : 'false', onclick: () => { if (state.trend !== id) { state.trend = id; renderTrend(); } } }, label)));
@@ -682,7 +836,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     if (!block || !state.report) return;
     for (const button of block.querySelectorAll('.rud-block-head .rud-segment')) button.setAttribute('aria-checked', String(button.textContent === ({ model: text.byModel, type: text.byType, requests: text.byRequests })[state.trend]));
     const holder = block.querySelector('.rud-chart'), legend = block.querySelector('.rud-legend');
-    const width = Math.max(240, Math.floor(holder.clientWidth || state.width - 40 || 560));
+    const width = Math.max(240, Math.floor(holder.clientWidth || state.width - 48 || 560));
     const chart = trendChart(document, state.report, state.trend, width, locale);
     holder.replaceChildren(chart.svg);
     holder.dataset.mode = state.trend;
@@ -734,9 +888,14 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
 
   // ---- breakdown
   function breakdown() {
-    const report = state.report, dimension = state.dimension, rows = report.dimensions?.[dimension] ?? [];
+    const report = state.report;
+    const visibleDimensions = showUserDimension(report)
+      ? USAGE_DIMENSION_IDS
+      : USAGE_DIMENSION_IDS.filter(id => id !== 'user');
+    if (!visibleDimensions.includes(state.dimension)) state.dimension = 'model';
+    const dimension = state.dimension, rows = report.dimensions?.[dimension] ?? [];
     const tabs = el(document, 'div', { class: 'rud-tabs', role: 'tablist', 'aria-label': text.breakdown },
-      USAGE_DIMENSION_IDS.map(id => el(document, 'button', { type: 'button', role: 'tab', class: 'rud-tab', 'aria-selected': id === dimension ? 'true' : 'false',
+      visibleDimensions.map(id => el(document, 'button', { type: 'button', role: 'tab', class: 'rud-tab', 'data-dim': id, 'aria-selected': id === dimension ? 'true' : 'false',
         onclick: () => { if (state.dimension !== id) { state.dimension = id; state.sort = { key: 'total', direction: 'desc' }; replace('.rud-breakdown', breakdown()); } } },
       text.dims[id], el(document, 'span', { class: 'rud-tab-count' }, String((report.dimensions?.[id] ?? []).length)))));
     const label = row => dimensionLabel(dimension, row, locale);
@@ -747,7 +906,8 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     const colorOf = row => dimension === 'model' ? `rud-s${series(row.key)}` : `rud-s${rank.get(row.key) ?? 0}`;
     const ring = ringChart(document, rows, report.totals.total, { colorOf: row => colorOf(row), centerValue: countNode(document, report.totals.total, locale, 'rud-count rud-ring-value'),
       centerLabel: text.tokensUnit, size: state.width && state.width < 520 ? 128 : 148 });
-    const columns = [['name', text.name], ['share', text.share], ['total', text.tokens], ['requests', text.requests], ['avgDurationMs', text.avgLatency],
+    const columns = [['name', text.name], ['share', text.share], ['total', text.tokens], ['requests', text.requests],
+      ['cacheHitRate', text.hitShort], ['outputTokensPerSec', text.tps], ['avgDurationMs', text.avgLatency],
       ['failureRate', text.failRate], ...(report.priced ? [['cost', text.cost]] : [])];
     const head = el(document, 'div', { class: 'rud-table-head', role: 'row' }, columns.map(([key, name]) => {
       const sorted = state.sort.key === key;
@@ -763,9 +923,21 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     const largest = Math.max(1, ...rows.map(row => row.total));
     const body = sorted.map((row, index) => {
       const active = state.filters[dimension] === row.key;
-      const meta = [fill(text.requestsUnit, formatExactCount(row.requests, locale)), `${text.avgLatency} ${formatDuration(row.avgDurationMs, locale) ?? text.notRecorded}`,
-        `${text.failRate} ${formatPercent(row.failureRate, locale) ?? text.notRecorded}`, report.priced ? formatCost(row.cost, report.currency, locale) : null].filter(Boolean).join(' · ');
-      const item = el(document, 'div', { class: `rud-table-row${active ? ' rud-active' : ''}`, role: 'row', tabindex: 0, 'data-key': row.key, 'data-meta': meta,
+      const hitStr = formatPercent(rowCacheHitRate(row), locale) ?? text.notRecorded;
+      const tpsStr = formatThroughput(rowOutputTps(row), locale) ?? text.notRecorded;
+      const latStr = formatDuration(row.avgDurationMs, locale) ?? text.notRecorded;
+      const p50Str = formatDuration(row.p50DurationMs, locale);
+      const p95Str = formatDuration(row.p95DurationMs, locale);
+      const latTip = [latStr, p50Str ? fill(text.p50, p50Str) : null, p95Str ? fill(text.p95, p95Str) : null].filter(Boolean).join(' · ');
+      const metaItems = [
+        fill(text.requestsUnit, formatExactCount(row.requests, locale)),
+        `${text.hitShort} ${hitStr}`,
+        `${text.tps} ${tpsStr}`,
+        `${text.avgLatency} ${latStr}${p95Str ? ` (${fill(text.p95, p95Str)})` : ''}`,
+        `${text.failRate} ${formatPercent(row.failureRate, locale) ?? text.notRecorded}`,
+        report.priced ? formatCost(row.cost, report.currency, locale) : null,
+      ].filter(Boolean);
+      const item = el(document, 'div', { class: `rud-table-row${active ? ' rud-active' : ''}`, role: 'row', tabindex: 0, 'data-key': row.key, 'data-meta': metaItems.join(' · '),
         title: fill(text.filterBy, `${text.dims[dimension]}：${label(row)}`), style: { '--rud-i': String(index) } },
       el(document, 'div', { class: 'rud-cell rud-col-name', role: 'cell' }, el(document, 'i', { class: `rud-swatch ${colorOf(row)}`, 'aria-hidden': 'true' }),
         el(document, 'span', { class: `rud-name${dimension === 'model' && row.key !== NONE ? ' rud-mono' : ''}${row.key === NONE ? ' rud-missing' : ''}`, title: label(row) }, label(row))),
@@ -774,9 +946,12 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
         el(document, 'span', { class: 'rud-share-text' }, formatPercent(row.share, locale) ?? '0%')),
       el(document, 'div', { class: 'rud-cell rud-col-total', role: 'cell' }, countNode(document, row.total, locale, 'rud-count', { interactive: false })),
       el(document, 'div', { class: 'rud-cell rud-col-requests', role: 'cell' }, countNode(document, row.requests, locale, 'rud-count', { interactive: false })),
-      el(document, 'div', { class: `rud-cell rud-col-avgDurationMs${row.avgDurationMs === null ? ' rud-missing' : ''}`, role: 'cell' }, formatDuration(row.avgDurationMs, locale) ?? text.notRecorded),
+      el(document, 'div', { class: `rud-cell rud-col-cacheHitRate${hitStr === text.notRecorded ? ' rud-missing' : ''}`, role: 'cell' }, hitStr),
+      el(document, 'div', { class: `rud-cell rud-col-outputTokensPerSec${tpsStr === text.notRecorded ? ' rud-missing' : ''}`, role: 'cell' }, tpsStr),
+      el(document, 'div', { class: `rud-cell rud-col-avgDurationMs${row.avgDurationMs === null ? ' rud-missing' : ''}`, role: 'cell', title: latTip }, latStr),
       el(document, 'div', { class: `rud-cell rud-col-failureRate${row.failureRate === null ? ' rud-missing' : row.failureRate >= 0.05 ? ' rud-warn' : ''}`, role: 'cell' }, formatPercent(row.failureRate, locale) ?? text.notRecorded),
-      report.priced ? el(document, 'div', { class: `rud-cell rud-col-cost${row.cost === null ? ' rud-missing' : ''}`, role: 'cell' }, formatCost(row.cost, report.currency, locale) ?? text.notRecorded) : null);
+      report.priced ? el(document, 'div', { class: `rud-cell rud-col-cost${row.cost === null ? ' rud-missing' : ''}`, role: 'cell' }, formatCost(row.cost, report.currency, locale) ?? text.notRecorded) : null,
+      el(document, 'div', { class: 'rud-row-meta' }, metaItems.map(m => el(document, 'span', { class: 'rud-meta-pill' }, m))));
       const choose = () => setFilter(dimension, active ? null : row.key);
       item.addEventListener('click', choose);
       item.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(); } });
@@ -801,7 +976,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
       full: `${day} ${parts.hour}:${parts.minute}:${parts.second}` };
   }
   function list() {
-    const report = state.report, page = report.requests, items = page.items ?? [];
+    const report = state.report, page = report.requests, items = page.items ?? [], hasUserCol = showUserDimension(report);
     const missing = value => el(document, 'span', { class: 'rud-missing' }, text.notRecorded);
     const rows = items.map((item, index) => {
       const time = requestTime(item.at), status = item.status;
@@ -810,19 +985,46 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
       const tokens = el(document, 'span', { class: 'rud-req-tokens', title: `${text.input} ${formatExactCount(item.input, locale)}（${text.cached} ${formatExactCount(item.cached, locale)}）· ${text.output} ${formatExactCount(item.output, locale)}${item.reasoning ? `（${text.reasoning} ${formatExactCount(item.reasoning, locale)}）` : ''}` },
         el(document, 'strong', {}, formatCount(item.total, locale)),
         el(document, 'span', { class: 'rud-req-io' }, `${formatCount(item.input, locale)} / ${formatCount(item.output, locale)}`));
-      const meta = [time.short, item.agent ?? text.notRecorded, item.kind ? kindLabel(item.kind, locale) : null, formatDuration(item.durationMs, locale)].filter(Boolean).join(' · ');
-      return el(document, 'div', { class: `rud-req${status === 'error' ? ' rud-req-error' : ''}`, role: 'row', 'data-meta': meta, style: { '--rud-i': String(index) } },
+      const hitStr = formatPercent(rowCacheHitRate(item), locale);
+      const tpsStr = formatThroughput(rowOutputTps(item), locale);
+      const totalTpsStr = formatThroughput(rowTotalTps(item), locale);
+      const durStr = formatDuration(item.durationMs, locale);
+      const metaItems = [
+        time.short,
+        hasUserCol ? (item.user ?? text.notRecorded) : null,
+        item.agent ?? text.notRecorded,
+        item.kind ? kindLabel(item.kind, locale) : null,
+        `${text.hitShort} ${hitStr ?? text.notRecorded}`,
+        `${text.tps} ${tpsStr ?? text.notRecorded}`,
+        `${text.duration} ${durStr ?? text.notRecorded}`,
+      ].filter(Boolean);
+      return el(document, 'div', { class: `rud-req${status === 'error' ? ' rud-req-error' : ''}`, role: 'row', 'data-meta': metaItems.join(' · '), style: { '--rud-i': String(index) } },
         el(document, 'div', { class: 'rud-cell rud-req-time', role: 'cell', title: time.full }, time.short),
+        hasUserCol ? el(document, 'div', { class: 'rud-cell rud-req-user', role: 'cell' }, item.user ? el(document, 'span', { title: item.user }, item.user) : missing()) : null,
         el(document, 'div', { class: 'rud-cell rud-req-bot', role: 'cell' }, item.agent ? el(document, 'span', { title: item.agent }, item.agent) : missing()),
         el(document, 'div', { class: 'rud-cell rud-req-kind', role: 'cell' }, item.kind ? el(document, 'span', { class: 'rud-tag' }, kindLabel(item.kind, locale)) : missing()),
         el(document, 'div', { class: 'rud-cell rud-req-model', role: 'cell' }, item.model ? el(document, 'span', { class: 'rud-mono', title: [item.model, item.profile, item.provider].filter(Boolean).join(' · ') }, item.model) : missing()),
         el(document, 'div', { class: 'rud-cell rud-req-total', role: 'cell' }, tokens),
-        el(document, 'div', { class: 'rud-cell rud-req-duration', role: 'cell' }, formatDuration(item.durationMs, locale) ?? missing()),
-        el(document, 'div', { class: 'rud-cell rud-req-status', role: 'cell' }, badge));
+        el(document, 'div', { class: 'rud-cell rud-req-hit', role: 'cell' }, hitStr ?? missing()),
+        el(document, 'div', { class: 'rud-cell rud-req-tps', role: 'cell', title: totalTpsStr ? fill(text.totalTpsSub, totalTpsStr) : undefined }, tpsStr ?? missing()),
+        el(document, 'div', { class: 'rud-cell rud-req-duration', role: 'cell' }, durStr ?? missing()),
+        el(document, 'div', { class: 'rud-cell rud-req-status', role: 'cell' }, badge),
+        el(document, 'div', { class: 'rud-row-meta' }, metaItems.map(m => el(document, 'span', { class: 'rud-meta-pill' }, m))));
     });
+    const headCols = [
+      [text.time, 'rud-req-time'],
+      ...(hasUserCol ? [[text.user, 'rud-req-user']] : []),
+      [text.bot, 'rud-req-bot'],
+      [text.scene, 'rud-req-kind'],
+      [text.model, 'rud-req-model'],
+      [text.tokens, 'rud-req-total'],
+      [text.hitShort, 'rud-req-hit'],
+      [text.tps, 'rud-req-tps'],
+      [text.duration, 'rud-req-duration'],
+      [text.state, 'rud-req-status'],
+    ];
     const head = el(document, 'div', { class: 'rud-req rud-req-head', role: 'row' },
-      [text.time, text.bot, text.scene, text.model, text.tokens, text.duration, text.state].map((name, index) =>
-        el(document, 'div', { class: `rud-cell ${['rud-req-time', 'rud-req-bot', 'rud-req-kind', 'rud-req-model', 'rud-req-total', 'rud-req-duration', 'rud-req-status'][index]}`, role: 'columnheader' }, name)));
+      headCols.map(([name, cls]) => el(document, 'div', { class: `rud-cell ${cls}`, role: 'columnheader' }, name)));
     const first = page.total ? page.offset + 1 : 0, last = Math.min(page.total, page.offset + items.length);
     const pager = el(document, 'div', { class: 'rud-pager' },
       el(document, 'span', { class: 'rud-pager-text' }, fill(text.page, formatExactCount(first, locale), formatExactCount(last, locale), formatExactCount(page.total, locale))),
@@ -831,7 +1033,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
         el(document, 'button', { type: 'button', class: 'rud-button', disabled: last >= page.total, onclick: () => goPage(1) }, el(document, 'span', {}, text.next), icon(document, 'chevronRight'))));
     return el(document, 'section', { class: 'rud-block rud-list' },
       el(document, 'div', { class: 'rud-block-head' }, el(document, 'h4', { class: 'rud-block-title' }, text.list)),
-      items.length ? el(document, 'div', { class: 'rud-req-table', role: 'table', 'aria-label': text.list }, head, rows) : el(document, 'p', { class: 'rud-note' }, text.emptyList),
+      items.length ? el(document, 'div', { class: `rud-req-table${hasUserCol ? ' rud-req-has-user' : ''}`, role: 'table', 'aria-label': text.list }, head, rows) : el(document, 'p', { class: 'rud-note' }, text.emptyList),
       page.total > PAGE || page.offset ? pager : (items.length ? el(document, 'div', { class: 'rud-pager' }, el(document, 'span', { class: 'rud-pager-text' }, fill(text.page, formatExactCount(first, locale), formatExactCount(last, locale), formatExactCount(page.total, locale)))) : null));
   }
   function goPage(delta) {
@@ -870,16 +1072,22 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     if (selector === '.rud-trend') renderTrend();
   }
   function rangeLine() {
-    const report = state.report, year = report.today.slice(0, 4);
-    const parts = [formatSpan(report.range.from, report.range.to, locale, year),
+    const report = state.report, year = (report.today ?? '').slice(0, 4);
+    const rangeName = text.ranges[report.range.id], span = formatSpan(report.range.from, report.range.to, locale, year);
+    const parts = [rangeName ? `${rangeName} · ${span}` : span,
       report.previous ? fill(text.compare, formatSpan(report.previous.from, report.previous.to, locale, year)) : text.noCompare, report.timeZone];
     return el(document, 'div', { class: 'rud-range' }, parts.map((part, index) => el(document, 'span', { class: index ? 'rud-range-extra' : 'rud-range-main' }, part)));
   }
   function renderSkeleton() {
     view.dataset.state = 'loading';
     const bone = (cls = '') => el(document, 'span', { class: `rud-bone ${cls}` });
+    const heroBone = el(document, 'section', { class: 'rud-hero rud-skeleton' },
+      el(document, 'div', { class: 'rud-hero-top' },
+        el(document, 'div', { class: 'rud-hero-main' }, bone('rud-bone-s'), bone('rud-bone-hero')),
+        el(document, 'div', { class: 'rud-hero-stats' }, Array.from({ length: 5 }, () => el(document, 'div', { class: 'rud-hero-stat' }, bone('rud-bone-s'), bone('rud-bone-m'))))),
+      el(document, 'div', { class: 'rud-range' }, bone('rud-bone-range')));
     view.replaceChildren(toolbar(), el(document, 'div', { class: 'rud-body', 'aria-busy': 'true', 'aria-label': text.title },
-      el(document, 'div', { class: 'rud-cards' }, Array.from({ length: 6 }, () => el(document, 'div', { class: 'rud-card rud-skeleton' }, bone('rud-bone-s'), bone('rud-bone-l'), bone('rud-bone-s')))),
+      heroBone,
       el(document, 'div', { class: 'rud-block rud-skeleton' }, bone('rud-bone-s'), el(document, 'div', { class: 'rud-bone-bars' },
         Array.from({ length: 18 }, (_, index) => el(document, 'span', { class: 'rud-bone', style: { height: `${30 + ((index * 37) % 60)}%` } })))),
       el(document, 'div', { class: 'rud-block rud-skeleton' }, bone('rud-bone-s'), bone('rud-bone-row'), bone('rud-bone-row'), bone('rud-bone-row'))));
@@ -898,10 +1106,10 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     const report = state.report;
     view.dataset.state = 'ready';
     const empty = !report.totals.requests;
-    const body = el(document, 'div', { class: 'rud-body rud-enter' }, rangeLine(), filterChips(), cards(),
+    const body = el(document, 'div', { class: 'rud-body rud-enter' }, filterChips(), hero(),
       empty ? el(document, 'div', { class: 'rud-state rud-empty' }, el(document, 'svg', { class: 'rud-empty-art', viewBox: '0 0 64 40', width: 64, height: 40, 'aria-hidden': 'true' },
         [8, 20, 32, 44].map((x, index) => el(document, 'rect', { x, y: 30 - index * 5, width: 8, height: 8 + index * 5, rx: 2 }))),
-      el(document, 'strong', {}, Object.keys(state.filters).length ? text.emptyFiltered : text.empty)) : [mix(), trend(), breakdown(), list()]);
+      el(document, 'strong', {}, Object.keys(state.filters).length ? text.emptyFiltered : text.empty)) : [trend(), mix(), breakdown(), list()]);
     view.replaceChildren(toolbar(), body);
     if (state.error) notice(`${text.loadFailed}：${state.error}`, true);
     if (!empty) renderTrend();
@@ -921,6 +1129,12 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
   void fetchReport();
   return {
     refresh: () => fetchReport(),
+    setFilterState: ({ range: nextRange, filters: nextFilters } = {}) => {
+      if (nextRange && USAGE_RANGE_IDS.includes(nextRange)) state.range = nextRange;
+      if (nextFilters && typeof nextFilters === 'object') state.filters = { ...nextFilters };
+      state.offset = 0;
+      return fetchReport();
+    },
     destroy: () => { destroyed = true; closeMenu?.(); resize.disconnect(); root.replaceChildren(); },
   };
 }

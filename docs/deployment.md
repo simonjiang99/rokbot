@@ -6,51 +6,48 @@ RokBot 是一个面向个人的自托管 AI 助手。Agent 服务端（Host）�
 
 ## 1. 部署 Host 和执行容器
 
-准备一台装好 Docker（含 Compose v2）的 Linux 或 macOS 服务器。本仓库是私有仓库，匿名访问 `raw.githubusercontent.com` 会失败，所以先 clone 仓库（需要访问权限），再在本地运行安装脚本：
+准备一台装好 Docker 的 Linux 或 macOS 服务器（Docker Engine 26.0+、Compose v2.26+）。Linux 只支持 amd64；ARM64 的 Linux 需要先注册 x86-64 的 QEMU/binfmt。macOS 支持 Apple Silicon，但执行桌面以模拟 amd64 运行，`deploy.py doctor` 会把它标成 `emulated-amd64`。默认走**源码模式**：在服务器上直接从源码构建 Host 和执行桌面两个容器，不依赖任何预构建镜像，也不需要登录任何镜像仓库。
+
+仓库是公开的，直接 clone 即可（不需要 GitHub 账号），然后在 `host/` 目录用 `deploy.py` 部署：
 
 ```bash
 # 克隆仓库；已登录 GitHub CLI 时可以用 gh
 gh repo clone hongfaqiu/rokbot rokbot-src
 # 没有 gh 时用 git：git clone https://github.com/hongfaqiu/rokbot.git rokbot-src
 
-mkdir rokbot && cd rokbot
-bash ../rokbot-src/host/release/install-images.sh --local
+cd rokbot-src/host
+python3 deploy.py doctor   # 检查 Docker、Compose 版本、架构和桌面兼容性
+python3 deploy.py init     # 写入 ~/rokbot/.env，不会覆盖已有实例
+python3 deploy.py up       # 构建并启动 Host 和执行桌面
+python3 deploy.py setup-key  # 读取一次性初始化密钥
 ```
 
-`--local` 让脚本直接复制仓库里的 `docker-compose.images.yml` 和 `.env.images.example`，不再联网下载这两个文件。预构建镜像同样需要访问权限，拉取前先登录 GHCR，令牌需要 `read:packages` 权限：
+首次构建会从官方公开来源下载原版文件并严格校验，需要 Python 3.9+（`deploy.py` 实测在 3.9 上可用，官方推荐 3.10+）、Docker Engine 26.0+、Compose v2.26+，以及较多可用磁盘空间（由构建缓存和镜像占用，具体量取决于机器）；构建期间需要能访问原版文件来源。构建之后 Compose 使用本地的 `rokbot-host:local` 和 `rokbot-box-input:7891cb0`，不再需要拉取任何镜像。`up` 依次完成以下工作：
 
-```bash
-echo "$GHCR_TOKEN" | docker login ghcr.io -u <GitHub 用户名> --password-stdin
-```
+1. 下载并校验原版文件，构建 Host 镜像和桌面镜像；
+2. 启动 Host 和 `box` 容器；
+3. 如果 Compose 支持，等待健康检查通过；
+4. 打印管理页和网页版的地址。
 
-无法拉取镜像时，可以改为在服务器上从源码构建，见 [`docs/AI-INSTALL.md`](AI-INSTALL.md)。
-
-脚本依次完成以下工作：
-
-1. 生成 `.env`（权限 0600）并填好随机密钥；
-2. 拉取镜像；
-3. 启动 Host 和 `box` 容器；
-4. 如果 Compose 支持，等待健康检查通过；
-5. 打印管理页和网页版的地址。
+**ARM 机器**：Host 镜像支持 `linux/arm64`，但执行桌面 `box` 基于上游 Cursor 官方镜像（`public.ecr.aws/k0i0n2g5/cursorenvironments/universal`），只有 amd64。ARM64 Linux 需注册 `qemu-user-static binfmt-support` 并 `sudo update-binfmts --enable qemu-x86_64`，Apple Silicon 需启用 Rosetta；`doctor` 的 `desktop` 显示 `emulated-amd64` 才算就绪（实验，速度取决于任务）。要更稳就分开部署：ARM 机用 `--host-only`（`doctor` 也加）只跑 Host，执行桌面放到另一台 amd64 Linux，见 [`host/README.md`](../host/README.md) 的「分开部署执行电脑」。README 的「快速开始」和 [AI 助手部署手册](AI-INSTALL.md)、[常见问题](faq.md) 有同样说明。
 
 > [!TIP]
 > - **交给 AI 部署**：把 [`docs/AGENT_DEPLOY.md`](AGENT_DEPLOY.md) 发给 Claude Code、Cursor、Codex 等 AI 编程助手，它会按手册完成环境检查、部署和验收。
-> - **常用参数**：
->   - 上面的命令已经带了 `--local`；去掉它，脚本会改从 `raw.githubusercontent.com` 下载模板，私有仓库下匿名访问会失败；
->   - 想先改配置再启动，用 `--prepare-only`，改完后去掉它重新运行（保留 `--local`）；
->   - 离线环境，先用 `docker load` 导入镜像，再用 `--offline`。
-> - **镜像加速和代理**：在 `.env` 中设置 `ROKBOT_HOST_IMAGE` / `ROKBOT_BOX_IMAGE` 换成镜像地址，或设置 `HTTP_PROXY` / `HTTPS_PROXY`。
+> - **用 `rokbot` 命令行**：`npx rokbot init --mode source` 会 clone 仓库、写入配置，之后的启动和更新同样由 `host/deploy.py` 完成（也可以用 `npx rokbot up`），见[命令行工具](cli.md)。
+> - **离线构建**：已有原版文件时，用 `python3 deploy.py up --host-archive <host.tgz> --box-archive <box.tar.gz>` 跳过下载，全离线的预缓存说明见 [`host/README.md`](../host/README.md)。
+> - **镜像模式**（可选）：本仓库不发布容器镜像。只有你已经有 Host 和 box 两个镜像（自己用 `host/release/build-docker.py` 构建、`docker load` 导入，或别人提供）时，才改用镜像模式的 Compose 文件启动，并在 `.env` 里填 `ROKBOT_HOST_IMAGE` 和 `ROKBOT_BOX_IMAGE`；两项留空时 `install-images.sh` 会直接报错。两种方式二选一。
 
 ## 2. 初始化 Host 并连接客户端
 
-1. 读取一次性初始化密钥：
+1. 读取一次性初始化密钥（源码模式下由 `deploy.py` 读取）：
    ```bash
-   docker compose --env-file .env -f docker-compose.images.yml exec -T host cat /data/setup-key
+   cd rokbot-src/host
+   python3 deploy.py setup-key
    ```
 2. 用浏览器打开管理页 `http://127.0.0.1:18080/admin`，输入初始化密钥，设置管理员密码（12–128 位）。
 3. 连接客户端：
    - **原生客户端**：先按[客户端获取与构建](clients.md#获取客户端)取得客户端。在管理页「设备与通知」创建 6 位配对码，在 macOS、Windows、Linux、Android 或 iOS 客户端中输入 Host 地址和配对码；也可以直接用管理员密码登录。
-   - **网页版**：默认启用，地址是 `http://127.0.0.1:18081/web/`。预构建镜像不包含网页版界面包，第一次使用前需要按 [`web/README.md`](../web/README.md) 生成界面包，并在管理页「网页版」上传。
+   - **网页版**：默认启用，地址是 `http://127.0.0.1:18081/web/`。网页版界面包不在默认构建里，第一次使用前需要按 [`web/README.md`](../web/README.md) 生成界面包，并在管理页「网页版」上传（源码模式下也可以在 `deploy.py up` 时加 `--web-bundle` 直接打进镜像）。
 
 ## 3. 配置模型
 
@@ -62,9 +59,29 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u <GitHub 用户名> --password-stdin
 
 保存后就可以创建 Bot、开始对话了。
 
+## 4. Bot 的电脑（VNC）
+
+「Bot 的电脑」的实时画面由 Host 转发到 `box` 容器里的 noVNC。`box` 里有两个 noVNC 实例，**只能指向第二个**：
+
+| 端口 | 是什么 | 能否切换显示 |
+| --- | --- | --- |
+| `6080` | 镜像自带的 noVNC，固定指向 :1（镜像自检用的空桌面） | 不能。它没有 token 插件，`?token=N` 被忽略，永远显示 :1 |
+| `6081` | 共享 noVNC（`start-desktop.sh` 在设置了 `SAND_NOVNC_TOKEN` 时启动） | 能。按 token 选显示：token 目录里是 `N: localhost:<5900 + N>`，`?token=2` → `localhost:5902` |
+
+Bot 实际操作的会话桌面是 :2、:3…，所以 Host 必须指向 6081。`compose.yaml` 和 `docker-compose.images.yml` 现在把两个查看槽都默认成 `http://box:6081`：
+
+```yaml
+ROKBOT_VNC_URL: ${ROKBOT_VNC_URL:-http://box:6081}
+ROKBOT_FORK_VNC_URL: ${ROKBOT_FORK_VNC_URL:-http://box:6081}
+```
+
+**升级注意**：升级前部署的 `.env` 或旧 compose 文件里若写着 `ROKBOT_VNC_URL: http://box:6080`，这个值会覆盖默认值。请改成 `http://box:6081`（`ROKBOT_FORK_VNC_URL` 原本就是 6081，可保持不变），再重建 Host（`host/deploy.py update`，或不带 `--no-recreate` 的 `docker compose up -d host`）才生效。Host 启动时会把这个误配置记进日志（`[vnc] ...`），而电脑画面会一直停在空桌面。
+
+两个变量语义相同（都要 6081），只是保留 `ROKBOT_FORK_VNC_URL` 以兼容老部署和分槽覆盖；已经没有理由再让它们填不同端口。
+
 ## 进阶部署与运维
 
-- AI 编程助手执行手册（环境检查、预构建镜像、源码构建、发版与排障）：[`docs/AGENT_DEPLOY.md`](AGENT_DEPLOY.md)
+- AI 编程助手执行手册（环境检查、源码构建、可选预构建镜像、发版与排障）：[`docs/AGENT_DEPLOY.md`](AGENT_DEPLOY.md)
 - 使用 `host/deploy.py` 源码部署、分机部署与数据卷备份恢复：[`docs/AI-INSTALL.md`](AI-INSTALL.md)
 - 外网访问、局域网连接与数据备份常见问题：[`docs/faq.md`](faq.md)
 - 部署安全建议与漏洞报告：[`SECURITY.md`](../SECURITY.md)

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { align, mapRange } from '../tools/byte-align.mjs';
 import { replaceAsarIntegrity } from '../patchers/desktop/pe.mjs';
 import { writeZip } from '../patchers/desktop/zip.mjs';
-import { titleBarOverlay, windowChrome, initialLink, agentFromLink } from '../../mac/clients/desktop/platform.mjs';
+import { titleBarOverlay, windowChrome, connectWindowChrome, windowHandlers, presentWindow, buildWindowsToastXml, initialLink, agentFromLink } from '../../mac/clients/desktop/platform.mjs';
 import { windowsNativeCodex, findCodex } from '../../mac/clients/desktop/codex-process.mjs';
 import { remoteAttachmentPath } from '../../mac/clients/desktop/attachments.mjs';
 import { loadLocalExecDaemon } from '../../mac/clients/desktop/local-exec.mjs';
@@ -76,7 +76,7 @@ test('the zip archive round-trips names, contents and the version comment', asyn
     await writeFile(path.join(source, 'Grok Bot.exe'), Buffer.alloc(4096, 7));
     await writeFile(path.join(source, 'resources', '中文', 'note.txt'), 'hello');
     const archive = path.join(root, 'out.zip');
-    const { entries } = await writeZip(source, archive, { prefix: 'RokBot Local', comment: '0.71.2' });
+    const { entries } = await writeZip(source, archive, { prefix: 'RokBot', comment: '0.71.2' });
     assert.equal(entries, 2);
     const bytes = await readFile(archive);
     const end = bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
@@ -91,16 +91,42 @@ test('the zip archive round-trips names, contents and the version comment', asyn
       files[name] = method === 8 ? inflateRawSync(body) : body;
       at += 46 + nameLength + bytes.readUInt16LE(at + 30) + bytes.readUInt16LE(at + 32);
     }
-    assert.deepEqual(Object.keys(files).sort(), ['RokBot Local/Grok Bot.exe', 'RokBot Local/resources/中文/note.txt']);
-    assert.equal(files['RokBot Local/resources/中文/note.txt'].toString(), 'hello');
-    assert.ok(files['RokBot Local/Grok Bot.exe'].equals(Buffer.alloc(4096, 7)));
+    assert.deepEqual(Object.keys(files).sort(), ['RokBot/Grok Bot.exe', 'RokBot/resources/中文/note.txt']);
+    assert.equal(files['RokBot/resources/中文/note.txt'].toString(), 'hello');
+    assert.ok(files['RokBot/Grok Bot.exe'].equals(Buffer.alloc(4096, 7)));
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('Windows chrome follows the original title-bar overlay values', () => {
   assert.deepEqual(titleBarOverlay('#111111'), { color: '#111111', symbolColor: '#FFFFFF', height: 51 });
   assert.deepEqual(titleBarOverlay('#ffffff'), { color: '#ffffff', symbolColor: '#000000', height: 51 });
+  assert.deepEqual(titleBarOverlay('#ffffff', false, { modal: true }), { color: '#00000000', symbolColor: '#FFFFFF', height: 51 });
+  assert.deepEqual(titleBarOverlay('#111111', false, { modal: true }), { color: '#00000000', symbolColor: '#FFFFFF', height: 51 });
   assert.equal(titleBarOverlay('#111111', true).height, 43);
+
+  const overlays = [];
+  const fakeWin = {
+    isDestroyed: () => false,
+    isFullScreen: () => false,
+    isMaximized: () => false,
+    on() {},
+    setTitleBarOverlay: value => overlays.push(value),
+  };
+  const chrome = windowHandlers(fakeWin, '#ffffff', { platform: 'win32' });
+  chrome.setModalScrim(true);
+  assert.deepEqual(overlays.at(-1), { color: '#00000000', symbolColor: '#FFFFFF', height: 51 });
+  chrome.setModalScrim(false);
+  assert.deepEqual(overlays.at(-1), { color: '#ffffff', symbolColor: '#000000', height: 51 });
+  assert.deepEqual(connectWindowChrome('win32', '#ffffff'), {
+    frame: false,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#ffffff', symbolColor: '#000000', height: 42 },
+  });
+  assert.deepEqual(connectWindowChrome('win32', '#111113'), {
+    frame: false,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#111113', symbolColor: '#FFFFFF', height: 42 },
+  });
   assert.deepEqual(windowChrome('#111111', 'win32').frame, false);
   assert.deepEqual(windowChrome('#111111', 'darwin'), { frame: true, titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 15 } });
   assert.equal(initialLink(['Grok Bot.exe', '--flag', 'rokbot-local://agent/abc']), 'rokbot-local://agent/abc');
@@ -163,4 +189,61 @@ module.exports = { make, dir: __dirname };`);
   assert.equal(warnMock.mock.callCount(), 0);
   assert.equal(win123.make(true, { powershellUtf8Console: true }).utf8Console, true);
   assert.equal(win123.dir, directory);
+});
+
+test('presentWindow restores, shows, and raises windows across platforms without losing alwaysOnTop', () => {
+  const winCalls = [];
+  let minimized = true;
+  let alwaysOnTop = false;
+  const winStub = {
+    isDestroyed: () => false,
+    isMinimized: () => minimized,
+    isAlwaysOnTop: () => alwaysOnTop,
+    restore: () => { minimized = false; winCalls.push('restore'); },
+    show: () => { winCalls.push('show'); },
+    setAlwaysOnTop: value => { alwaysOnTop = value; winCalls.push(`alwaysOnTop:${value}`); },
+    moveTop: () => { winCalls.push('moveTop'); },
+    focus: () => { winCalls.push('focus'); },
+  };
+  presentWindow(winStub, { platform: 'win32' });
+  assert.deepEqual(winCalls, ['restore', 'show', 'alwaysOnTop:true', 'moveTop', 'focus', 'alwaysOnTop:false']);
+  assert.equal(alwaysOnTop, false);
+
+  // If the window started hidden and Windows brings it back iconic during show(), restore() runs after show() too.
+  const hiddenCalls = [];
+  let becomesIconicOnShow = false;
+  presentWindow({
+    isDestroyed: () => false,
+    isMinimized: () => becomesIconicOnShow,
+    isAlwaysOnTop: () => true,
+    restore: () => { becomesIconicOnShow = false; hiddenCalls.push('restore'); },
+    show: () => { becomesIconicOnShow = true; hiddenCalls.push('show'); },
+    setAlwaysOnTop: value => hiddenCalls.push(`alwaysOnTop:${value}`),
+    moveTop: () => hiddenCalls.push('moveTop'),
+    focus: () => hiddenCalls.push('focus'),
+  }, { platform: 'win32' });
+  assert.deepEqual(hiddenCalls, ['show', 'restore', 'moveTop', 'focus']);
+
+  // macOS steals app focus and raises the window.
+  const macCalls = [];
+  presentWindow({
+    isDestroyed: () => false,
+    isMinimized: () => false,
+    show: () => macCalls.push('show'),
+    moveTop: () => macCalls.push('moveTop'),
+    focus: () => macCalls.push('focus'),
+  }, { platform: 'darwin', focusApp: opts => macCalls.push(`appFocus:${JSON.stringify(opts)}`) });
+  assert.deepEqual(macCalls, ['show', 'appFocus:{"steal":true}', 'moveTop', 'focus']);
+});
+
+test('buildWindowsToastXml escapes special characters and sets silent protocol activation', () => {
+  const xml = buildWindowsToastXml({
+    title: 'Bot & <A>',
+    body: 'Line "1" & \'2\'',
+    launchUrl: 'rokbot-local://agent/bot_1&x',
+  });
+  assert.match(xml, /^<toast activationType="protocol" launch="rokbot-local:\/\/agent\/bot_1&amp;x">/);
+  assert.match(xml, /<text>Bot &amp; &lt;A&gt;<\/text>/);
+  assert.match(xml, /<text>Line &quot;1&quot; &amp; &apos;2&apos;<\/text>/);
+  assert.match(xml, /<audio silent="true"\/>/);
 });

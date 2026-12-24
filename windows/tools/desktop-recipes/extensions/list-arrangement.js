@@ -1,62 +1,34 @@
-
 // Session list arrangement, appended to the original 1.2.3 app module (desktop and Web).
 // "default" keeps the official sidebar: pinned Bots, the user's sections, row recency.
-// "activity" lists Bots and groups by their last chat message, newest first, in three
-// groups: waiting on you (a question, form or approval card, a handoff, or a running turn),
-// unread, read. The choice and folded groups are kept in this client's localStorage.
+// "activity" lists Bots by their last chat message, newest first, in the four groups of the
+// Android client, in its order:
+//   Needs attention (pendingAction / awaitingUserResponse) -> In progress (isRunning /
+//   isComposingMessage) -> Unread (hasUnread / unreadThreadCount) -> Read.
+// The groups and the membership rule come from mac/clients/desktop/list-groups.cjs (prepended
+// ahead of this file by the recipe), so the desktop and the Android list cannot drift apart.
 // Signals follow the official client: awaitingUserResponse is "Needs attention", isRunning /
 // isComposingMessage is "working", hasUnread / unreadThreadCount is "Unread". The Host adds
 // pendingAction (open cards) and lastMessageAt (host/runtime/list-arrangement.mjs).
 const ROK_LIST_STORAGE_KEY = 'rokbot.listArrangement.v1';
 const ROK_LIST_MODES = ['default', 'activity'];
-const ROK_LIST_GROUPS = [
-  { id: 'rokbot:pending', kind: 'pending', zh: '待处理', en: 'Needs attention' },
-  { id: 'rokbot:unread', kind: 'unread', zh: '未读', en: 'Unread' },
-  { id: 'rokbot:read', kind: 'read', zh: '已读', en: 'Read' },
-];
+const ROK_LIST_GROUPS = RokBotListGroups.LIST_GROUPS.map(group => ({
+  id: `rokbot:${group.kind}`, kind: group.kind, zh: group.zh, en: group.en,
+}));
 
 function rokListIsGroupId(id) {
   return typeof id === 'string' && ROK_LIST_GROUPS.some(group => group.id === id);
 }
 
-function rokListNumber(value) {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? number : 0;
-}
-
-/** 0: waits on the user, 1: working, null: nothing pending. */
-function rokListPendingRank(agent) {
-  if (agent?.awaitingUserResponse != null || agent?.pendingAction != null) return 0;
-  if (agent?.isRunning === true || agent?.isComposingMessage === true) return 1;
-  return null;
-}
-
-function rokListIsUnread(agent) {
-  return agent?.hasUnread === true || rokListNumber(agent?.unreadThreadCount) > 0;
-}
-
-/** When the last chat message was written; a Bot without messages ranks on its creation. */
-function rokListLastMessageAt(agent) {
-  const at = Math.max(rokListNumber(agent?.lastMessageAt), rokListNumber(agent?.lastActivityAt));
-  return at > 0 ? at : rokListNumber(agent?.createdAt);
-}
-
+/** The Android membership rule (mac/clients/desktop/list-groups.cjs). */
 function rokListGroupOf(agent) {
-  if (rokListPendingRank(agent) !== null) return 'pending';
-  return rokListIsUnread(agent) ? 'unread' : 'read';
+  return RokBotListGroups.groupOf(agent);
 }
 
 /** The agents in list order and the non-empty groups that hold them. */
 function rokArrangeAgents(agents) {
-  const rows = (Array.isArray(agents) ? agents : []).filter(agent => agent != null && typeof agent.id === 'string');
-  const groupIndex = kind => ROK_LIST_GROUPS.findIndex(group => group.kind === kind);
-  const keyed = rows.map((agent, index) => ({ agent, index, group: groupIndex(rokListGroupOf(agent)),
-    rank: rokListPendingRank(agent) ?? 0, at: rokListLastMessageAt(agent) }));
-  keyed.sort((a, b) => a.group - b.group || a.rank - b.rank || b.at - a.at || a.index - b.index);
-  const ordered = keyed.map(item => item.agent);
-  const groups = ROK_LIST_GROUPS.map((group, index) => ({ id: group.id, kind: group.kind,
-    agentIds: keyed.filter(item => item.group === index).map(item => item.agent.id) })).filter(group => group.agentIds.length > 0);
-  return { agents: ordered, groups };
+  const { agents: ordered, groups } = RokBotListGroups.arrangeAgents(agents);
+  const idOf = kind => ROK_LIST_GROUPS.find(group => group.kind === kind).id;
+  return { agents: ordered, groups: groups.map(group => ({ id: idOf(group.kind), kind: group.kind, agentIds: group.agentIds })) };
 }
 
 function rokListGroupName(id, text) {
@@ -69,6 +41,14 @@ function rokListGroupName(id, text) {
 function rokListSections(groups, collapsed, text) {
   return groups.map(group => ({ id: group.id, name: rokListGroupName(group.id, text), agentIds: group.agentIds,
     isCollapsed: collapsed.includes(group.id) }));
+}
+
+/**
+ * When the last chat message was written; a Bot without messages ranks on its creation. Kept for
+ * the recipe's rank hook and the tests; the ordering itself is the shared helper's.
+ */
+function rokListLastMessageAt(agent) {
+  return RokBotListGroups.lastMessageAt(agent);
 }
 
 function rokListParse(raw) {
@@ -150,24 +130,24 @@ function rokArrangeSidebar(input, state, text) {
   };
 }
 
-// React glue for the app module (X is its React).
+// React glue for the app module (Z is its React).
 function RokUseListArrangement() {
   const store = rokListStore();
-  return X.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  return Z.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 }
 
 function RokUseArrangedSidebar(input) {
   const state = RokUseListArrangement();
   const { visibleAgents, sidebarSections, setSectionCollapsed, editSections } = input;
-  return X.useMemo(() => rokArrangeSidebar({ visibleAgents, sidebarSections, setSectionCollapsed, editSections }, state, grokText),
+  return Z.useMemo(() => rokArrangeSidebar({ visibleAgents, sidebarSections, setSectionCollapsed, editSections }, state, grokText),
     [state, visibleAgents, sidebarSections, setSectionCollapsed, editSections]);
 }
 
 // Settings reads the same store before the sidebar first renders.
 try { rokListStore(); } catch {}
 
-// Quick toggle in the list header, left of Search: the official round header button (OT) with
-// its selected state, the official tooltip (le) and the header button style (qA.newButton).
+// Quick toggle in the list header, left of Search: the official round header button (ui) with
+// its selected state, the official tooltip (Cs) and the header button style (V8.newButton).
 // It reads and writes the same store as Settings > General > Chat list.
 // Draws a bell glyph on the 16 px grid of the official icons with their ~1.3 px stroke;
 // the bell body fills in while the arrangement is on.
@@ -186,13 +166,13 @@ function RokBellGlyph({ isOn }) {
   const line = (width = 1.3, fill = 'none') => ({ fill, stroke: 'currentColor', strokeWidth: width, strokeLinecap: 'round', strokeLinejoin: 'round' });
   const parts = [
     // Bell body: outlined while off, filled while on.
-    Z.jsx('path', { d: 'M8 2.2a3.8 3.8 0 0 0-3.8 3.8v2.5c0 .9-.4 1.8-1.1 2.4l-.4.4h10.6l-.4-.4c-.7-.6-1.1-1.5-1.1-2.4V6A3.8 3.8 0 0 0 8 2.2Z', ...line(1.3, isOn ? 'currentColor' : 'none') }, 'body'),
+    $.jsx('path', { d: 'M8 2.2a3.8 3.8 0 0 0-3.8 3.8v2.5c0 .9-.4 1.8-1.1 2.4l-.4.4h10.6l-.4-.4c-.7-.6-1.1-1.5-1.1-2.4V6A3.8 3.8 0 0 0 8 2.2Z', ...line(1.3, isOn ? 'currentColor' : 'none') }, 'body'),
     // Bell clapper.
-    Z.jsx('path', { d: 'M6.4 13.1a1.7 1.7 0 0 0 3.2 0', ...line(1.3) }, 'clapper'),
+    $.jsx('path', { d: 'M6.4 13.1a1.7 1.7 0 0 0 3.2 0', ...line(1.3) }, 'clapper'),
   ];
-  return Z.jsx('span', {
+  return $.jsx('span', {
     'aria-hidden': true, className: ROK_LIST_ICON_CLASS, 'data-size': 'lg', 'data-rokbot-icon': 'bell',
-    children: Z.jsx('svg', { width: 16, height: 16, viewBox: '0 0 16 16', focusable: 'false', 'aria-hidden': true, children: parts }),
+    children: $.jsx('svg', { width: 16, height: 16, viewBox: '0 0 16 16', focusable: 'false', 'aria-hidden': true, children: parts }),
   });
 }
 
@@ -201,9 +181,9 @@ function RokListModeButton() {
   const store = rokListStore();
   const isOn = state.mode === 'activity';
   const { label, tooltip } = rokListToggleText(isOn, grokText);
-  return Z.jsx(le, { content: tooltip, children: Z.jsx(OT, {
+  return $.jsx(Cs, { content: tooltip, children: $.jsx(ui, {
     'aria-label': label, 'aria-pressed': isOn, isSelected: isOn, className: ROK_LIST_TOGGLE_CLASS,
-    'data-rokbot-list-mode': state.mode, glyph: Z.jsx(RokBellGlyph, { isOn }), onClick: () => store.toggle(),
-    style: qA.newButton,
+    'data-rokbot-list-mode': state.mode, glyph: $.jsx(RokBellGlyph, { isOn }), onClick: () => store.toggle(),
+    style: V8.newButton,
   }) });
 }

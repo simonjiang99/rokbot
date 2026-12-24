@@ -1,23 +1,23 @@
 
-// Appended to the original 1.3.0 app module. X, Z, BS, Yt, DD, OD, yXr, MPt, IN
-// and Pw are its React, JSX runtime, ReactDOM portal, portal container, banner,
+// Appended to the original 1.11.1 app module. Z, $, yh, Hf, wm, Rc, i1n, HVt, LY
+// and ts are its React, JSX runtime, ReactDOM portal, portal container, banner,
 // banner action button, banner style, single/multi-line Bot fields and dialog parts.
 const __rokLibraryChunk = typeof ROK_LIBRARY_CHUNK === 'string'
   ? ROK_LIBRARY_CHUNK
-  : './chunk-bot-store-files-library-Buv97Hok.js';
+  : './chunk-bot-store-files-library-D1yYe6-Y.js';
 const __rokGeneralPaneChunk = typeof ROK_GENERAL_PANE_CHUNK === 'string'
   ? ROK_GENERAL_PANE_CHUNK
-  : './chunk-general-pane-CZkpGQLQ.js';
-const GrokLibraryFiles = X.lazy(() => import(__rokLibraryChunk)
+  : './chunk-general-pane-Q16uu6SR.js';
+const GrokLibraryFiles = Z.lazy(() => import(__rokLibraryChunk)
   .then(module => ({ default: module.GrokLibraryFiles })));
-const RokModelConfigModal = X.lazy(() => import(__rokGeneralPaneChunk)
+const RokModelConfigModal = Z.lazy(() => import(__rokGeneralPaneChunk)
   .then(module => ({ default: module.RokModelConfigModal })));
 
 function RokNeedsModelBanner() {
-  const [banner, setBanner] = X.useState({ needsModel: false, canConfigureModel: true, dismissed: false });
-  const aliveRef = X.useRef(true);
-  const prevNeedsRef = X.useRef(false);
-  const refresh = X.useCallback(async () => {
+  const [banner, setBanner] = Z.useState({ needsModel: false, canConfigureModel: true, dismissed: false });
+  const aliveRef = Z.useRef(true);
+  const prevNeedsRef = Z.useRef(false);
+  const refresh = Z.useCallback(async () => {
     const getLocalStatus = globalThis.window?.localBot?.getLocalStatus;
     if (typeof getLocalStatus !== 'function') return;
     try {
@@ -44,7 +44,7 @@ function RokNeedsModelBanner() {
       }
     }
   }, []);
-  X.useEffect(() => {
+  Z.useEffect(() => {
     aliveRef.current = true;
     void refresh();
     const unsubConn = typeof globalThis.window?.localBot?.onConnectionChanged === 'function'
@@ -69,15 +69,15 @@ function RokNeedsModelBanner() {
       globalThis.window?.localBot?.openManagement?.();
     }
   };
-  const content = Z.jsx('div', {
+  const content = $.jsx('div', {
     className: 'sand-ixxii4 sand-oa08wk sand-1w1tb2m sand-cqcyey sand-78zum5 sand-l56j7k sand-1hr3lfm sand-1a733ie sand-47corl',
     'data-needs-model-banner': '',
     style: { position: 'fixed', top: 16, left: '50%', transform: 'translateX(-50%)', zIndex: 1000, pointerEvents: 'none', maxWidth: 'calc(100vw - 32px)' },
-    children: Z.jsx('div', {
+    children: $.jsx('div', {
       className: 'sand-euugli sand-ezivpi sand-193iq5w',
       style: { pointerEvents: 'auto' },
-      children: Z.jsx(DD, {
-        actions: Z.jsx(OD, {
+      children: $.jsx(wm, {
+        actions: $.jsx(Rc, {
           kind: 'primary',
           onClick: openAction,
           children: banner.canConfigureModel
@@ -94,18 +94,18 @@ function RokNeedsModelBanner() {
         },
         role: 'status',
         sentiment: 'warning',
-        style: yXr?.passThrough,
+        style: i1n?.passThrough,
         title: grokText('尚未配置对话模型', 'No chat model configured'),
       }),
     }),
   });
-  const container = (typeof Yt === 'function' ? Yt() : null) ?? globalThis.document?.body ?? null;
-  return container && typeof BS?.createPortal === 'function' ? BS.createPortal(content, container) : content;
+  const container = (typeof Hf === 'function' ? Hf() : null) ?? globalThis.document?.body ?? null;
+  return container && typeof yh?.createPortal === 'function' ? yh.createPortal(content, container) : content;
 }
 
 function RokModelConfigHost() {
-  const [open, setOpen] = X.useState(() => Boolean(globalThis.window?.__rokLocalModelConfigRequested));
-  X.useEffect(() => {
+  const [open, setOpen] = Z.useState(() => Boolean(globalThis.window?.__rokLocalModelConfigRequested));
+  Z.useEffect(() => {
     if (globalThis.window) globalThis.window.__rokModelModalHostMounted = true;
     const onRequest = () => {
       if (globalThis.window) globalThis.window.__rokLocalModelConfigRequested = false;
@@ -119,9 +119,9 @@ function RokModelConfigHost() {
     };
   }, []);
   if (!open) return null;
-  return Z.jsx(X.Suspense, {
+  return $.jsx(Z.Suspense, {
     fallback: null,
-    children: Z.jsx(RokModelConfigModal, {
+    children: $.jsx(RokModelConfigModal, {
       open: true,
       onOpenChange: next => {
         if (!next && globalThis.window) globalThis.window.__rokLocalModelConfigRequested = false;
@@ -133,31 +133,31 @@ function RokModelConfigHost() {
 }
 
 function GrokLocalSettings({ agent }) {
-  const [filesOpen, setFilesOpen] = X.useState(false);
-  const [error, setError] = X.useState('');
-  const [saving, setSaving] = X.useState(false);
+  const [filesOpen, setFilesOpen] = Z.useState(false);
+  const [error, setError] = Z.useState('');
+  const [saving, setSaving] = Z.useState(false);
   const save = async fields => {
     setSaving(true); setError('');
     try { await window.localBot.updateProfile(agent.id, fields); }
     catch (failure) { setError(failure.message || grokText('保存失败，请重试。', 'Could not save. Try again.')); }
     finally { setSaving(false); }
   };
-  const label = text => Z.jsx('div', { className: 'sand-1y1aw1k sand-jkvuk6 sand-mzvs34 sand-f159sx sand-1wm8ruf sand-10jubzo sand-1o0liin', children: text });
+  const label = text => $.jsx('div', { className: 'sand-1y1aw1k sand-jkvuk6 sand-mzvs34 sand-f159sx sand-1wm8ruf sand-10jubzo sand-1o0liin', children: text });
   const filesLabel = grokText('资料库文件', 'Library files');
-  return Z.jsxs('div', { className: 'sand-agent-settings', style: { display: 'grid', gap: 12, marginTop: 20 }, children: [
+  return $.jsxs('div', { className: 'sand-agent-settings', style: { display: 'grid', gap: 12, marginTop: 20 }, children: [
     label(grokText('标题', 'Title')),
-    Z.jsx(MPt, { ariaLabel: grokText('Bot 标题', 'Bot title'), initialValue: agent.title ?? '', placeholder: grokText('简短描述这个 Bot', 'Short description'), onCommit: title => save({ title }) }),
+    $.jsx(HVt, { ariaLabel: grokText('Bot 标题', 'Bot title'), initialValue: agent.title ?? '', placeholder: grokText('简短描述这个 Bot', 'Short description'), onCommit: title => save({ title }) }),
     label(grokText('指令', 'Instructions')),
-    Z.jsx(IN, { ariaLabel: grokText('Bot 指令', 'Bot instructions'), isEditable: true, kind: 'description', value: agent.description ?? '', placeholder: grokText('这个 Bot 应遵循的指令', 'Instructions for this Bot'), onCommit: description => save({ description }) }),
-    Z.jsx('button', { type: 'button', onClick: () => setFilesOpen(true), style: { border: '1px solid currentColor', borderRadius: 8, padding: '10px 12px', background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer' }, children: filesLabel }),
-    saving ? Z.jsx('p', { role: 'status', children: grokText('正在保存…', 'Saving…') }) : null,
-    error ? Z.jsx('p', { role: 'alert', style: { color: '#f09b94' }, children: error }) : null,
-    filesOpen ? Z.jsxs(Pw.Root, { open: true, onOpenChange: setFilesOpen, size: 'lg', 'aria-label': filesLabel, children: [
-      Z.jsx(Pw.Header, { children: Z.jsx(Pw.Title, { children: filesLabel }) }),
-      Z.jsx(Pw.CloseButton, {}),
-      Z.jsx(Pw.Body, { children: Z.jsx(X.Suspense, {
-        fallback: Z.jsx('p', { role: 'status', children: grokText('正在读取资料库…', 'Loading library…') }),
-        children: Z.jsx(GrokLibraryFiles, { agent }) }) }),
+    $.jsx(LY, { ariaLabel: grokText('Bot 指令', 'Bot instructions'), isEditable: true, kind: 'description', value: agent.description ?? '', placeholder: grokText('这个 Bot 应遵循的指令', 'Instructions for this Bot'), onCommit: description => save({ description }) }),
+    $.jsx('button', { type: 'button', onClick: () => setFilesOpen(true), style: { border: '1px solid currentColor', borderRadius: 8, padding: '10px 12px', background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer' }, children: filesLabel }),
+    saving ? $.jsx('p', { role: 'status', children: grokText('正在保存…', 'Saving…') }) : null,
+    error ? $.jsx('p', { role: 'alert', style: { color: '#f09b94' }, children: error }) : null,
+    filesOpen ? $.jsxs(ts.Root, { open: true, onOpenChange: setFilesOpen, size: 'lg', 'aria-label': filesLabel, children: [
+      $.jsx(ts.Header, { children: $.jsx(ts.Title, { children: filesLabel }) }),
+      $.jsx(ts.CloseButton, {}),
+      $.jsx(ts.Body, { children: $.jsx(Z.Suspense, {
+        fallback: $.jsx('p', { role: 'status', children: grokText('正在读取资料库…', 'Loading library…') }),
+        children: $.jsx(GrokLibraryFiles, { agent }) }) }),
     ] }) : null,
   ] });
 }

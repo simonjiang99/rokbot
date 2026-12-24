@@ -1,6 +1,6 @@
-import { appendFile, mkdir, readFile, stat } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
 export function usageCounts(raw = {}) {
   const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
@@ -21,20 +21,24 @@ export function usageCounts(raw = {}) {
     reasoning: count(raw.completion_tokens_details?.reasoning_tokens ?? raw.output_tokens_details?.thinking_tokens) };
 }
 // Optional request details (every field may be missing in older rows, shown as "not recorded"):
-// agentId (the bot), durationMs (request start to the end of the response), status ("ok",
-// "error" or "cancelled") and error (a short code such as "HTTP 429", never a message).
+// agentId (the bot), durationMs (request start to the end of the response), ttftMs (request start
+// to first streamed token), generationMs (first token to end of stream, decode-only duration),
+// status ("ok", "error" or "cancelled") and error (a short code such as "HTTP 429", never a message).
 export const USAGE_STATUSES = Object.freeze(['ok', 'error', 'cancelled']);
 const shortText = (value, limit = 200) => typeof value === 'string' && value.trim() ? value.trim().slice(0, limit) : undefined;
 export async function recordUsage(directory, { raw, model, kind = 'chat', effort, requestId, profileId, providerId, agentId,
-  durationMs, status, error, at = new Date() }) {
+  userId, durationMs, ttftMs, generationMs, status, error, at = new Date() }) {
   const known = USAGE_STATUSES.includes(status) ? status : undefined;
   // A failed or cancelled request is kept without token counts; a finished one needs them.
   if (!directory || ((!raw || !Object.keys(raw).length) && (!known || known === 'ok'))) return;
   const timestamp = at.toISOString();
-  const agent = shortText(agentId), code = known === 'error' ? shortText(error, 80) : undefined;
+  const agent = shortText(agentId), user = shortText(userId, 128), code = known === 'error' ? shortText(error, 80) : undefined;
   const entry = { id: randomUUID(), at: timestamp, model, kind, effort, requestId,
     ...(profileId ? { profileId } : {}), ...(providerId ? { providerId } : {}), ...(agent ? { agentId: agent } : {}),
+    ...(user ? { userId: user } : {}),
     ...(Number.isFinite(durationMs) && durationMs >= 0 ? { durationMs: Math.round(durationMs) } : {}),
+    ...(Number.isFinite(ttftMs) && ttftMs >= 0 ? { ttftMs: Math.round(ttftMs) } : {}),
+    ...(Number.isFinite(generationMs) && generationMs > 0 ? { generationMs: Math.round(generationMs) } : {}),
     ...(known ? { status: known } : {}), ...(code ? { error: code } : {}), ...usageCounts(raw ?? {}) };
   await mkdir(directory, { recursive: true, mode: 0o700 });
   // Each process appends one short JSON line; no read/modify/write race with the admin server.
@@ -52,14 +56,23 @@ const DAY = 86400000;
 
 // Ledger files are one UTC day each. Past days no longer change, so a file is parsed again only
 // when its size or modification time does; the local date of each row is kept per time zone.
+// At most `ledgerCache.maxRows` parsed rows stay in memory: the least recently read files go first.
+export const ledgerCache = { maxRows: 200000 };
 const files = new Map();
+let parsedRows = 0;
 // Text fields kept per row for the report (usage-report.mjs) besides the counts.
-const DETAIL_FIELDS = ['kind', 'effort', 'requestId', 'profileId', 'providerId', 'agentId', 'status', 'error'];
-export async function ledgerRows(path) {
+const DETAIL_FIELDS = ['kind', 'effort', 'requestId', 'profileId', 'providerId', 'agentId', 'userId', 'status', 'error'];
+const ROW_FIELDS = ['id', 'model', 'atMs', ...USAGE_FIELDS, ...DETAIL_FIELDS, 'durationMs', 'ttftMs', 'generationMs'];
+/** The version of a ledger file, "size:mtimeMs", or null when it does not exist. */
+export async function ledgerKey(path) {
   const info = await stat(path).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-  if (!info) { files.delete(path); return null; }
-  const key = `${info.size}:${info.mtimeMs}`, cached = files.get(path);
-  if (cached?.key === key) return cached;
+  return info && `${info.size}:${info.mtimeMs}`;
+}
+export async function ledgerRows(path) {
+  const key = await ledgerKey(path);
+  if (!key) { forget(path); return null; }
+  const cached = files.get(path);
+  if (cached?.key === key) { files.delete(path); files.set(path, cached); return cached; }
   const rows = [];
   for (const line of (await readFile(path, 'utf8')).split('\n')) {
     let row; try { row = JSON.parse(line); } catch { continue; }
@@ -69,17 +82,34 @@ export async function ledgerRows(path) {
     for (const field of USAGE_FIELDS) kept[field] = row[field];
     for (const field of DETAIL_FIELDS) if (typeof row[field] === 'string' && row[field]) kept[field] = row[field];
     if (Number.isFinite(row.durationMs) && row.durationMs >= 0) kept.durationMs = row.durationMs;
+    if (Number.isFinite(row.ttftMs) && row.ttftMs >= 0) kept.ttftMs = row.ttftMs;
+    if (Number.isFinite(row.generationMs) && row.generationMs > 0) kept.generationMs = row.generationMs;
     rows.push(kept);
   }
+  // After an append the rows parsed before keep their objects, which is how a cached report
+  // (usage-report.mjs) tells an append from a rewrite.
+  const before = files.get(path)?.rows;
+  if (before && before.length <= rows.length && before.every((row, index) => ROW_FIELDS.every(field => Object.is(row[field], rows[index][field]))))
+    for (let index = 0; index < before.length; index++) rows[index] = before[index];
   const entry = { key, rows, dates: new Map() };
+  forget(path);
   files.set(path, entry);
+  parsedRows += rows.length;
+  for (const other of files.keys()) {
+    if (parsedRows <= ledgerCache.maxRows || other === path) break;
+    forget(other);
+  }
   return entry;
+}
+function forget(path) {
+  const entry = files.get(path);
+  if (entry) { files.delete(path); parsedRows -= entry.rows.length; }
 }
 /** Forget the parsed files of `directory` older than the UTC day `oldest`. */
 export function forgetLedgerBefore(directory, oldest) {
   for (const path of files.keys()) {
     const name = path.slice(-16, -6);
-    if (path.startsWith(join(directory, '/')) && name < oldest) files.delete(path);
+    if (path.startsWith(join(directory, '/')) && name < oldest) forget(path);
   }
 }
 // The local date and hour of each row, "2026-11-25T13", per time zone.
@@ -137,7 +167,7 @@ function buckets(items, period, today) {
  * and the last 30 local days, each with the same totals, a per-model breakdown and `buckets`
  * (per hour for today, per day otherwise). `period` keeps only that period in `periods`.
  */
-export async function usageSummary(directory, timeZone = 'UTC', now = new Date(), { period: only } = {}) {
+export async function usageSummary(directory, timeZone = 'UTC', now = new Date(), { period: only, rowFilter = null } = {}) {
   const zone = new Intl.DateTimeFormat('en-CA', { timeZone }).resolvedOptions().timeZone;
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
   const longest = Math.max(...USAGE_PERIODS.map(period => period.days));
@@ -148,6 +178,7 @@ export async function usageSummary(directory, timeZone = 'UTC', now = new Date()
     if (!entry) continue;
     const stamps = localHours(entry, zone);
     entry.rows.forEach((row, index) => {
+      if (rowFilter && !rowFilter(row)) return;
       const stamp = stamps[index], date = stamp.slice(0, 10);
       if (date < first || date > today || seen.has(row.id)) return;
       seen.add(row.id); rows.push({ row, date, stamp });
@@ -165,3 +196,53 @@ export async function usageSummary(directory, timeZone = 'UTC', now = new Date()
 
 /** The original name: today's usage, now with `periods` as well. */
 export const todayUsage = usageSummary;
+
+/** Remove ledger rows belonging to deleted Bots (`agentIds`) or deleted users (`userIds`). Returns number of removed rows. */
+export async function removeUsageForAgents(directory, agentIds, { userIds = [] } = {}) {
+  const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+  const doomedUsers = new Set((userIds ?? []).filter(id => typeof id === 'string' && id));
+  if (!directory || (!doomed.size && !doomedUsers.size)) return 0;
+  const entries = await readdir(directory).catch(error => (error.code === 'ENOENT' ? [] : Promise.reject(error)));
+  let removed = 0;
+  for (const name of entries) {
+    if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)) continue;
+    const filePath = join(directory, name);
+    const raw = await readFile(filePath, 'utf8').catch(error => (error.code === 'ENOENT' ? null : Promise.reject(error)));
+    if (raw === null) continue;
+    const lines = raw.split('\n');
+    const kept = [];
+    let fileRemoved = 0;
+    for (const line of lines) {
+      if (!line) continue;
+      let parsed = null;
+      try { parsed = JSON.parse(line); } catch {}
+      if (parsed && ((typeof parsed.agentId === 'string' && doomed.has(parsed.agentId)) ||
+          (typeof parsed.userId === 'string' && doomedUsers.has(parsed.userId)))) {
+        fileRemoved++;
+        continue;
+      }
+      kept.push(line);
+    }
+    if (!fileRemoved) continue;
+    removed += fileRemoved;
+    files.delete(filePath);
+    if (kept.length === 0) {
+      await rm(filePath, { force: true });
+      continue;
+    }
+    const tmp = `${filePath}.${randomBytes(8).toString('hex')}.tmp`;
+    let handle;
+    try {
+      handle = await open(tmp, 'wx', 0o600);
+      await handle.writeFile(`${kept.join('\n')}\n`);
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      await rename(tmp, filePath);
+    } finally {
+      await handle?.close();
+      await rm(tmp, { force: true });
+    }
+  }
+  return removed;
+}

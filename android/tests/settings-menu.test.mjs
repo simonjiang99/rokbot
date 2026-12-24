@@ -47,7 +47,7 @@ const SETTINGS_SIZE_127 = 4364;
 
 // HBC v98 sizes of every opcode the rokbot.6 feedback-group path executes.
 const SIZE = {
-  2: 10, 8: 4, 21: 3, 30: 4, 59: 4, 61: 2, 68: 5, 69: 6, 72: 6, 82: 4, 90: 4, 93: 4, 94: 4, 110: 5, 111: 6, 112: 7, 126: 1,
+  2: 10, 8: 4, 21: 3, 30: 4, 59: 4, 61: 2, 68: 5, 69: 6, 72: 6, 82: 4, 90: 4, 93: 4, 94: 4, 97: 4, 110: 5, 111: 6, 112: 7, 126: 1,
   133: 7, 139: 3, 140: 6, 1: 6, 144: 4, 145: 6, 147: 2, 148: 2, 151: 2, 174: 2, 175: 5, 176: 3, 180: 3, 211: 4, 212: 7,
   213: 4, 214: 7,
 };
@@ -119,6 +119,7 @@ function runFeedbackGroup(fn, messages, sid, memo, { start = 3689, end = 3819, i
       case 82: rd(u8(1)).slots[u8(3)] = rd(u8(2)); break;                     // PutOwnBySlotIdx
       case 8: r.set(u8(1), []); break;                                        // NewArray
       case 90: rd(u8(1))[u8(3)] = rd(u8(2)); break;                           // DefineOwnInDenseArray
+      case 97: rd(u8(1))[rd(u8(2))] = rd(u8(3)); break;                       // PutByValStrict
       case 151: r.set(u8(1), 0); break;
       case 139: r.set(u8(1), u8(2)); break;                                   // LoadConstUInt8
       case 140: r.set(u8(1), fn.readInt32LE(pc + 2)); break;                  // LoadConstInt
@@ -153,7 +154,7 @@ function runFeedbackGroup(fn, messages, sid, memo, { start = 3689, end = 3819, i
         } else if (callee.name === 'slice') {
           const self = rd(u8(3));
           assert.equal(typeof self, 'string', `slice on a string at +${pc}`);
-          out = self.slice(args[0]);
+          out = self.slice(...args);
         } else if (callee.name === 'fromCharCode') {
           out = String.fromCharCode(...args);
         } else if (callee.name === 'jsx' || callee.name === 'jsxs') {
@@ -189,14 +190,20 @@ test('Settings menu: fail closed on anything but the rokbot.3 settings sheet', (
 
 test('Settings menu: labels match the companion routing and the native page titles', () => {
   const boot = fs.readFileSync(path.join(SRC, 'RokBotBootstrap.java'), 'utf8');
-  for (const key of ['models', 'update', 'avatar', 'suggestions', 'migrate']) {
-    assert.ok(boot.includes(`matchesLabelOrCommaPrefix(s, "${MENU_LABELS.zh[key]}", false) || matchesLabelOrCommaPrefix(s, "${MENU_LABELS.en[key]}", true)`), key);
+  for (const key of ['models', 'update', 'avatar', 'suggestions', 'plugins', 'migrate', 'about']) {
+    assert.ok(boot.includes(`matchesLabelOrCommaPrefix(s, "${MENU_LABELS.zh[key]}", false) || matchesLabelOrCommaPrefix(s, "${MENU_LABELS.en[key]}", true)`)
+      || (key === 'about' && boot.includes(`matchesLabelOrCommaPrefix(s, "${MENU_LABELS.zh[key]}", false)`))
+      || (key === 'plugins' && boot.includes(`matchesLabelOrCommaPrefix(s, "${MENU_LABELS.zh[key]}", false)`)), key);
   }
   const row = '\\(paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f\\)';
+  const unpairedRow = '\\(isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f\\)';
   assert.match(boot, new RegExp(`matchesModelSettingsLabel\\(s\\)\\) \\{\\s*//[^\\n]*\\n\\s*return ${row} \\? ModelsActivity\\.class`));
   assert.match(boot, new RegExp(`matchesSoftwareUpdateLabel\\(s\\)\\) \\{\\s*return ${row} \\? UpdateActivity\\.class`));
+  assert.match(boot, new RegExp(`matchesAboutLabel\\(s\\)\\) \\{\\s*return ${unpairedRow} \\? AboutActivity\\.class`));
+  assert.match(boot, /Storage\.isPaired\(activity\)\s*\|\|\s*target\s*==\s*AboutActivity\.class/);
   assert.match(boot, new RegExp(`matchesAvatarStyleLabel\\(s\\)\\) \\{\\s*return ${row} \\? AvatarStyleActivity\\.class`));
   assert.match(boot, new RegExp(`matchesSuggestionsSettingsLabel\\(s\\)\\) \\{\\s*return ${row} \\? SuggestionsSettingsActivity\\.class`));
+  assert.match(boot, new RegExp(`matchesPluginsLabel\\(s\\)\\) \\{\\s*return ${row} \\? PluginsActivity\\.class`));
   assert.match(boot, new RegExp(`matchesDataMigrationLabel\\(s\\)\\) \\{\\s*return ${row} \\? MigrateActivity\\.class`));
   // Same wording as the pages they open.
   assert.ok(fs.readFileSync(path.join(SRC, 'ModelsActivity.java'), 'utf8').includes(`Localize.t(this, "${MENU_LABELS.zh.models}", "${MENU_LABELS.en.models}")`));
@@ -208,6 +215,7 @@ test('Settings menu: labels match the companion routing and the native page titl
   assert.deepEqual(titles('UpdateActivity.java'), [MENU_LABELS.zh.update, MENU_LABELS.en.update]);
   assert.deepEqual(titles('AvatarStyleActivity.java'), [MENU_LABELS.zh.avatar, MENU_LABELS.en.avatar]);
   assert.deepEqual(titles('SuggestionsSettingsActivity.java'), [MENU_LABELS.zh.suggestions, MENU_LABELS.en.suggestions]);
+  assert.deepEqual(titles('PluginsActivity.java'), [MENU_LABELS.zh.plugins, MENU_LABELS.en.plugins]);
   // Only one configuration entry: no floating card on the settings sheet, no jump row in Model Settings.
   assert.ok(!fs.existsSync(path.join(SRC, 'SettingsSuggestionsOverlay.java')));
   assert.ok(!boot.includes('SettingsSuggestionsOverlay'));
@@ -304,6 +312,7 @@ test('Settings menu: real 1.26.0 bundle gets the rokbot section, decoded and exe
     'settings: account group without the Usage row',
     'settings: preferences group without Appearance and Language',
     'settings: rokbot section program in the dead link-group block',
+    'settings: rokbot group builder tail in the dead debug block',
     'settings: rokbot section rebuilt on every render (prologue over the memo check)',
     'settings: last label stored after the label builder',
     'settings: feedback group -> rokbot section',
@@ -314,9 +323,9 @@ test('Settings menu: real 1.26.0 bundle gets the rokbot section, decoded and exe
   assert.equal(applySettingsMenu(menu.buffer).applied, false, 'not applied twice');
   assert.equal(applySettingsMenu(applySettingsRebrand(plain.buffer).buffer).applied, false, 'needs the rokbot.3 row first');
 
-  // Only SettingsSheet bytes change: the two shrunk groups, the dead block + the former memo check
+  // Only SettingsSheet bytes change: the dead debug block +462..+543, the two shrunk groups, the dead block + the former memo check
   // +3001..+3721, the padding +3778..+3787, the jump at +3809, the sheet children +4224..+4271, and the footer.
-  const ranges = [[1254, 1278], [2857, 2885], [3001, 3722], [3778, 3788], [3809, 3819], [4224, 4272]]
+  const ranges = [[462, 544], [1254, 1278], [2857, 2885], [3001, 3722], [3778, 3788], [3809, 3819], [4224, 4272]]
     .map(([a, b]) => [SETTINGS_OFFSET + a, SETTINGS_OFFSET + b]);
   for (let i = 0; i < conn.buffer.length - 20; i++) {
     if (conn.buffer[i] !== menu.buffer[i]) assert.ok(ranges.some(([a, b]) => i >= a && i < b), `stray change at ${i}`);
@@ -346,15 +355,8 @@ test('Settings menu: real 1.26.0 bundle gets the rokbot section, decoded and exe
   assert.deepEqual([...fn.subarray(3847, 3850)], [16, 9, 19], 'Mov r9, r19 (the group)');
 
   // Execute the feedback-group path for each language the rokbot.3 label can produce.
-  const sid = new Proxy({}, {
-    get: (_, id) => {
-      const n = Number(id);
-      return { 44: 'String', 87: 'charCodeAt', 182: 'jsx', 183: 'jsxs', 12628: 'fromCharCode', 13382: ' ', 14250: '&', 38602: 'Diagnostics',
-        37606: 'InsetGroup', 40009: 'InsetGroupNavRow', 75365: 'rokbot', 11408: 'Icon', 65679: 'Style', 11627: 'Settings',
-        14015: 'App', 13238: 'string', 214: 'push', 175: 'slice', 11466: 'M', 11401: 'I', 12098: 'U',
-        25055: 'model', 148: 'input', 16022: 'updates', 13579: 'previousSessionMigration' }[n];
-    },
-  });
+  const h = parseHbc(menu.buffer);
+  const sid = new Proxy({}, { get: (_, id) => stringAt(menu.buffer, h, Number(id)) });
   const memo = [];
   memo[19] = { element: 'UsageGroup' };
   memo[60] = { element: 'InsetGroupNavRow', label: 'Appearance' };
@@ -365,16 +367,20 @@ test('Settings menu: real 1.26.0 bundle gets the rokbot section, decoded and exe
   assert.equal(SUGGESTIONS_MESSAGE.literal, 382263);
   const cases = [
     ['连接', '连接与诊断', MENU_LABELS.zh, '建议', '数据'],
-    ['連線', '连接与诊断', { ...MENU_LABELS.zh, migrate: '資料迁移' }, '建議', '資料'],
+    ['連線', '连接与诊断', { ...MENU_LABELS.zh, suggestions: '输入建議', migrate: '資料迁移' }, '建議', '資料'],
     ['Connection', 'Connection & Diagnostics', MENU_LABELS.en, 'Suggestions', 'Data'],
     ['Verbindung', 'Verbindung & Diagnostics', { ...MENU_LABELS.en, suggestions: 'Input Vorschläge', migrate: 'Daten Migration' }, 'Vorschläge', 'Daten'],
   ];
   assert.equal(DATA_MESSAGE.literal, 354894);
-  assert.deepEqual(MENU_ORDER, ['avatar', 'appearance', 'language', 'usage', 'models', 'suggestions', 'migrate', 'connection', 'update']);
+  assert.deepEqual(MENU_ORDER, ['avatar', 'appearance', 'language', 'usage', 'models', 'suggestions', 'plugins', 'migrate', 'connection', 'update', 'about']);
   // The former memo check (+3689) is the prologue now: the memoized group (slot 106) is never reused.
   assert.ok(!fn.subarray(3689, 3722).includes(Buffer.from([0x5e, 0x09, 0x07, 0x6a])), 'no GetByIndex r9, r7, 106 left');
   for (const [i18nLabel, connLabel, labels, suggestionsWord, dataWord] of cases) {
-    const messages = { [EXY_LITERAL]: i18nLabel, [SUGGESTIONS_MESSAGE.literal]: suggestionsWord, [DATA_MESSAGE.literal]: dataWord };
+    const messages = {
+      [EXY_LITERAL]: i18nLabel,
+      [SUGGESTIONS_MESSAGE.literal]: suggestionsWord,
+      [DATA_MESSAGE.literal]: dataWord,
+    };
     const { group, visited } = runFeedbackGroup(fn, messages, sid, memo);
     assert.ok(visited.has(3722) && visited.has(3788) && visited.has(3809), 'prologue, rokbot.3 row and tail all run');
     assert.notEqual(group, memo[106]);
@@ -382,18 +388,18 @@ test('Settings menu: real 1.26.0 bundle gets the rokbot section, decoded and exe
     assert.equal(group.props.shape, 10320, '{header, children}');
     assert.equal(group.props.slots[0], 'rokbot');
     const rows = group.props.slots[1];
-    assert.equal(rows.length, 9);
+    assert.equal(rows.length, 11);
     assert.equal(rows[1], memo[60], 'official Appearance row');
     assert.equal(rows[2], memo[71], 'official Language row');
     assert.equal(rows[3], memo[19], 'official Usage row');
-    const native = [0, 4, 5, 6, 7, 8].map(i => rows[i]);
+    const native = [0, 4, 5, 6, 7, 8, 9, 10].map(i => rows[i]);
     for (const row of native) {
       assert.equal(row.element, 'InsetGroupNavRow');
       assert.equal(row.props.shape, 11202, '{label, onPress}: chevron row like the official ones');
       assert.equal(row.props.slots[1].kind, 'closure');
     }
     assert.deepEqual(native.map(row => row.props.slots[0]),
-      [labels.avatar, labels.models, labels.suggestions, labels.migrate, connLabel, labels.update], i18nLabel);
+      [labels.avatar, labels.models, labels.suggestions, labels.plugins, labels.migrate, connLabel, labels.update, labels.about], i18nLabel);
     // One shared onPress: the rokbot.3 no-op.
     assert.ok(native.every(row => row.props.slots[1] === native[0].props.slots[1]));
   }
@@ -406,12 +412,12 @@ test('Settings menu: real 1.27.0 bundle gets the rokbot section, decoded and exe
   assert.equal(conn.applied, true, conn.reason);
   const menu = applySettingsMenu(conn.buffer);
   assert.equal(menu.applied, true, menu.reason);
-  assert.equal(menu.edits.length, 7);
+  assert.equal(menu.edits.length, 8);
   assert.ok(menu.size <= 3665 - 2977, `fits the dead block (${menu.size})`);
   assert.ok(footerOk(menu.buffer));
   assert.equal(applySettingsMenu(menu.buffer).applied, false, 'not applied twice');
 
-  const ranges = [[1222, 1242], [2833, 2861], [2977, 3698], [3758, 3768], [3789, 3799], [4212, 4260]]
+  const ranges = [[462, 544], [1222, 1242], [2833, 2861], [2977, 3698], [3758, 3768], [3789, 3799], [4212, 4260]]
     .map(([a, b]) => [SETTINGS_OFFSET_127 + a, SETTINGS_OFFSET_127 + b]);
   for (let i = 0; i < conn.buffer.length - 20; i++) {
     if (conn.buffer[i] !== menu.buffer[i]) assert.ok(ranges.some(([a, b]) => i >= a && i < b), `stray change at ${i}`);
@@ -446,13 +452,16 @@ test('Settings menu: real 1.27.0 bundle gets the rokbot section, decoded and exe
   const SUGGESTIONS_LITERAL_127 = 399000;
   const cases = [
     ['连接', '连接与诊断', MENU_LABELS.zh, '建议'],
-    ['連線', '连接与诊断', MENU_LABELS.zh, '建議'],
+    ['連線', '连接与诊断', { ...MENU_LABELS.zh, suggestions: '输入建議' }, '建議'],
     ['Connection', 'Connection & Diagnostics', MENU_LABELS.en, 'Suggestions'],
     ['Verbindung', 'Verbindung & Diagnostics', { ...MENU_LABELS.en, suggestions: 'Input Vorschläge', migrate: 'Data Migration' }, 'Vorschläge'],
   ];
   assert.ok(!fn.subarray(3665, 3698).includes(Buffer.from([0x5e, 0x09, 0x07, 0x69])), 'no GetByIndex r9, r7, 105 left');
   for (const [i18nLabel, connLabel, labels, suggestionsWord] of cases) {
-    const messages = { [EXY_LITERAL_127]: i18nLabel, [SUGGESTIONS_LITERAL_127]: suggestionsWord };
+    const messages = {
+      [EXY_LITERAL_127]: i18nLabel,
+      [SUGGESTIONS_LITERAL_127]: suggestionsWord,
+    };
     const { group, visited } = runFeedbackGroup(fn, messages, sid, memo, { start: 3665, end: 3799, idShape: 350 });
     assert.ok(visited.has(3698) && visited.has(3768) && visited.has(3789), 'prologue, rokbot.3 row and tail all run');
     assert.notEqual(group, memo[105]);
@@ -460,18 +469,18 @@ test('Settings menu: real 1.27.0 bundle gets the rokbot section, decoded and exe
     assert.equal(group.props.shape, 10821, '{header, children}');
     assert.equal(group.props.slots[0], 'rokbot');
     const rows = group.props.slots[1];
-    assert.equal(rows.length, 9);
+    assert.equal(rows.length, 11);
     assert.equal(rows[1], memo[59], 'official Appearance row');
     assert.equal(rows[2], memo[70], 'official Language row');
     assert.equal(rows[3], memo[19], 'official Usage row');
-    const native = [0, 4, 5, 6, 7, 8].map(i => rows[i]);
+    const native = [0, 4, 5, 6, 7, 8, 9, 10].map(i => rows[i]);
     for (const row of native) {
       assert.equal(row.element, 'InsetGroupNavRow');
       assert.equal(row.props.shape, 11965, '{label, onPress}: chevron row like the official ones');
       assert.equal(row.props.slots[1].kind, 'closure');
     }
     assert.deepEqual(native.map(row => row.props.slots[0]),
-      [labels.avatar, labels.models, labels.suggestions, labels.migrate, connLabel, labels.update], i18nLabel);
+      [labels.avatar, labels.models, labels.suggestions, labels.plugins, labels.migrate, connLabel, labels.update, labels.about], i18nLabel);
     assert.ok(native.every(row => row.props.slots[1] === native[0].props.slots[1]));
   }
 });

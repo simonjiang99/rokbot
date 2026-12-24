@@ -5,13 +5,36 @@ import {
   minByteLimit,
   resolveMaxTransferBytes,
 } from './file-transfer.mjs';
+import { describeLocalExecAction } from './host-local-tool-permission.mjs';
+import { PRIMARY_USER_ID } from '../server/tenants.mjs';
 
 const DEFAULT_SAND_COMPUTER_ID = 'this-computer';
+const SAND_LOCAL_EXEC_HELLO_WINDOW_MS = 30_000;
 const SAND_LOCAL_EXEC_LIVENESS_WINDOW_MS = 90_000;
 const FALLBACK_TERMINALS_FOLDER = 'terminals';
 const DEFAULT_MAX_LOCAL_EXEC_FILE_BYTES = Infinity;
-const SAND_MACHINE_ID_REQUIRED_MESSAGE = 'More than one user machine is registered. Call ListMachines and retry with machineId so the action is not sent to the wrong machine.';
-const SAND_NO_LOCAL_MACHINE_MESSAGE = 'No local machine is connected.';
+export const SAND_MACHINE_ID_REQUIRED_MESSAGE = 'More than one user machine is registered. Call ListMachines and retry with machineId so the action is not sent to the wrong machine.';
+/** The same refusal, naming the machines: a bare "specify a machine" leaves the caller guessing. */
+function machineIdRequiredMessage(computers) {
+  const choices = computers
+    .map(computer => `${computer.label ?? 'this computer'} (${computer.id})`)
+    .join(', ');
+  return `${SAND_MACHINE_ID_REQUIRED_MESSAGE} Registered: ${choices}`;
+}
+export const SAND_NO_LOCAL_MACHINE_MESSAGE = 'No local machine is connected.';
+
+function matchesOwner(provider, ownerUserId) {
+  if (typeof ownerUserId !== 'string' || ownerUserId.length === 0) return true;
+  return (provider.ownerUserId ?? PRIMARY_USER_ID) === ownerUserId;
+}
+
+/** Return the provider's explicit computerId or a stable per-connection fallback id. */
+export function computerIdFor(provider) {
+  if (typeof provider?.computerId === 'string' && provider.computerId.length > 0) {
+    return provider.computerId;
+  }
+  return `local-${provider.id}`;
+}
 
 function computerKindFor(id, provider) {
   if (provider?.kind) return provider.kind;
@@ -67,14 +90,51 @@ export class SandLocalExecError extends Error {
   }
 }
 
+function decorateDesktopApprovalMismatch(errorMessage, approvalId) {
+  const text = String(errorMessage ?? '');
+  if (approvalId && /\bnot approved\b/i.test(text)) {
+    return `${text} (Approved on Host, but the connected desktop client rejected the approval token — rebuild/update the desktop client or switch Settings → Bot → Execution on Local Computer to "Always allow".)`;
+  }
+  return text;
+}
+
+async function authorizeLocalExec(gate, bridge, ctx, frame, computerId, library, ownerUserId) {
+  const blocked = gate?.blockedReason?.(computerId);
+  if (blocked) {
+    throw new SandLocalExecError(blocked);
+  }
+  if (!gate?.requiresApproval?.(computerId)) {
+    return undefined;
+  }
+  if (typeof gate?.authorize !== 'function') {
+    throw new SandLocalExecError('Execution on this computer requires approval, but Host approval is unavailable.');
+  }
+  const scope = ctx?.get?.(library?.sandLocalToolScopeKey);
+  const machineLabel = bridge?.routeLabel?.(computerId, ownerUserId) ?? computerId;
+  const descriptor = describeLocalExecAction(frame, { machineLabel });
+  const decision = await gate.authorize(scope, {
+    machineId: computerId,
+    machineLabel,
+    ...descriptor,
+    signal: ctx?.signal,
+  });
+  if (!decision?.allowed) {
+    throw new SandLocalExecError(decision?.reason || 'That action was not approved, so nothing ran.');
+  }
+  return typeof decision.approvalId === 'string' && decision.approvalId.length > 0
+    ? decision.approvalId
+    : undefined;
+}
+
 export class GatewayLocalExecManager {
-  constructor(bridge, gate, defaultComputerId, getTerminalsFolder, reportFailure, library) {
+  constructor(bridge, gate, defaultComputerId, getTerminalsFolder, reportFailure, library, ownerUserId) {
     this.bridge = bridge;
     this.gate = gate;
     this.defaultComputerId = defaultComputerId;
     this.getTerminalsFolder = getTerminalsFolder;
     this.reportFailure = reportFailure;
     this.library = library;
+    this.ownerUserId = ownerUserId;
   }
 
   nextId = 0;
@@ -84,14 +144,18 @@ export class GatewayLocalExecManager {
     const computerId = serverMessage.machineId ?? this.defaultComputerId;
     const resolvedComputerId = this.bridge.assertComputerAvailable(
       computerId,
-      { site: 'exec', agentId: ctx?.get?.(this.library?.sandLocalToolScopeKey)?.agentId },
+      { site: 'exec', agentId: ctx?.get?.(this.library?.sandLocalToolScopeKey)?.agentId, ownerUserId: this.ownerUserId },
       false,
+      this.ownerUserId,
     );
+    const serverMessageJson = typeof serverMessage.toJson === 'function' ? serverMessage.toJson() : serverMessage;
+    const execFrame = { kind: 'exec', serverMessage: serverMessageJson };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, execFrame, resolvedComputerId, this.library, this.ownerUserId);
     const frames = this.bridge.request(
       ctx,
-      { kind: 'exec', serverMessage: typeof serverMessage.toJson === 'function' ? serverMessage.toJson() : serverMessage },
+      { ...execFrame, ...(approvalId ? { approvalId } : {}) },
       resolvedComputerId,
-      { watchResponse: true, permissionMachineId: resolvedComputerId },
+      { watchResponse: true, permissionMachineId: resolvedComputerId, ownerUserId: this.ownerUserId },
     );
     for await (const frame of frames) {
       if (frame.kind === 'client') {
@@ -100,8 +164,9 @@ export class GatewayLocalExecManager {
         const control = this.library.ExecClientControlMessage.fromJson(frame.message, { ignoreUnknownFields: true });
         if (control.message.case === 'throw') {
           const thrown = control.message.value;
-          this.reportFailure?.({ site: 'exec', error: thrown.error });
-          const error = new Error(thrown.error);
+          const message = decorateDesktopApprovalMismatch(thrown.error, approvalId);
+          this.reportFailure?.({ site: 'exec', error: message });
+          const error = new Error(message);
           if (thrown.stackTrace) error.stack = thrown.stackTrace;
           throw error;
         }
@@ -121,6 +186,7 @@ export class GatewayLocalExecSandBox {
     this.maxFileBytes = options.maxFileBytes ?? resolveMaxTransferBytes(options.env ?? process.env);
     this.reportFailure = options.reportFailure;
     this.library = options.library;
+    this.ownerUserId = options.ownerUserId;
   }
 
   effectiveMaxFileBytes(override) {
@@ -129,19 +195,20 @@ export class GatewayLocalExecSandBox {
   }
 
   supportsChunkedTransfer(computerId = this.computerId) {
-    return this.bridge.getProviderInfo(computerId)?.chunkedTransfer === true;
+    return this.bridge.getProviderInfo(computerId, this.ownerUserId)?.chunkedTransfer === true;
   }
 
   getTerminalsFolder(computerId = this.computerId) {
-    return this.bridge.getProviderInfo(computerId)?.terminalsFolder ?? FALLBACK_TERMINALS_FOLDER;
+    return this.bridge.getProviderInfo(computerId, this.ownerUserId)?.terminalsFolder ?? FALLBACK_TERMINALS_FOLDER;
   }
 
   requireUsableComputer(ctx, site) {
     const scope = ctx?.get?.(this.library?.sandLocalToolScopeKey);
     const computerId = this.bridge.assertComputerAvailable(
       this.computerId,
-      { site, agentId: scope?.agentId },
+      { site, agentId: scope?.agentId, ownerUserId: this.ownerUserId },
       false,
+      this.ownerUserId,
     );
     return { computerId, permissionMachineId: computerId };
   }
@@ -157,6 +224,7 @@ export class GatewayLocalExecSandBox {
           (computerId) => this.getTerminalsFolder(computerId),
           this.reportFailure,
           this.library,
+          this.ownerUserId,
         ),
       ),
       vncUrl: '',
@@ -167,7 +235,7 @@ export class GatewayLocalExecSandBox {
   async hibernate() {}
 
   async runState() {
-    return this.bridge.hasProvider() ? 'running' : 'absent';
+    return this.bridge.hasProvider(this.ownerUserId) ? 'running' : 'absent';
   }
 
   async listBoxes() {
@@ -179,18 +247,18 @@ export class GatewayLocalExecSandBox {
       ctx,
       frame,
       computerId,
-      { permissionMachineId },
+      { permissionMachineId, ownerUserId: this.ownerUserId },
     )) {
       if (response.kind === 'client' && response.message?.rokbotFileTransfer === true) {
         if (response.message.error) {
-          const error = new SandLocalExecError(response.message.error);
+          const error = new SandLocalExecError(decorateDesktopApprovalMismatch(response.message.error, frame.approvalId));
           if (typeof response.message.code === 'string') error.code = response.message.code;
           throw error;
         }
         return response.message;
       }
       if (response.kind === 'file-error') {
-        throw new SandLocalExecError(response.error);
+        throw new SandLocalExecError(decorateDesktopApprovalMismatch(response.error, frame.approvalId));
       }
     }
     throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
@@ -218,9 +286,11 @@ export class GatewayLocalExecSandBox {
 
     const step = Math.max(64 * 1024, Math.floor(chunkBytes));
     const transferId = randomUUID();
+    const firstFrame = { kind: 'file-read-chunk', transferId, path: boxPath, offset: 0, length: step };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, firstFrame, computerId, this.library, this.ownerUserId);
     const first = await this.sendFileTransferFrame(
       ctx,
-      { kind: 'file-read-chunk', transferId, path: boxPath, offset: 0, length: step },
+      { ...firstFrame, ...(approvalId ? { approvalId } : {}) },
       'download',
       { computerId, permissionMachineId },
     );
@@ -300,14 +370,16 @@ export class GatewayLocalExecSandBox {
 
     const transferId = randomUUID();
     const step = Math.max(64 * 1024, Math.floor(chunkBytes));
+    const beginFrame = {
+      kind: 'file-write-begin',
+      transferId,
+      path: boxPath,
+      ...(expectedBytes !== undefined ? { totalSize: expectedBytes } : {}),
+    };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, beginFrame, computerId, this.library, this.ownerUserId);
     await this.sendFileTransferFrame(
       ctx,
-      {
-        kind: 'file-write-begin',
-        transferId,
-        path: boxPath,
-        ...(expectedBytes !== undefined ? { totalSize: expectedBytes } : {}),
-      },
+      { ...beginFrame, ...(approvalId ? { approvalId } : {}) },
       'upload',
       { computerId, permissionMachineId },
     );
@@ -386,14 +458,16 @@ export class GatewayLocalExecSandBox {
       await this.uploadFileStream(ctx, _agentId, boxPath, chunks(), { expectedBytes: data.length });
       return;
     }
+    const uploadFrame = { kind: 'upload', path: boxPath, bytesBase64: Buffer.from(data).toString('base64') };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, uploadFrame, computerId, this.library, this.ownerUserId);
     for await (const frame of this.bridge.request(
       ctx,
-      { kind: 'upload', path: boxPath, bytesBase64: Buffer.from(data).toString('base64') },
+      { ...uploadFrame, ...(approvalId ? { approvalId } : {}) },
       computerId,
-      { permissionMachineId },
+      { permissionMachineId, ownerUserId: this.ownerUserId },
     )) {
       if (frame.kind === 'file') return;
-      if (frame.kind === 'file-error') throw new SandLocalExecError(frame.error);
+      if (frame.kind === 'file-error') throw new SandLocalExecError(decorateDesktopApprovalMismatch(frame.error, approvalId));
     }
     throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
   }
@@ -410,11 +484,13 @@ export class GatewayLocalExecSandBox {
       }
       return new Uint8Array(Buffer.concat(parts, total));
     }
+    const downloadFrame = { kind: 'download', path: boxPath };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, downloadFrame, computerId, this.library, this.ownerUserId);
     for await (const frame of this.bridge.request(
       ctx,
-      { kind: 'download', path: boxPath },
+      { ...downloadFrame, ...(approvalId ? { approvalId } : {}) },
       computerId,
-      { permissionMachineId },
+      { permissionMachineId, ownerUserId: this.ownerUserId },
     )) {
       if (frame.kind === 'file') {
         const bytes = new Uint8Array(Buffer.from(frame.bytesBase64 ?? '', 'base64'));
@@ -424,15 +500,15 @@ export class GatewayLocalExecSandBox {
         }
         return bytes;
       }
-      if (frame.kind === 'file-error') throw new SandLocalExecError(frame.error);
+      if (frame.kind === 'file-error') throw new SandLocalExecError(decorateDesktopApprovalMismatch(frame.error, approvalId));
     }
     throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
   }
 }
 
-export function createBridgeUserComputers(bridge, gate, reportFailure, library) {
+export function createBridgeUserComputers(bridge, gate, reportFailure, library, ownerUserId) {
   return {
-    list: () => bridge.listComputers().map((computer) => ({
+    list: () => bridge.listComputers(ownerUserId).map((computer) => ({
       id: computer.id,
       label: computer.label,
       kind: computer.kind,
@@ -440,14 +516,15 @@ export function createBridgeUserComputers(bridge, gate, reportFailure, library) 
     })),
     resolve: (id) => {
       const match = id === undefined
-        ? bridge.activeComputer()
-        : bridge.listComputers().find((computer) => computer.id === id);
+        ? bridge.activeComputer(ownerUserId)
+        : bridge.listComputers(ownerUserId).find((computer) => computer.id === id);
       if (match === undefined) return undefined;
       const box = new GatewayLocalExecSandBox(bridge, {
         gate,
         computerId: match.id,
         reportFailure,
         library,
+        ownerUserId,
       });
       return {
         id: match.id,
@@ -475,6 +552,7 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
         id: randomUUID(),
         registeredAt: now,
         hadHello: false,
+        ownerUserId: undefined,
         computerIdPresent: false,
         computerId: undefined,
         label: undefined,
@@ -525,18 +603,22 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
     },
 
     submitResponses(batch) {
-      const provider = bridge.providerForBatch(batch?.providerId);
+      const frames = Array.isArray(batch?.frames) ? batch.frames : [];
+      const provider = bridge.providerForBatch(batch?.providerId, frames);
       if (provider === undefined) return;
-      for (const frame of batch?.frames ?? []) {
+      if (typeof batch?.ownerUserId === 'string' && batch.ownerUserId.trim().length > 0) {
+        provider.ownerUserId = batch.ownerUserId.trim();
+      }
+      for (const frame of frames) {
         if (frame.kind === 'hello') {
           const rehello = provider.hadHello;
           provider.hadHello = true;
-          if (frame.computerId !== undefined && frame.computerId.length > 0) {
+          if (typeof frame.computerId === 'string' && frame.computerId.trim().length > 0) {
             provider.computerIdPresent = true;
-            provider.computerId = frame.computerId;
+            provider.computerId = frame.computerId.trim();
           }
-          if (frame.label !== undefined && frame.label.length > 0) {
-            provider.label = frame.label;
+          if (typeof frame.label === 'string' && frame.label.trim().length > 0) {
+            provider.label = frame.label.trim();
           }
           if (frame.terminalsFolder !== undefined && frame.terminalsFolder.length > 0) {
             provider.terminalsFolder = frame.terminalsFolder;
@@ -582,30 +664,54 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
       }
     },
 
-    providerForBatch(providerId) {
-      if (providerId !== undefined) {
-        const exact = byId.get(providerId);
-        if (exact !== undefined) return exact;
+    providerForBatch(providerId, frames = []) {
+      if (typeof providerId === 'string' && providerId.length > 0) {
+        return byId.get(providerId);
       }
-      return [...providers].at(-1);
+      const list = [...providers];
+      if (list.length === 0) return undefined;
+      const helloFrame = frames.find((frame) => frame?.kind === 'hello');
+      if (helloFrame) {
+        const awaitingHello = list.find((provider) => !provider.hadHello);
+        if (awaitingHello !== undefined) return awaitingHello;
+        if (typeof helloFrame.computerId === 'string' && helloFrame.computerId.trim().length > 0) {
+          const cid = helloFrame.computerId.trim();
+          const matching = list.findLast((provider) => provider.computerId === cid);
+          if (matching !== undefined) return matching;
+        }
+        return list.length === 1 ? list[0] : undefined;
+      }
+      for (const frame of frames) {
+        if (frame?.requestId) {
+          const pendingProvider = pendingRequests.get(frame.requestId)?.provider;
+          if (pendingProvider !== undefined && byId.has(pendingProvider.id)) {
+            return pendingProvider;
+          }
+        }
+      }
+      return list.length === 1 ? list[0] : undefined;
     },
 
-    hasProvider() {
-      return providers.size > 0;
+    hasProvider(ownerUserId) {
+      if (typeof ownerUserId !== 'string' || ownerUserId.length === 0) return providers.size > 0;
+      return [...providers].some((provider) => matchesOwner(provider, ownerUserId));
     },
 
     providerComputerId(provider) {
-      return provider.computerId ?? DEFAULT_SAND_COMPUTER_ID;
+      return computerIdFor(provider);
     },
 
     isLive(provider, now = clock.now()) {
+      if (!provider.hadHello) {
+        return now - provider.lastSeenAt <= SAND_LOCAL_EXEC_HELLO_WINDOW_MS;
+      }
       if (!provider.hasHeartbeat) return true;
       return now - provider.lastSeenAt <= SAND_LOCAL_EXEC_LIVENESS_WINDOW_MS;
     },
 
-    liveProviders() {
+    liveProviders(ownerUserId) {
       const now = clock.now();
-      return [...providers].filter((provider) => bridge.isLive(provider, now));
+      return [...providers].filter((provider) => bridge.isLive(provider, now) && matchesOwner(provider, ownerUserId));
     },
 
     best(candidates) {
@@ -625,40 +731,53 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
     },
 
     resolveProvider(computerId, live = bridge.liveProviders()) {
+      if (computerId === DEFAULT_SAND_COMPUTER_ID) {
+        const candidates = live.some((provider) => provider.hadHello)
+          ? live.filter((provider) => provider.hadHello)
+          : live;
+        return candidates.length === 1 ? candidates[0] : undefined;
+      }
       const matching = computerId === undefined
         ? live
         : live.filter((provider) => bridge.providerComputerId(provider) === computerId);
       return bridge.best(matching);
     },
 
-    isComputerLive(computerId) {
-      return bridge.resolveProvider(computerId) !== undefined;
+    isComputerLive(computerId, ownerUserId) {
+      return bridge.resolveProvider(computerId, bridge.liveProviders(ownerUserId)) !== undefined;
     },
 
-    requireProvider(computerId, reqGate = { site: 'exec' }, allowImplicitSelection = false) {
-      if (computerId === undefined && !allowImplicitSelection && bridge.listComputers().length > 1) {
+    requireProvider(computerId, reqGate = { site: 'exec' }, allowImplicitSelection = false, ownerUserId = reqGate?.ownerUserId) {
+      const scopedComputers = bridge.listComputers(ownerUserId);
+      const isImplicit = computerId === undefined || computerId === DEFAULT_SAND_COMPUTER_ID;
+      if (computerId === undefined && !allowImplicitSelection && scopedComputers.length > 1) {
         bridge.reportRefused('computer_ambiguous', reqGate);
-        throw new SandLocalExecError(SAND_MACHINE_ID_REQUIRED_MESSAGE);
+        throw new SandLocalExecError(machineIdRequiredMessage(scopedComputers));
       }
+      const allScopedLive = bridge.liveProviders(ownerUserId);
       const live = reqGate.site === 'messages-op'
-        ? bridge.liveProviders().filter((provider) => provider.messagesOp === true)
-        : bridge.liveProviders();
+        ? allScopedLive.filter((provider) => provider.messagesOp === true)
+        : allScopedLive;
       const provider = bridge.resolveProvider(computerId, live);
       if (provider !== undefined) return provider;
-      if (providers.size === 0) {
+      if (isImplicit && live.length > 1) {
+        bridge.reportRefused('computer_ambiguous', reqGate);
+        throw new SandLocalExecError(machineIdRequiredMessage(scopedComputers));
+      }
+      if (!bridge.hasProvider(ownerUserId)) {
         bridge.reportRefused('no_providers', reqGate);
         throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
       }
-      if (computerId !== undefined && !bridge.hasComputerId(computerId)) {
+      if (!isImplicit && !bridge.hasComputerId(computerId, ownerUserId)) {
         bridge.reportRefused('computer_unknown', reqGate);
         throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
       }
       bridge.reportRefused('stale_heartbeat', reqGate);
-      throw new SandLocalExecError(`${bridge.routeLabel(computerId) ?? 'The local computer'} is currently unavailable.`);
+      throw new SandLocalExecError(`${bridge.routeLabel(computerId, ownerUserId) ?? 'The local computer'} is currently unavailable.`);
     },
 
-    assertComputerAvailable(computerId, reqGate = { site: 'exec' }, allowImplicitSelection = false) {
-      return bridge.providerComputerId(bridge.requireProvider(computerId, reqGate, allowImplicitSelection));
+    assertComputerAvailable(computerId, reqGate = { site: 'exec' }, allowImplicitSelection = false, ownerUserId = reqGate?.ownerUserId) {
+      return bridge.providerComputerId(bridge.requireProvider(computerId, reqGate, allowImplicitSelection, ownerUserId));
     },
 
     checkLiveComputerForAsk(agentId) {
@@ -682,27 +801,39 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
       });
     },
 
-    listComputers() {
+    listComputers(ownerUserId) {
       const now = clock.now();
       const byComputerId = new Map();
       for (const provider of providers) {
+        if (!provider.hadHello || !matchesOwner(provider, ownerUserId)) continue;
         const id = bridge.providerComputerId(provider);
         const existing = byComputerId.get(id);
-        if (existing === undefined || provider.lastSeenAt >= existing.lastSeenAt) {
+        if (existing === undefined) {
+          byComputerId.set(id, provider);
+          continue;
+        }
+        const providerLive = bridge.isLive(provider, now);
+        const existingLive = bridge.isLive(existing, now);
+        if (
+          (providerLive && !existingLive) ||
+          (providerLive === existingLive && provider.lastSeenAt >= existing.lastSeenAt)
+        ) {
           byComputerId.set(id, provider);
         }
       }
       return [...byComputerId.entries()].map(([id, provider]) => ({
         id,
-        label: provider.label ?? 'this computer',
+        label: provider.label ?? (provider.computerIdPresent ? id : 'this computer'),
         kind: computerKindFor(id, provider),
         connected: bridge.isLive(provider, now),
+        aliases: provider.computerIdPresent ? [] : [DEFAULT_SAND_COMPUTER_ID],
+        ...(provider.ownerUserId ? { ownerUserId: provider.ownerUserId } : {}),
       }));
     },
 
-    activeComputer() {
-      if (bridge.listComputers().length !== 1) return undefined;
-      const provider = bridge.resolveProvider(undefined);
+    activeComputer(ownerUserId) {
+      if (bridge.listComputers(ownerUserId).length !== 1) return undefined;
+      const provider = bridge.resolveProvider(undefined, bridge.liveProviders(ownerUserId));
       if (provider === undefined) return undefined;
       const id = bridge.providerComputerId(provider);
       return {
@@ -713,25 +844,25 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
       };
     },
 
-    hasComputerId(computerId) {
+    hasComputerId(computerId, ownerUserId) {
       for (const provider of providers) {
-        if (bridge.providerComputerId(provider) === computerId) return true;
+        if (matchesOwner(provider, ownerUserId) && bridge.providerComputerId(provider) === computerId) return true;
       }
       return false;
     },
 
-    routeLabel(computerId) {
+    routeLabel(computerId, ownerUserId) {
       if (computerId !== undefined) {
         for (const provider of providers) {
-          if (bridge.providerComputerId(provider) === computerId) return provider.label ?? computerId;
+          if (matchesOwner(provider, ownerUserId) && bridge.providerComputerId(provider) === computerId) return provider.label ?? computerId;
         }
         return computerId;
       }
-      return bridge.activeComputer()?.label;
+      return bridge.activeComputer(ownerUserId)?.label;
     },
 
-    getProviderInfo(computerId) {
-      const provider = bridge.resolveProvider(computerId);
+    getProviderInfo(computerId, ownerUserId) {
+      const provider = bridge.resolveProvider(computerId, bridge.liveProviders(ownerUserId));
       if (provider === undefined) return undefined;
       return {
         computerId: bridge.providerComputerId(provider),
@@ -742,8 +873,13 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
       };
     },
 
-    async *request(ctx, frame, computerId) {
-      const provider = bridge.requireProvider(computerId, { site: frame.kind }, false);
+    async *request(ctx, frame, computerId, options = {}) {
+      const provider = bridge.requireProvider(
+        computerId,
+        { site: frame.kind, ownerUserId: options?.ownerUserId },
+        false,
+        options?.ownerUserId,
+      );
       const requestId = randomUUID();
       const queue = new FrameQueue();
       pendingRequests.set(requestId, { queue, provider });
@@ -772,9 +908,15 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
   };
 
   bridge.userComputers = createBridgeUserComputers(bridge, gate, undefined, library);
+  bridge.userComputersForOwner = (ownerUserId) => createBridgeUserComputers(bridge, gate, undefined, library, ownerUserId);
   bridge.box = new GatewayLocalExecSandBox(bridge, {
     gate,
     library,
+  });
+  bridge.boxForOwner = (ownerUserId) => new GatewayLocalExecSandBox(bridge, {
+    gate,
+    library,
+    ownerUserId,
   });
   return bridge;
 }

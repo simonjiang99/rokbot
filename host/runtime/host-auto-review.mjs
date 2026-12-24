@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { recordUsage } from './usage-ledger.mjs';
+import { readAgentUserPolicySync } from '../server/tenants.mjs';
 import { anthropicEndpoint, anthropicHeaders, anthropicOptions, anthropicUsage } from './anthropic-messages.mjs';
 import { chatEndpoint, chatReasoning, maxTokensParameter } from './openai-chat.mjs';
 import { reasons, responsesEndpoint, responsesUsage } from './openai-responses.mjs';
@@ -33,12 +35,28 @@ export function resolveAutoReviewConfig(config) {
   };
 }
 const forcedChoiceRejected = error => error.status === 400 && /tool_choice|tool choice/i.test(error.message);
+// The shipped prompt tells the classifier how to apply saved Allow rules and, for sends only,
+// to copy the matching entry into matched_allow_instruction. Its closing instruction lists just
+// decision/reason/blocked_effect/outbound_authorization (plus proposed_allow_rule on BLOCK), so on
+// every other surface (Shell, Computer, MCP, automations, subagents) an ALLOW that a saved Allow
+// rule covers is reported without that field. The runner only honours an Allow rule it can name
+// (readClassification -> appliedRules effect=allow source=custom_rule), so the card is still shown
+// and the rule never takes effect (issue #89). The field's own schema description already says
+// "Set, whatever the decision, when one ... allow_instructions entry covers this call"; this
+// states it for the model where the prompt otherwise leaves it out. It widens nothing: only an
+// entry the user saved can be named, readClassification drops any other, and a BLOCK is untouched.
+const ALLOW_RULE_REPORTING = `\n\nReporting a saved Allow rule (every surface, not only sends): when Auto-review's decision is ALLOW`
+  + ` because one of the user's saved auto_run.allow_instructions entries covers this exact call, copy that one entry`
+  + ` character for character into matched_allow_instruction, exactly as you do a matching block entry. Set it`
+  + ` whenever one saved entry covers the call, whatever else drove the decision, and omit it otherwise. An ALLOW`
+  + ` that rests on no saved entry (or on the user's message alone) leaves it empty.`;
 const onlyTool = name => `\n\nRespond only by calling the ${name} tool exactly once.`;
 /** A retry tells the model what was wrong with its previous answer. */
 const retryNote = (name, problem) => (problem
   ? `\n\nYour previous answer could not be used: ${problem}. Call the ${name} tool again, exactly once, following its schema.` : '');
 const systemPrompt = (library, tool, { forced, problem }) =>
-  library.SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT + (forced ? '' : onlyTool(tool.function.name)) + retryNote(tool.function.name, problem);
+  library.SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT + ALLOW_RULE_REPORTING
+  + (forced ? '' : onlyTool(tool.function.name)) + retryNote(tool.function.name, problem);
 
 function single(calls, name, truncated) {
   if (truncated || calls.length !== 1 || calls[0].name !== name) throw new ReviewOutputError('Auto-review model did not return one complete classification');
@@ -47,7 +65,7 @@ function single(calls, name, truncated) {
   catch { throw new ReviewOutputError('Auto-review model returned invalid JSON'); }
 }
 
-async function classifyWithChat(config, library, tool, content, signal, fetchImpl, state, problem) {
+async function classifyWithChat(config, library, tool, content, signal, fetchImpl, state, problem, usageMeta = {}) {
   let forced = !state.autoToolChoice;
   const { http } = await postWithFallback({ fetchImpl, url: chatEndpoint(config.baseUrl), apiKey: config.apiKey, signal, state,
     headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
@@ -61,12 +79,12 @@ async function classifyWithChat(config, library, tool, content, signal, fetchImp
         tool_choice: forced ? { type: 'function', function: { name: tool.function.name } } : 'auto' };
     } });
   const reply = await http.json();
-  await recordUsage(config.usageDirectory, { raw: reply.usage, model: reply.model ?? config.model, kind: 'review', requestId: reply.id });
+  await recordUsage(config.usageDirectory, { raw: reply.usage, model: reply.model ?? config.model, kind: 'review', requestId: reply.id, ...usageMeta });
   const calls = (reply.choices?.[0]?.message?.tool_calls ?? []).map(call => ({ name: call.function?.name, arguments: call.function?.arguments }));
   return { id: reply.id, decision: single(calls, tool.function.name, reply.choices?.[0]?.finish_reason === 'length') };
 }
 
-async function classifyWithResponses(config, library, tool, content, signal, fetchImpl, state, problem) {
+async function classifyWithResponses(config, library, tool, content, signal, fetchImpl, state, problem, usageMeta = {}) {
   let forced = !state.autoToolChoice;
   const efforts = config.policy?.models?.find(entry => entry.id === config.model)?.efforts, effort = reviewEffort(config);
   const { http } = await postWithFallback({ fetchImpl, url: responsesEndpoint(config.baseUrl), apiKey: config.apiKey, signal, state,
@@ -80,13 +98,13 @@ async function classifyWithResponses(config, library, tool, content, signal, fet
       tools: [{ type: 'function', name: tool.function.name, description: tool.function.description ?? '', parameters: tool.function.parameters, strict: false }],
       parallel_tool_calls: false, tool_choice: forced ? { type: 'function', name: tool.function.name } : 'auto' }) });
   const reply = await http.json();
-  await recordUsage(config.usageDirectory, { raw: responsesUsage(reply.usage), model: reply.model ?? config.model, kind: 'review', requestId: reply.id });
+  await recordUsage(config.usageDirectory, { raw: responsesUsage(reply.usage), model: reply.model ?? config.model, kind: 'review', requestId: reply.id, ...usageMeta });
   const calls = (reply.output ?? []).filter(item => item.type === 'function_call');
   return { id: reply.id, decision: single(calls, tool.function.name, reply.status === 'incomplete') };
 }
 
 /** Messages API classification. Forced tool choice is unavailable on current Claude models. */
-async function classifyWithAnthropic(config, library, tool, content, signal, fetchImpl, state, problem) {
+async function classifyWithAnthropic(config, library, tool, content, signal, fetchImpl, state, problem, usageMeta = {}) {
   const { http } = await postWithFallback({ fetchImpl, url: anthropicEndpoint(config.baseUrl), apiKey: config.apiKey, signal, state,
     headers: body => anthropicHeaders(config.apiKey, { body }), optional: ['fallbacks', 'thinking.display', 'output_config'],
     build: () => ({ model: config.model, ...anthropicOptions(config.model, { effort: reviewEffort(config) ?? 'low', maxTokens: OUTPUT_LIMIT }),
@@ -94,7 +112,7 @@ async function classifyWithAnthropic(config, library, tool, content, signal, fet
       messages: [{ role: 'user', content }], tool_choice: { type: 'auto', disable_parallel_tool_use: true },
       tools: [{ name: tool.function.name, description: tool.function.description ?? '', input_schema: tool.function.parameters }] }) });
   const reply = await http.json();
-  await recordUsage(config.usageDirectory, { raw: anthropicUsage(reply.usage), model: reply.model ?? config.model, kind: 'review', requestId: reply.id });
+  await recordUsage(config.usageDirectory, { raw: anthropicUsage(reply.usage), model: reply.model ?? config.model, kind: 'review', requestId: reply.id, ...usageMeta });
   const calls = (reply.content ?? []).filter(block => block.type === 'tool_use').map(block => ({ name: block.name, arguments: block.input }));
   return { id: reply.id, decision: single(calls, tool.function.name, reply.stop_reason === 'max_tokens') };
 }
@@ -131,6 +149,10 @@ export function createLocalClassifier(config, library, { fetchImpl = globalThis.
       // limit only applies to a caller without a context.
       const signal = ctx?.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(45_000)]) : AbortSignal.timeout(45_000);
       const classify = CLASSIFIERS[effective.apiFormat] ?? classifyWithChat;
+      const agentId = typeof args?.agentId === 'string' && args.agentId ? args.agentId : (typeof target?.agentId === 'string' && target.agentId ? target.agentId : undefined);
+      const hostDataDir = effective.hostDataDir || process.env.SAND_DATA_ROOT || (effective.dataDirectory ? join(effective.dataDirectory, 'host-data') : null);
+      const userId = agentId && hostDataDir ? readAgentUserPolicySync(hostDataDir, agentId)?.ownerId : undefined;
+      const usageMeta = { ...(agentId ? { agentId } : {}), ...(userId ? { userId } : {}) };
       let replyId, read, problem;
       // An unusable answer is retried once, telling the model what was wrong with it (the runner's
       // own SMART_MODE_CLASSIFIER_MAX_TOTAL_ATTEMPTS is 2 as well); service errors and
@@ -138,7 +160,7 @@ export function createLocalClassifier(config, library, { fetchImpl = globalThis.
       for (let attempt = 1; ; attempt++) {
         try {
           let decision;
-          ({ id: replyId, decision } = await classify(effective, library, tool, content, signal, fetchImpl, state, problem));
+          ({ id: replyId, decision } = await classify(effective, library, tool, content, signal, fetchImpl, state, problem, usageMeta));
           read = readClassification(decision, schema, target);
           break;
         } catch (error) {
@@ -163,6 +185,10 @@ export function createLocalClassifier(config, library, { fetchImpl = globalThis.
 
 export function startLocalAutoReview(context, library, config, deps = {}) {
   const auth = deps.auth ?? context.deps?.auth;
+  // The auto-approve gate (auto-approve-rules.mjs) is optional: without a rule store (or with mode
+  // 'off', its default) every controller behaves exactly as before. The extension passes the
+  // operator's store in (host-extensions.mjs); it is published as `autoApprove` for the admin API.
+  const autoApprove = deps.autoApprove ?? null;
   const settings = deps.settings ?? context.deps?.settings;
   const telemetry = deps.telemetry ?? context.deps?.telemetry;
   const transcript = deps.transcript ?? context.deps?.transcript;
@@ -196,7 +222,9 @@ export function startLocalAutoReview(context, library, config, deps = {}) {
     ? Number(process.env.ROKBOT_AUTO_REVIEW_APPROVAL_TTL_MS) : AUTO_REVIEW_APPROVAL_TTL_MS;
   service.createController = options => createAutoReviewController({
     hostGeneration, ttlMs, log: message => context.host.log(message), ...options, registry: approvals,
+    autoApprove: options?.autoApprove ?? autoApprove,
   });
+  if (autoApprove) service.autoApprove = autoApprove;
   if (typeof service.stop === 'function') {
     context.onStop(() => service.stop());
   }
@@ -218,9 +246,19 @@ export const AUTO_REVIEW_SURFACES = ['hostShell', 'boxShell', 'mcp', 'computer',
 const modesOf = mode => Object.freeze(Object.fromEntries(AUTO_REVIEW_SURFACES.map(surface => [surface, mode])));
 export const AUTO_REVIEW_MODES_OFF = modesOf('off');
 export const AUTO_REVIEW_MODES_ENFORCE = modesOf('enforce');
-/** The Auto-review switch: on enforces every surface, off reviews nothing. */
-export const autoReviewModesFor = instructions =>
-  (instructions?.isEnabled === true ? AUTO_REVIEW_MODES_ENFORCE : AUTO_REVIEW_MODES_OFF);
+/**
+ * Runner modes for the Auto-review settings. `approvalMode` (part of the
+ * `autoReviewInstructions` schema) selects the policy explicitly:
+ *   - `run_everything`: trust the model and run every action without an approval card.
+ *   - `read_only` / `auto_review` / absent: enforce review on every surface.
+ * The legacy `isEnabled` switch is kept for older clients: turning it off still
+ * reviews nothing. This must agree with `sandApprovalModeOf` in the sand library,
+ * where `run_everything` means "run everything".
+ */
+export const autoReviewModesFor = instructions => {
+  if (instructions?.approvalMode === 'run_everything') return AUTO_REVIEW_MODES_OFF;
+  return (instructions?.isEnabled === true ? AUTO_REVIEW_MODES_ENFORCE : AUTO_REVIEW_MODES_OFF);
+};
 
 export const AUTO_REVIEW_AWAITING_TAB_ID = 'auto-review';
 export const AUTO_REVIEW_APPROVAL_TTL_MS = 30 * 60 * 1000;
@@ -243,8 +281,8 @@ const CARD_FIELDS = ['surface', 'summary', 'summaryCopy', 'reason', 'command', '
 const CARD_TEXT_FIELDS = ['summary', 'reason', 'cardReason', 'actionDescription', 'cautionNote', 'blockedEffect'];
 const QUOTED = /(\u201C[^\u201D]*\u201D)/;
 export function rokbotCardText(text) {
-  if (typeof text !== 'string' || !text.includes('Grok Bot')) return text;
-  return text.split(QUOTED).map((part, i) => (i % 2 ? part : part.replace(/\bGrok Bot\b/g, 'RokBot'))).join('');
+  if (typeof text !== 'string' || !/\bGrok\s*Bot\b/.test(text)) return text;
+  return text.split(QUOTED).map((part, i) => (i % 2 ? part : part.replace(/\bGrok\s*Bot\b/g, 'RokBot'))).join('');
 }
 
 function cardApprovalOf(request, requestId, now, ttlMs) {
@@ -285,9 +323,15 @@ export function createApprovalRegistry() {
  * The runner's `autoReviewController`. `postCard(message)` appends the send-message card and
  * resolves its entry id; `settleCard({ entryId, requestId, status })` rewrites its status;
  * `setAwaiting(state | null)` raises the Bot's "needs you" state (list badge, push).
+ *
+ * `autoApprove` (the auto-review extension's AutoApproveGate, auto-approve-rules.mjs) may answer
+ * before a card is posted: `settle()` returns { action: 'approve', ruleId } to approve at once,
+ * { action: 'log', ruleId } to post the card with an `autoApproveHint`, or { action: 'hold' } to
+ * leave everything as it was. It also remembers a card answered with "always". With the default
+ * null the controller behaves exactly as before.
  */
 export function createAutoReviewController({ agentId, registry, postCard, settleCard, setAwaiting = () => {},
-  log = () => {}, hostGeneration = randomUUID(), ttlMs = AUTO_REVIEW_APPROVAL_TTL_MS, now = Date.now }) {
+  log = () => {}, hostGeneration = randomUUID(), ttlMs = AUTO_REVIEW_APPROVAL_TTL_MS, now = Date.now, autoApprove = null }) {
   const pending = new Map(); // requestId -> card
   const shown = new Map(); // toolCallId -> { reason, fingerprint, approved, cause }
   const remember = (toolCallId, record) => {
@@ -333,15 +377,36 @@ export function createAutoReviewController({ agentId, registry, postCard, settle
       if (request.signal?.aborted) return { approved: false, reason: unansweredReason('cancelled') };
       const others = [...pending.values()].filter(card => card.toolCallId !== request.toolCallId);
       if (others.length > 0) return { approved: false, reason: PENDING_APPROVAL_REASON };
+      // The operator's auto-approve policy (auto-approve-rules.mjs) answers first: `approve`
+      // settles the call without creating a card; `log` adds a hint to the card below; with
+      // nothing configured (or mode 'off') the answer is `hold` and this is exactly the card the
+      // code below has always posted.
+      // The card's id is minted first so the audit line and the card name the same request.
       const requestId = randomUUID();
+      const settled = autoApprove ? await autoApprove.settle({ ...request, requestId, agentId: request.agentId ?? agentId }) : null;
+      if (settled?.action === 'approve') {
+        // Recorded as the runner expects of a card a person approved (finish() does the same).
+        remember(request.toolCallId, { reason: request.reason, fingerprint: request.fingerprint, approved: true,
+          approvedFingerprint: request.fingerprint });
+        return { approved: true };
+      }
       const approval = cardApprovalOf(request, requestId, now(), ttlMs);
+      if (settled?.action === 'log') approval.autoApproveHint = settled.ruleId;
       let resolve;
       const decided = new Promise(r => { resolve = r; });
       const card = { requestId, agentId, toolCallId: request.toolCallId, fingerprint: request.fingerprint,
         surface: request.surface, approval, resolve, done: false };
-      card.settle = resolution => finish(card, resolution === 'denied'
-        ? { status: 'denied', decision: { approved: false, reason: USER_DECLINED_REASON } }
-        : { status: resolution === 'always' ? 'always' : 'approved', decision: { approved: true } });
+      card.settle = resolution => {
+        // "Always allow": the Host remembers the exact action (auto-approve-rules.mjs grants). The
+        // card's status stays 'always' whatever the client did with its own allow rule.
+        if (resolution === 'always' && autoApprove) {
+          void autoApprove.rememberAlways(agentId, { ...request, requestId, approvalPlatform: request.approvalPlatform })
+            .catch(error => log(`Local auto-review could not remember "always": ${error.message}`));
+        }
+        return finish(card, resolution === 'denied'
+          ? { status: 'denied', decision: { approved: false, reason: USER_DECLINED_REASON } }
+          : { status: resolution === 'always' ? 'always' : 'approved', decision: { approved: true } });
+      };
       pending.set(requestId, card);
       registry?.add(requestId, card);
       remember(request.toolCallId, { reason: approval.reason, fingerprint: request.fingerprint, approved: undefined });
@@ -374,6 +439,8 @@ export function createAutoReviewController({ agentId, registry, postCard, settle
     retiredCauseFor: toolCallId => shown.get(toolCallId)?.cause,
     getPendingApprovals: () => [...pending.values()].map(card => ({ requestId: card.requestId, toolCallId: card.toolCallId,
       surface: card.surface, agentId, entryId: card.entryId })),
+    /** The runner reports the MCP tool a card is about before it asks; auto-approve rules may name it. */
+    noteTool(tool) { if (autoApprove && typeof autoApprove.noteTool === 'function') autoApprove.noteTool(agentId, tool); },
     /** Surfaces whose review was turned off: their cards cannot be answered any more. */
     expireSurfaces(retired) {
       if (!retired?.size) return;

@@ -37,6 +37,31 @@ const REGEX_BEFORE_WORD = new Set([
  * - `noop-preload`: post-boot idle preloader for a secondary chunk that would eagerly fetch deferred code.
  */
 export const EAGER_SPLIT_CUTS = {
+  '1.11.1': {
+    reactId: 'Z',
+    jsxId: '$',
+    cuts: [
+      { name: '$vt', kind: 'lazy-component', label: 'media-lightbox' },
+      { name: 'qC', kind: 'lazy-component', label: 'async-tasks-panel' },
+      { name: 'N6', kind: 'lazy-component', label: 'access-blocked-screen' },
+      { name: 'RokCanvasStage', kind: 'lazy-component', label: 'rokbot-canvas-stage' },
+      { name: 'RokBatchImageModal', kind: 'lazy-component', label: 'rokbot-batch-image-modal' },
+    ],
+  },
+  '1.7.0': {
+    reactId: 'Z',
+    jsxId: 'Q',
+    cuts: [
+      { name: 'YPn', kind: 'lazy-component', label: 'command-palette' },
+      { name: 'SW', kind: 'lazy-component', label: 'media-lightbox' },
+      { name: 'Mke', kind: 'lazy-component', label: 'async-tasks-panel' },
+      { name: 'N8', kind: 'lazy-component', label: 'voice-call-popover' },
+      { name: 'TCn', kind: 'lazy-component', label: 'access-blocked-screen' },
+      { name: 'RokCanvasStage', kind: 'lazy-component', label: 'rokbot-canvas-stage' },
+      { name: 'RokBatchImageModal', kind: 'lazy-component', label: 'rokbot-batch-image-modal' },
+      { name: 'Skn', kind: 'gated-component', gateExpr: 'Boolean(e?.pane?.isOpen)', label: 'conversation-info-pane' },
+    ],
+  },
   '1.3.0': {
     reactId: 'X',
     jsxId: 'Z',
@@ -488,7 +513,7 @@ function collectInnerLocals(code, kind, topNames) {
     }
   }
   for (const m of allClean.matchAll(/(?<!\.)\bcatch\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*\{/g)) locals.add(m[1]);
-  for (const m of allClean.matchAll(/\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) locals.add(m[1]);
+  for (const m of allClean.matchAll(/\bfunction(?:\s*\*\s*|\s+)([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) locals.add(m[1]);
   for (const m of allClean.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=>/g)) locals.add(m[1]);
   for (const m of allClean.matchAll(/\(([^()]{1,120})\)\s*=>/g)) {
     for (const part of splitCommaTopLevel(m[1])) {
@@ -633,7 +658,7 @@ export function parseEsmModule(src) {
         continue;
       }
     }
-    const fnM = /^(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/.exec(trimmed);
+    const fnM = /^(?:async\s+)?function(?:\s*\*\s*|\s+)([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/.exec(trimmed);
     if (fnM) {
       nodes.push({ kind: 'fn', text: trimmed, names: [fnM[1]], order: nodes.length });
       continue;
@@ -1092,7 +1117,9 @@ export async function verifyRendererLinks(assetsDir, splitOrigSet = new Set()) {
 /**
  * Split the staged `renderer/` directory in place, writing `-core-` bundles, rewriting the
  * deferred bundles under original names, updating the entry module + `index.html`, and verifying
- * all static ESM links across the directory.
+ * all static ESM links across the directory. Rewritten files keep their Vite names; the Host
+ * serves the assets under a path named after the content of all of them (host/server/web-client.mjs),
+ * so a browser never keeps a previous build's bytes under one of these names.
  */
 export async function splitWebRenderer(rendererDir, desktopVersion) {
   const assetsDir = path.join(rendererDir, 'assets');

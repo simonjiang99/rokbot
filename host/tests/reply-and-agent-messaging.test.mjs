@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
   createAgentMessageSender,
+  installGroupRoomRoutines,
+  routineStoreFollowing,
   createRunnerForSession,
   installLocalHarnessBridge,
   preserveGatewayReplyFields,
@@ -53,7 +55,7 @@ function bridgeHarness(entries) {
     roster: { emit() {}, emitAgentUpdate: async () => {} },
     ensureRunnerRegistry: () => ({ getRunner: () => runner }),
   };
-  // Mirrors the deployed 2bb5e41 gateway: it forwards a whitelist that omits replyToId/replyQuote.
+  // Mirrors the deployed 7891cb0 gateway: it forwards a whitelist that omits replyToId/replyQuote.
   const gateway = {
     sendPrompt: async (args) => {
       await sp.sendPrompt(args.prompt, {
@@ -180,6 +182,39 @@ test('SendToAgent delivers to a local teammate instead of the federation service
   assert.equal(h.wakes[0].messages[0].text, '把这个 bug 告诉 cc');
 });
 
+test('SendToAgent to a member of the room during a room turn is an @mention post in the room, not a private wake', async () => {
+  const h = agentMessagingHarness();
+  const posts = [];
+  const turn = { room: { id: 'group-1', members: [{ id: ROKBOT, name: 'rokbot' }, { id: IKUN, name: 'ikun 总管' }] },
+    onRoomPost: (message) => posts.push(message) };
+  const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation, groupTurn: () => turn });
+  const ack = await send(IKUN, ' 去查一下今天的资讯 ', undefined, false);
+  assert.deepEqual(posts, [{ type: 'text', content: '@ikun 总管 去查一下今天的资讯' }]);
+  assert.match(ack, /posted to the room as "@ikun 总管/);
+  assert.equal(h.inbound.length + h.wakes.length + h.outbound.length, 0, 'nothing went to the private 1:1');
+  assert.match(await send(IKUN, '   ', undefined, false), /empty/);
+  assert.equal(posts.length, 1);
+
+  // A teammate outside this room, or an image the room post cannot carry, keeps the private path.
+  const outside = { ...turn, room: { id: 'group-1', members: [{ id: ROKBOT, name: 'rokbot' }] } };
+  const sendOutside = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, groupTurn: () => outside });
+  assert.match(await sendOutside(IKUN, 'private', undefined, false), /^Delivered to ikun 总管/);
+  assert.match(await send(IKUN, 'with image', [{ url: 'https://x/a.png' }], false), /^Delivered to ikun 总管/);
+  assert.equal(posts.length, 1);
+});
+
+test('SendToAgent outside a room turn points at a group the two Bots share', async () => {
+  const h = agentMessagingHarness();
+  h.tm.sessionStore = { getAgentDir: (id) => `/agents/${id}` };
+  h.tm.groupChat = { localGroupConfig: (dir) => (dir === '/agents/group-1' ? { memberIds: [ROKBOT, IKUN] } : null) };
+  const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT });
+  const ack = await send(IKUN, 'daily run', undefined, false);
+  assert.match(ack, /^Delivered to ikun 总管/);
+  assert.match(ack, /both in the group "room" \(group-1\).*PostToGroupChat \{ groupBotId: "group-1" \}.*"@ikun 总管/);
+  h.tm.groupChat = { localGroupConfig: () => ({ memberIds: [ROKBOT] }) };
+  assert.doesNotMatch(await send(IKUN, 'again', undefined, false), /PostToGroupChat/);
+});
+
 test('SendToAgent sends peer addresses to federation with the expected argument object', async () => {
   const h = agentMessagingHarness();
   const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation });
@@ -191,14 +226,39 @@ test('SendToAgent sends peer addresses to federation with the expected argument 
   assert.match(await noFederation(PEER, 'hi'), /no remote Hosts are paired/);
 });
 
-test('SendToAgent rejects unknown, group, and server-hosted targets without touching federation', async () => {
+test('SendToAgent rejects unknown and server-hosted targets without touching federation', async () => {
   const h = agentMessagingHarness();
   const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation });
   assert.match(await send('00000000-0000-0000-0000-000000000000', 'hi'), /No teammate with id/);
-  assert.match(await send('group-1', 'hi'), /No teammate with id/);
   h.tm.sessions.isServerHostedAgent = id => id === IKUN;
   assert.match(await send(IKUN, 'hi'), /hosted on the server/);
   assert.equal(h.remote.length + h.inbound.length, 0);
+});
+
+test('SendToAgent to a group posts into it as the sender, from the 1:1 chat and during a turn in that room', async () => {
+  const h = agentMessagingHarness();
+  const posted = [];
+  h.tm.groupChat = {
+    postToGroupWithStatus: async (args) => {
+      posted.push(args);
+      return args.fromAgentId === ROKBOT ? { status: 'delivered', reply: 'Posted to room.' }
+        : { status: 'not_member', reply: "You can only post to a group you're a member of." };
+    },
+  };
+  const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation });
+  assert.equal(await send('group-1', ' B 站已投稿 ', undefined, false), 'Posted to room.');
+  assert.deepEqual(posted, [{ fromAgentId: ROKBOT, groupId: 'group-1', text: 'B 站已投稿', priority: false }]);
+  const outsider = createAgentMessageSender({ tm: h.tm, fromAgentId: IKUN, federation: h.federation });
+  assert.match(await outsider('group-1', 'hi'), /only post to a group you're a member of/);
+  assert.equal(h.inbound.length + h.wakes.length + h.remote.length, 0, 'no private wake for a group');
+
+  // During a turn in that room the post is one of the turn's room posts.
+  const roomPosts = [];
+  const inRoom = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation,
+    groupTurn: () => ({ room: { id: 'group-1', members: [] }, onRoomPost: (m) => roomPosts.push(m) }) });
+  assert.match(await inRoom('group-1', '抖音已提交', undefined, false), /Posted to the group "room"/);
+  assert.deepEqual(roomPosts, [{ type: 'text', content: '抖音已提交' }]);
+  assert.equal(posted.length, 2);
 });
 
 test('the runner gets a positional sendToAgent wired to local delivery', async () => {
@@ -227,7 +287,7 @@ test('the runner gets a positional sendToAgent wired to local delivery', async (
 const configuredSeed = process.env.ROKBOT_TEST_HOST_SEED || process.env.PROKBOT_TEST_HOST_SEED;
 
 if (configuredSeed) {
-  test('real 2bb5e41 Host threads replies into the model prompt and delivers SendToAgent to a local teammate', async t => {
+  test('real 7891cb0 Host threads replies into the model prompt and delivers SendToAgent to a local teammate', async t => {
     const { createServer } = await import('node:http');
     const { createRequire } = await import('node:module');
     const { cp, mkdtemp, realpath, rm, writeFile } = await import('node:fs/promises');
@@ -238,7 +298,7 @@ if (configuredSeed) {
     const { loadRecoveredHostCore } = await import('../runtime/recovered-host-core.mjs');
     const HOST_DIR = resolve(import.meta.dirname, '..');
 
-    const stateDir = await realpath(await mkdtemp(join(tmpdir(), 'rokbot-2bb5e41-reply-')));
+    const stateDir = await realpath(await mkdtemp(join(tmpdir(), 'rokbot-7891cb0-reply-')));
     t.after(() => rm(stateDir, { recursive: true, force: true }));
     const workSeed = join(stateDir, 'seed');
     await cp(configuredSeed, workSeed, { recursive: true });
@@ -349,3 +409,124 @@ if (configuredSeed) {
     }
   });
 }
+
+test('routineStoreFollowing reads the room store during a room turn and the Bot store otherwise', () => {
+  const own = { name: 'own', list() { return [this.name]; } };
+  const room = { name: 'room', list() { return [this.name]; } };
+  let current = null;
+  const store = routineStoreFollowing(() => current, own);
+  assert.deepEqual(store.list(), ['own']);
+  current = { automations: room };
+  assert.deepEqual(store.list(), ['room'], 'methods run against the room store');
+  current = { id: 'no-store' };
+  assert.deepEqual(store.list(), ['own']);
+  assert.equal(routineStoreFollowing(() => current, undefined), undefined);
+});
+
+test('installGroupRoomRoutines runs a group room routine in the room and leaves Bot routines alone', async () => {
+  const calls = [];
+  const roomSession = { id: 'group-1', dbPath: '/agents/group-1/store.db', db: { appendTranscriptEntry: (e) => calls.push(['line', e.content]) } };
+  const api = {
+    runServerScheduledAutomation: async ({ agentId }) => { calls.push(['bot-run', agentId]); return 'ok'; },
+    groupChat: {
+      isGroupAgentId: (id) => id === 'group-1',
+      isGroupSession: (s) => s.id === 'group-1',
+      runGroupTurn: async (s) => { calls.push(['room-turn', s.id]); },
+    },
+    sessions: { resolveBackgroundSession: async () => roomSession, activeSession: null },
+    sendPipeline: { nextTurnEpoch: () => 2 },
+    runLifecycle: { enqueueExclusiveRun: async (_id, task) => task() },
+  };
+  assert.equal(installGroupRoomRoutines(api), true);
+  assert.equal(installGroupRoomRoutines(api), false, 'once');
+  assert.equal(await api.runServerScheduledAutomation({ agentId: IKUN, automation: { id: 'a', prompt: 'p' }, runUuid: 'u' }), 'ok');
+  assert.equal(await api.runServerScheduledAutomation({ agentId: 'group-1', automation: { id: 'd', name: 'daily', prompt: '@lead go' }, runUuid: 'u' }), 'ok');
+  assert.deepEqual(calls, [['bot-run', IKUN], ['line', '@lead go'], ['room-turn', 'group-1']]);
+});
+
+test('installGroupRoomRoutines also runs a group room webhook routine in the room', async () => {
+  const calls = [];
+  const roomSession = { id: 'group-1', dbPath: '/agents/group-1/store.db', db: { appendTranscriptEntry: (e) => calls.push(['line', e.content]) } };
+  const api = {
+    runServerScheduledAutomation: async () => 'ok',
+    runServerAutomationForEvent: async ({ agentId }) => { calls.push(['bot-event', agentId]); return 'ok'; },
+    groupChat: { isGroupAgentId: (id) => id === 'group-1', isGroupSession: (s) => s.id === 'group-1',
+      runGroupTurn: async (s) => { calls.push(['room-turn', s.id]); } },
+    sessions: { resolveBackgroundSession: async () => roomSession, activeSession: null },
+    sendPipeline: { nextTurnEpoch: () => 2 },
+    runLifecycle: { enqueueExclusiveRun: async (_id, task) => task() },
+  };
+  installGroupRoomRoutines(api);
+  await api.runServerAutomationForEvent({ agentId: IKUN, automation: { id: 'a', prompt: 'p' }, runUuid: 'u', event: {} });
+  await api.runServerAutomationForEvent({ agentId: 'group-1', automation: { id: 'h', name: 'hook', prompt: 'go' }, runUuid: 'u',
+    event: { context: 'ctx' } });
+  assert.deepEqual(calls, [['bot-event', IKUN], ['line', 'ctx\n\ngo'], ['room-turn', 'group-1']]);
+});
+
+// A member's work from a room goes on in runs outside a room turn (a wake, a nudge, a teammate's
+// message). Those runs post to the room; the user's own 1:1 message takes the work back.
+test('a hidden run that carries room work posts to the room; a proactive check-in and the user\'s 1:1 chat stay private', async () => {
+  const h = agentMessagingHarness();
+  const posts = [];
+  const roomRuns = [];
+  let toSend = [];
+  let runnerOptions;
+  const library = {
+    SandAgentRunner: class {
+      constructor(options) { runnerOptions = options; }
+      async run() { for (const update of toSend) runnerOptions.transport.onUpdate(update); return { aborted: false }; }
+    },
+    getPromptToolsRecoveryBindings: () => ({}),
+    getHostFlowRecoveryBindings: () => ({}),
+    ConversationStateStructure: class {},
+  };
+  const db = new FakeDb();
+  const tm = {
+    ...h.tm,
+    sessions: { ...h.tm.sessions, resolveBackgroundSession: async (id) => ({ id }) },
+    sessionStore: { getAgentDir: (id) => `/agents/${id}` },
+    sendPipeline: { nextTurnEpoch: () => 2 },
+    runLifecycle: { ...h.tm.runLifecycle, beginSessionRun() {}, activeRequestSources: new Map() },
+    groupChat: {
+      localGroupConfig: (dir) => (dir === '/agents/group-1' ? { memberIds: [ROKBOT, IKUN] } : null),
+      deliveryFor() {},
+      postGroupMemberMessage: (room, member, message) => posts.push([room.id, member.name, message.type, message.content ?? '']),
+      runGroupTurn: async (room, epoch, options) => { roomRuns.push([room.id, epoch, options.lane]); },
+    },
+  };
+  const runner = createRunnerForSession(library, tm, { id: ROKBOT, db }, {
+    extensions: id => ({ memory: { createAgentStore: () => ({}) } })[id],
+  });
+  const text = (content) => ({ type: 'send-message', message: { type: 'text', content } });
+  const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+  // The room gives rokbot its work.
+  const end = runner.rokbotBeginGroupTurn({ room: { id: 'group-1', members: [] }, onRoomPost() {}, onApproval() {} });
+  toSend = [];
+  await runner.run('[Group chat] make the video', { hidden: true, isGroupMemberTurn: true });
+  end();
+
+  // A wake later finishes it: the file and the hand-over reach the room, and the room takes a turn.
+  toSend = [{ type: 'send-message', message: { type: 'attachment', path: '/workspace/video.mp4' } }, text('@ikun 总管 成片做好了')];
+  await runner.run('[A background task just completed]', { hidden: true, isSilenceAllowed: true });
+  await settle();
+  assert.deepEqual(posts, [['group-1', 'rokbot', 'attachment', ''], ['group-1', 'rokbot', 'text', '@ikun 总管 成片做好了']]);
+  assert.equal(db.entries.length, 0, 'nothing in the 1:1 chat');
+  assert.deepEqual(roomRuns, [['group-1', 2, 'agent']]);
+
+  // A proactive check-in is the Bot's own.
+  toSend = [text('早上好')];
+  await runner.run('[check-in]', { hidden: true, isProactiveCheckIn: true });
+  assert.equal(posts.length, 2);
+  assert.equal(db.entries.length, 1);
+
+  // The user's own message in the 1:1 chat takes the work back: the next wake answers there.
+  db.appendTranscriptEntry({ kind: 'message', id: 'u1', role: 'user', content: '先停一下', clientNonce: 'n1' });
+  toSend = [text('好的')];
+  await runner.run('先停一下', {});
+  toSend = [text('后台任务结束了')];
+  await runner.run('[A background task just completed]', { hidden: true });
+  await settle();
+  assert.equal(posts.length, 2);
+  assert.deepEqual(db.entries.filter(e => e.kind === 'send-message').map(e => e.message.content), ['早上好', '好的', '后台任务结束了']);
+});

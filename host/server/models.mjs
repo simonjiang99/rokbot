@@ -8,9 +8,9 @@ import { API_FORMATS, MODEL_ROUTING_ENV, defaultAdaptiveRouting, emptyModelRouti
   parseModelRouting, publicModelRouting, validateModelProvider, validateModelRouting } from '../runtime/model-routing.mjs';
 import { recordUsage } from '../runtime/usage-ledger.mjs';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { check } from './security.mjs';
+import { HttpError, check } from './security.mjs';
 import { JsonStore, readJson, writePrivate } from './storage.mjs';
 
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value ?? {}, key);
@@ -125,6 +125,7 @@ export class DeviceModelSettings {
 
 const MAX_CATALOG_BYTES = 16 * 1024 * 1024;
 const CODEX_MANIFEST_CLIENT_VERSION = '0.160.0';
+const DEFAULT_FORCE_RELOAD_GRACE_MS = 15_000;
 
 function extractCatalogModelId(item) {
   if (typeof item?.id === 'string' && item.id.trim()) return item.id.trim();
@@ -170,11 +171,14 @@ async function readBoundedJson(response, maxBytes = MAX_CATALOG_BYTES) {
 }
 
 export class Models {
-  constructor(dataDir, { filename = join(dataDir, 'model.env'), onModelSaved = null, getReloadStatus = null, fetchImpl, autoSync = false } = {}) {
+  constructor(dataDir, { filename = join(dataDir, 'model.env'), onModelSaved = null, onModelForceReload = null, getReloadStatus = null, getRunningTurns = null, forceGraceMs = DEFAULT_FORCE_RELOAD_GRACE_MS, fetchImpl, autoSync = false } = {}) {
     this.filename = filename;
     this.dataDir = dataDir;
     this.onModelSaved = onModelSaved;
+    this.onModelForceReload = onModelForceReload;
     this.getReloadStatus = getReloadStatus;
+    this.getRunningTurns = getRunningTurns;
+    this.forceGraceMs = Number.isFinite(forceGraceMs) && forceGraceMs >= 0 ? forceGraceMs : DEFAULT_FORCE_RELOAD_GRACE_MS;
     this.fetchImpl = fetchImpl;
     this.autoSync = Boolean(autoSync);
     this.contextCachePath = contextCacheFilePath(dataDir);
@@ -301,18 +305,76 @@ export class Models {
       return { configured: false, needsModel: true };
     }
   }
-  async localReloadStatus() {
+  async localReloadStatus({ isAdmin = false } = {}) {
     const raw = this.getReloadStatus ? await this.getReloadStatus() : await this.reloadStatus();
     const rawStatus = raw?.status ?? 'none';
     const status = rawStatus === 'pending'
       ? 'waiting'
       : (['none', 'waiting', 'applied', 'error'].includes(rawStatus) ? rawStatus : 'waiting');
+    const revision = raw?.revision ?? null;
+    const force = status === 'waiting' && revision
+      ? await safeReadJsonObject(join(this.dataDir, 'model-reload-force.json'))
+      : null;
+    const forceRequestedAt =
+      force &&
+      typeof force.revision === 'string' &&
+      force.revision === revision &&
+      typeof force.requestedAt === 'string' &&
+      force.requestedAt.length > 0
+        ? force.requestedAt
+        : null;
+    let runningTurns = null;
+    if (typeof this.getRunningTurns === 'function') {
+      try {
+        const count = await this.getRunningTurns();
+        if (Number.isInteger(count) && count >= 0) runningTurns = count;
+      } catch {
+        runningTurns = null;
+      }
+    }
     return {
-      revision: raw?.revision ?? null,
+      revision,
       status,
       error: status === 'error' ? (raw?.error ?? raw?.message ?? 'Host 未能应用配置，请检查服务日志') : null,
       updatedAt: raw?.updatedAt ?? null,
+      runningTurns,
+      forceable: status === 'waiting' && isAdmin === true,
+      forceRequestedAt,
     };
+  }
+  requestForceReload({ requestedBy = null, graceMs } = {}) {
+    const pending = this.tail.then(async () => {
+      const current = await this.localReloadStatus({ isAdmin: true });
+      if (current.status !== 'waiting' || !current.revision) {
+        throw new HttpError(409, '当前没有等待应用的模型配置，无需强制应用', { appCode: 'reload-not-waiting' });
+      }
+      const forcePath = join(this.dataDir, 'model-reload-force.json');
+      const existing = await safeReadJsonObject(forcePath);
+      let payload;
+      if (
+        existing &&
+        existing.revision === current.revision &&
+        typeof existing.requestedAt === 'string' &&
+        existing.requestedAt.length > 0
+      ) {
+        payload = existing;
+      } else {
+        const resolvedGrace = Number.isFinite(graceMs) && graceMs >= 0
+          ? Math.min(Math.floor(graceMs), 300_000)
+          : this.forceGraceMs;
+        payload = {
+          revision: current.revision,
+          requestedAt: new Date().toISOString(),
+          graceMs: resolvedGrace,
+          ...(requestedBy ? { requestedBy } : {}),
+        };
+        await writePrivate(forcePath, `${JSON.stringify(payload)}\n`);
+      }
+      if (this.onModelForceReload) await this.onModelForceReload(payload);
+      return this.localReloadStatus({ isAdmin: true });
+    });
+    this.tail = pending.catch(() => {});
+    return pending;
   }
   async reloadStatus() {
     const request = await safeReadJsonObject(join(this.dataDir, 'model-reload-request.json'));
@@ -496,11 +558,78 @@ export class Models {
       }
       const request = { revision: randomUUID(), requestedAt: new Date().toISOString() };
       await writePrivate(join(this.dataDir, 'model-reload-request.json'), `${JSON.stringify(request)}\n`);
+      await rm(join(this.dataDir, 'model-reload-force.json'), { force: true }).catch(() => {});
       if (this.onModelSaved) await this.onModelSaved({ revision: request.revision, requestedAt: request.requestedAt, config });
       if (this.autoSync) {
         const syncSettings = await this.getSyncSettings();
         if (syncSettings.autoSync) void this.syncAllProviders({ onlyAuto: true, resyncIfStale: true }).catch(() => {});
       }
+      return this.publicConfig();
+    });
+    this.tail = pending.catch(() => {});
+    return pending;
+  }
+  removeBotRoutes(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+    if (!doomed.size) return Promise.resolve(0);
+    const pending = this.tail.then(async () => {
+      const current = await this.currentOrEmpty();
+      const routes = current?.routing?.botRoutes;
+      if (!routes || typeof routes !== 'object') return 0;
+      const nextBotRoutes = {};
+      let removed = 0;
+      for (const [aid, route] of Object.entries(routes)) {
+        if (doomed.has(aid)) removed++;
+        else nextBotRoutes[aid] = route;
+      }
+      if (!removed) return 0;
+      const nextConfig = {
+        routing: { ...current.routing, botRoutes: nextBotRoutes },
+        jevApiKey: current.jevApiKey ?? '',
+        ...(current.legacy ? { legacy: current.legacy } : {}),
+      };
+      await this.write(nextConfig);
+      this.configRevision++;
+      return removed;
+    });
+    this.tail = pending.catch(() => {});
+    return pending;
+  }
+  saveScopedBotRoutes({ allowedAgentCheck, nextOwnBotRoutes = {} } = {}) {
+    const pending = this.tail.then(async () => {
+      const current = await this.currentOrEmpty();
+      check(isConfiguredModelRouting(current.routing), 400, 'Host 尚未配置模型，请先由管理员配置模型服务');
+      const existingRoutes = current.routing.botRoutes && typeof current.routing.botRoutes === 'object'
+        ? current.routing.botRoutes
+        : {};
+      const mergedBotRoutes = {};
+      for (const [aid, route] of Object.entries(existingRoutes)) {
+        if (typeof allowedAgentCheck === 'function' && allowedAgentCheck(aid)) continue;
+        mergedBotRoutes[aid] = route;
+      }
+      for (const [aid, route] of Object.entries(nextOwnBotRoutes ?? {})) {
+        mergedBotRoutes[aid] = route;
+      }
+      let validatedRouting;
+      try {
+        validatedRouting = validateModelRouting(
+          { ...current.routing, botRoutes: mergedBotRoutes },
+          { previous: current.routing },
+        );
+      } catch (error) {
+        check(false, 400, publicError(error));
+      }
+      const nextConfig = {
+        routing: validatedRouting,
+        jevApiKey: current.jevApiKey ?? '',
+        ...(current.legacy ? { legacy: current.legacy } : {}),
+      };
+      await this.write(nextConfig);
+      this.configRevision++;
+      const request = { revision: randomUUID(), requestedAt: new Date().toISOString() };
+      await writePrivate(join(this.dataDir, 'model-reload-request.json'), `${JSON.stringify(request)}\n`);
+      await rm(join(this.dataDir, 'model-reload-force.json'), { force: true }).catch(() => {});
+      if (this.onModelSaved) await this.onModelSaved({ revision: request.revision, requestedAt: request.requestedAt, config: nextConfig });
       return this.publicConfig();
     });
     this.tail = pending.catch(() => {});
@@ -898,7 +1027,7 @@ export class Models {
     const { requestOptions, apiKey, baseUrl, fallbacks, ...result } = decision;
     return result;
   }
-  async test(input = {}) {
+  async test(input = {}, { userId = null } = {}) {
     const { config, route } = await this.routeFor(input, { profileId: input.profileId, direct: true });
     let usage;
     const session = createModelSession({ ...route, policy: compatibilityPolicy(route),
@@ -922,7 +1051,7 @@ export class Models {
         : error.status ? `模型服务返回 HTTP ${error.status}：${safeMessage}`
           : `模型请求失败：${safeMessage}`);
     } finally {
-      if (usage) await recordUsage(join(this.dataDir, 'usage'), { ...usage, kind: 'test' }).catch(() => {});
+      if (usage) await recordUsage(join(this.dataDir, 'usage'), { ...usage, kind: 'test', ...(userId ? { userId } : {}) }).catch(() => {});
     }
     check(text.trim(), 502, '模型没有返回文字内容');
     return {

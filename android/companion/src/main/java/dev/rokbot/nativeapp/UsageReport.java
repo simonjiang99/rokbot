@@ -34,8 +34,8 @@ final class UsageReport {
     /** The breakdown key / filter value of rows without the field. */
     static final String NONE = "(none)";
     static final String[] RANGE_IDS = {"today", "7d", "30d", "all", "custom"};
-    static final String[] DIMENSIONS = {"model", "provider", "profile", "kind", "agent"};
-    static final String[] FILTER_KEYS = {"model", "provider", "profile", "kind", "agent", "status"};
+    static final String[] DIMENSIONS = {"model", "provider", "profile", "kind", "agent", "user"};
+    static final String[] FILTER_KEYS = {"model", "provider", "profile", "kind", "agent", "user", "status"};
     static final int MAX_CUSTOM_DAYS = 400;
     static final int PAGE_SIZE = 20;
     static final String MINUS = "−";
@@ -44,9 +44,10 @@ final class UsageReport {
 
     static class Totals {
         long requests, input, output, total, cached, cacheWrite, reasoning, failed, cancelled;
-        long statusRecorded, durationRecorded, costRecorded;
+        long statusRecorded, durationRecorded, ttftRecorded, costRecorded;
         /** null = not recorded in the range. */
-        Double avgDurationMs, failureRate, cacheHitRate, cost;
+        Double avgDurationMs, p50DurationMs, p95DurationMs, avgTtftMs, p50TtftMs;
+        Double outputTokensPerSec, totalTokensPerSec, failureRate, cacheHitRate, cost;
 
         void read(JSONObject o) {
             requests = count(o, "requests");
@@ -60,8 +61,15 @@ final class UsageReport {
             cancelled = count(o, "cancelled");
             statusRecorded = count(o, "statusRecorded");
             durationRecorded = count(o, "durationRecorded");
+            ttftRecorded = count(o, "ttftRecorded");
             costRecorded = count(o, "costRecorded");
             avgDurationMs = num(o, "avgDurationMs");
+            p50DurationMs = num(o, "p50DurationMs");
+            p95DurationMs = num(o, "p95DurationMs");
+            avgTtftMs = num(o, "avgTtftMs");
+            p50TtftMs = num(o, "p50TtftMs");
+            outputTokensPerSec = num(o, "outputTokensPerSec");
+            totalTokensPerSec = num(o, "totalTokensPerSec");
             failureRate = num(o, "failureRate");
             cacheHitRate = num(o, "cacheHitRate");
             cost = num(o, "cost");
@@ -92,10 +100,10 @@ final class UsageReport {
     }
 
     static final class Request {
-        String id, at, kind, model, agentId, agent, profileId, profile, providerId, provider, effort, status, error, requestId;
+        String id, at, kind, model, agentId, agent, userId, user, profileId, profile, providerId, provider, effort, status, error, requestId;
         long input, output, total, cached, cacheWrite, reasoning;
-        Long durationMs;
-        Double cost;
+        Long durationMs, ttftMs, generationMs;
+        Double outputTokensPerSec, totalTokensPerSec, cacheHitRate, cost;
     }
 
     static final class Report {
@@ -105,6 +113,9 @@ final class UsageReport {
         int days;
         /** null for range=all. */
         String previousFrom, previousTo;
+        String scope = "self";
+        boolean canViewAllUsers, multiUser;
+        String currentUserId;
         Map<String, String> filters = new LinkedHashMap<>();
         boolean priced;
         Totals totals = new Totals();
@@ -123,6 +134,10 @@ final class UsageReport {
         List<Row> rows(String dimension) {
             List<Row> rows = dimensions.get(dimension);
             return rows == null ? Collections.<Row>emptyList() : rows;
+        }
+
+        boolean showUserDimension() {
+            return "all".equals(scope) && (multiUser || rows("user").size() > 1);
         }
 
         boolean empty() { return totals.requests == 0; }
@@ -173,6 +188,11 @@ final class UsageReport {
             }
         }
         r.priced = json.optBoolean("priced", false);
+        String sc = str(json, "scope");
+        r.scope = "all".equals(sc) ? "all" : "self";
+        r.canViewAllUsers = json.optBoolean("canViewAllUsers", false);
+        r.multiUser = json.optBoolean("multiUser", false);
+        r.currentUserId = str(json, "currentUserId");
         String currency = json.optString("currency", "");
         sCurrency = currency.matches("[A-Z]{3}") ? currency : null;
         r.totals.read(json.optJSONObject("totals"));
@@ -260,6 +280,8 @@ final class UsageReport {
             q.model = str(o, "model");
             q.agentId = str(o, "agentId");
             q.agent = str(o, "agent");
+            q.userId = str(o, "userId");
+            q.user = str(o, "user");
             q.profileId = str(o, "profileId");
             q.profile = str(o, "profile");
             q.providerId = str(o, "providerId");
@@ -273,6 +295,13 @@ final class UsageReport {
             q.reasoning = count(o, "reasoning");
             Double d = num(o, "durationMs");
             q.durationMs = d == null ? null : Math.round(d);
+            Double ttft = num(o, "ttftMs");
+            q.ttftMs = ttft == null ? null : Math.round(ttft);
+            Double gen = num(o, "generationMs");
+            q.generationMs = gen == null ? null : Math.round(gen);
+            q.outputTokensPerSec = num(o, "outputTokensPerSec");
+            q.totalTokensPerSec = num(o, "totalTokensPerSec");
+            q.cacheHitRate = num(o, "cacheHitRate");
             q.status = str(o, "status");
             q.error = str(o, "error");
             q.cost = num(o, "cost");
@@ -300,11 +329,19 @@ final class UsageReport {
      */
     static String query(String timeZone, String range, String from, String to, Map<String, String> filters,
                         int offset, int limit, boolean export) {
+        return query(timeZone, range, from, to, filters, offset, limit, export, null);
+    }
+
+    static String query(String timeZone, String range, String from, String to, Map<String, String> filters,
+                        int offset, int limit, boolean export, String scope) {
         StringBuilder b = new StringBuilder("/local/usage/report?timeZone=").append(encode(timeZone));
         String id = range == null || range.trim().isEmpty() ? "7d" : range.trim();
         b.append("&range=").append(encode(id));
         if ("custom".equals(id)) {
             b.append("&from=").append(encode(from)).append("&to=").append(encode(to));
+        }
+        if (scope != null && !scope.trim().isEmpty()) {
+            b.append("&scope=").append(encode(scope.trim()));
         }
         if (filters != null) {
             for (String key : FILTER_KEYS) {
@@ -360,6 +397,7 @@ final class UsageReport {
             case "profile": return zh ? "配置" : "Profile";
             case "kind": return zh ? "场景" : "Scene";
             case "agent": return "Bot";
+            case "user": return zh ? "用户" : "User";
             case "status": return zh ? "状态" : "Status";
             default: return dimension;
         }
@@ -418,6 +456,52 @@ final class UsageReport {
         return zh ? minutes + " 分 " + seconds + " 秒" : minutes + "m " + seconds + "s";
     }
 
+    /** Effective output throughput (tok/s): server-reported decode speed, else derived from output / duration. */
+    static Double effectiveOutputTps(Totals t) {
+        if (t == null) return null;
+        if (t.outputTokensPerSec != null && !Double.isNaN(t.outputTokensPerSec) && !Double.isInfinite(t.outputTokensPerSec)) {
+            return t.outputTokensPerSec;
+        }
+        if (t.avgDurationMs != null && t.avgDurationMs > 0 && t.durationRecorded > 0 && t.output > 0) {
+            return Math.round((t.output / ((t.avgDurationMs * t.durationRecorded) / 1000.0)) * 10.0) / 10.0;
+        }
+        return null;
+    }
+
+    /** Effective total throughput (tok/s): server-reported, else derived from total / duration. */
+    static Double effectiveTotalTps(Totals t) {
+        if (t == null) return null;
+        if (t.totalTokensPerSec != null && !Double.isNaN(t.totalTokensPerSec) && !Double.isInfinite(t.totalTokensPerSec)) {
+            return t.totalTokensPerSec;
+        }
+        if (t.avgDurationMs != null && t.avgDurationMs > 0 && t.durationRecorded > 0 && t.total > 0) {
+            return Math.round((t.total / ((t.avgDurationMs * t.durationRecorded) / 1000.0)) * 10.0) / 10.0;
+        }
+        return null;
+    }
+
+    static String formatThroughput(Double tps, boolean zh) {
+        return formatThroughput(tps, missing(zh));
+    }
+
+    static String formatThroughput(Double tps, String none) {
+        if (tps == null || Double.isNaN(tps) || Double.isInfinite(tps) || tps <= 0) return none;
+        double v = tps;
+        if (v >= 100) return UsageModel.formatExact(Math.round(v)) + " tok/s";
+        return round(v, 1) + " tok/s";
+    }
+
+    static String latencyPercentilesNote(Totals t, boolean zh) {
+        if (t == null) return null;
+        StringBuilder sb = new StringBuilder();
+        if (t.p50DurationMs != null) sb.append("P50 ").append(formatDuration(t.p50DurationMs, zh));
+        if (t.p95DurationMs != null) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append("P95 ").append(formatDuration(t.p95DurationMs, zh));
+        }
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+
     /** A 0–1 rate as a share: 「3%」「<0.1%」; null = `none`. */
     static String formatRate(Double rate, String none) {
         if (rate == null) return none;
@@ -436,10 +520,15 @@ final class UsageReport {
 
     static final int TONE_NEUTRAL = 0, TONE_WARN = 1, TONE_GOOD = 2;
 
-    /** Durations and failure rates that rise are a warning, falling ones good; everything else neutral. */
+    /** Durations, TTFT and failure rates that rise are a warning, falling ones good; higher hit rate/throughput is good. */
     static int changeTone(String key, Double ratio) {
         if (ratio == null || formatChange(ratio).isEmpty() || "0%".equals(formatChange(ratio))) return TONE_NEUTRAL;
-        if ("avgDurationMs".equals(key) || "failureRate".equals(key)) return ratio > 0 ? TONE_WARN : TONE_GOOD;
+        if ("avgDurationMs".equals(key) || "avgTtftMs".equals(key) || "failureRate".equals(key)) {
+            return ratio > 0 ? TONE_WARN : TONE_GOOD;
+        }
+        if ("cacheHitRate".equals(key) || "outputTokensPerSec".equals(key)) {
+            return ratio > 0 ? TONE_GOOD : TONE_WARN;
+        }
         return TONE_NEUTRAL;
     }
 
@@ -710,12 +799,15 @@ final class UsageReport {
     // ---------------------------------------------------------------- sorting
 
     static final String SORT_TOTAL = "total", SORT_REQUESTS = "requests", SORT_DURATION = "avgDurationMs",
+            SORT_THROUGHPUT = "outputTokensPerSec", SORT_TTFT = "avgTtftMs",
             SORT_FAILURE = "failureRate", SORT_COST = "cost", SORT_NAME = "name";
 
     private static Double sortValue(Row row, String column) {
         switch (column) {
             case SORT_REQUESTS: return (double) row.requests;
             case SORT_DURATION: return row.avgDurationMs;
+            case SORT_THROUGHPUT: return effectiveOutputTps(row);
+            case SORT_TTFT: return row.avgTtftMs;
             case SORT_FAILURE: return row.failureRate;
             case SORT_COST: return row.cost;
             default: return (double) row.total;

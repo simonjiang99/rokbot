@@ -81,11 +81,13 @@ test('prepareTurnAttachments and SendPipeline deliver image+text, image-only, mu
   await writeFile(img2Path, TINY_PNG);
   await writeFile(pdfPath, '%PDF-1.4\n');
 
+  const readRenditions = [];
   const direct = await prepareTurnAttachments(
     [img1Path, pathToFileURL(img2Path).href, pdfPath],
     {
       attachmentsExt: {
-        readImage: async ({ path }) => {
+        readImage: async ({ path, rendition }) => {
+          readRenditions.push(rendition);
           if (path === img1Path) {
             return { dataUrl: `data:image/jpg;base64,${TINY_JPG.toString('base64')}`, width: 1, height: 1 };
           }
@@ -98,6 +100,7 @@ test('prepareTurnAttachments and SendPipeline deliver image+text, image-only, mu
       hasRemoteBox: false,
     },
   );
+  assert.deepEqual(readRenditions, ['original', 'original']);
   assert.equal(direct.selectedImages.length, 2);
   assert.equal(direct.selectedImages[0].mimeType, 'image/jpeg');
   assert.deepEqual(Buffer.from(direct.selectedImages[0].data), TINY_JPG);
@@ -382,8 +385,8 @@ const configuredSeed = process.env.ROKBOT_TEST_HOST_SEED || process.env.PROKBOT_
 const configuredArchive = process.env.ROKBOT_TEST_HOST_ARCHIVE || process.env.PROKBOT_TEST_HOST_ARCHIVE;
 
 if (configuredSeed || configuredArchive) {
-  test('real 2bb5e41 SandAgentRunner delivers base64 images to LLM HTTP request for both image+text and image-only turns', async t => {
-    const rawStateDir = await mkdtemp(join(tmpdir(), 'rokbot-2bb5e41-img-'));
+  test('real 7891cb0 SandAgentRunner delivers base64 images to LLM HTTP request for both image+text and image-only turns', async t => {
+    const rawStateDir = await mkdtemp(join(tmpdir(), 'rokbot-7891cb0-img-'));
     t.after(() => rm(rawStateDir, { recursive: true, force: true }));
     const stateDir = await realpath(rawStateDir);
 

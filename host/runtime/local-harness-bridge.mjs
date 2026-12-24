@@ -1,10 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withLocalLibraryRunner } from './host-library-files.mjs';
-import { captureGroupSend, installLocalGroupTurns, isLocalGroupRoom } from './local-group-turns.mjs';
+import {
+  captureGroupSend, groupApprovalNotice, installLocalGroupTurns, isLocalGroupRoom, resumeMemberInRoom, roomBackgroundPrompt,
+  roomCardAnswerPrompt, roomWorkPrompt,
+  runRoomRoutine,
+} from './local-group-turns.mjs';
 import { BackgroundRecovery, pendingWakeFilePath, resolveBackgroundRecoveryConfig } from './background-recovery.mjs';
 import {
   promisesLaterReport,
@@ -13,6 +17,7 @@ import {
   WAKE_PLAIN_TEXT_NUDGE_PROMPT,
 } from './follow-up-promise.mjs';
 import { AUTO_REVIEW_AWAITING_TAB_ID, autoReviewModesFor, rokbotCardText } from './host-auto-review.mjs';
+import { LOCAL_TOOL_PERMISSION_AWAITING_TAB_ID } from './host-local-tool-permission.mjs';
 import {
   applyLocalBotResourceRemoval,
   createLocalAgentActivityPort,
@@ -35,14 +40,36 @@ import {
   wrapInferenceForSelfHosted,
 } from './local-state-tools.mjs';
 import { createLocalCanvasTools } from './local-canvas-tools.mjs';
+import { createLocalGroupTools } from './local-group-tools.mjs';
+import { createLocalNotesTools } from './local-notes-tools.mjs';
+import { createLocalRoutineTools } from './local-routine-tools.mjs';
+import { createLocalSystemTools } from './local-system-tools.mjs';
+import { installAgentBoundCards, withAgentActionTarget } from './agent-bound-cards.mjs';
 import { createCurrentModelTool, createServedModelTracker } from './current-model.mjs';
 import {
   createModelChangeController, createProposeModelChangeTool, createTurnProvenance, describeRouteSummary,
   installModelChangeConfirmation, userTypedTextForRun,
 } from './model-change.mjs';
 import { installAutoCompaction } from './auto-compaction.mjs';
+import { installContextInspector } from './context-inspector.mjs';
+import {
+  createTaskProgressHub,
+  humanizeActivityLabel,
+  isBookkeepingActivity,
+  isStopTaskPrompt,
+} from './task-progress.mjs';
+import { publishAutomationsForSession } from './local-state-tools.mjs';
+import { createProactiveEngine } from './proactive-engine.mjs';
 import { isSummarizingAgent } from './host-summarize.mjs';
 import { Models } from '../server/models.mjs';
+import {
+  IMAGE_DELIVERY_STAGES,
+  generatedImageAssetName,
+  imageMimeTypeForPath,
+  logImageDeliveryFailure,
+  readGeneratedImageBytes,
+} from './image-delivery.mjs';
+import { PRIMARY_USER_ID, VALID_USER_ID_RE, readAgentOwnerSync } from '../server/tenants.mjs';
 
 const patchedLibraries = new WeakSet();
 
@@ -69,7 +96,8 @@ export function withSilentWidgetAnswer(entryId, fn) {
 export function takeSilentWidgetAnswer(trimmedPrompt) {
   const pending = silentWidgetAnswer.getStore();
   if (!pending || pending.consumed) return false;
-  if (!trimmedPrompt.startsWith(`[Answering your question ${pending.entryId}:`)) return false;
+  const prefix = `[Answering your question ${pending.entryId}`;
+  if (!trimmedPrompt.startsWith(`${prefix}:`) && !trimmedPrompt.startsWith(`${prefix} with "`)) return false;
   pending.consumed = true;
   return true;
 }
@@ -161,8 +189,11 @@ function agentInboundWakeText(message) {
 /**
  * SendToAgent transport for the local runner: teammates on this Host are delivered
  * locally and woken; only federation `peer:` addresses go to the remote Host service.
+ * `groupTurn()` is the sender's current room turn (local-group-turns.mjs), if any: a message to a
+ * member of that room is posted to the room as an @mention, so the hand-off happens where the user
+ * can follow it and the member answers there on its own turn, instead of in a private 1:1.
  */
-export function createAgentMessageSender({ tm, fromAgentId, federation }) {
+export function createAgentMessageSender({ tm, fromAgentId, federation, canReach = () => true, groupTurn = () => null }) {
   return async function sendToAgent(toAgentId, text, images, priority) {
     const targetId = typeof toAgentId === 'string' ? toAgentId.trim() : '';
     const attached = Array.isArray(images) && images.length > 0 ? images : undefined;
@@ -177,12 +208,40 @@ export function createAgentMessageSender({ tm, fromAgentId, federation }) {
     }
 
     const roster = tm.roster?.listAgentsSync?.() ?? [];
-    const target = roster.find((agent) => agent.id === targetId);
-    if (!target || target.isGroup || tm.sessions?.isAgentGone?.(targetId)) {
+    // A Bot of another user of this Host is answered exactly like an id nobody has.
+    const target = roster.find((agent) => agent.id === targetId && canReach(agent.id));
+    if (!target || tm.sessions?.isAgentGone?.(targetId)) {
       return `No teammate with id ${targetId || '(empty)'} on this Host. Use an id from your teammates list.`;
+    }
+    if (target.isGroup) {
+      // SendToAgent posts into a group the sender belongs to (the tool says so). This sender used to
+      // answer a group id with "No teammate", so a member reporting to its group from its 1:1 chat
+      // reported that the group could not be reached.
+      const turn = groupTurn();
+      const body = typeof text === 'string' ? text.trim() : '';
+      if (turn?.room?.id === targetId && typeof turn.onRoomPost === 'function') {
+        if (!body) return 'The message is empty, so nothing was sent.';
+        turn.onRoomPost({ type: 'text', content: body });
+        return `Posted to the group "${target.name}".`;
+      }
+      if (typeof tm.groupChat?.postToGroupWithStatus !== 'function') {
+        return 'Cannot post to this group: group chat is unavailable on this Host.';
+      }
+      const res = await tm.groupChat.postToGroupWithStatus({ fromAgentId, groupId: targetId, text: body, priority: priority === true });
+      const reply = String(res?.reply ?? res?.status ?? 'The group did not answer.');
+      return attached ? `${reply} The images were not posted: a group post carries text only.` : reply;
     }
     if (tm.sessions?.isServerHostedAgent?.(targetId)) {
       return `Cannot message ${target.name}: it is hosted on the server, not on this Host.`;
+    }
+    const turn = groupTurn();
+    const roomMember = turn?.room?.members?.find?.((member) => member?.id === targetId);
+    if (roomMember && typeof turn.onRoomPost === 'function' && !attached) {
+      const body = typeof text === 'string' ? text.trim() : '';
+      if (!body) return 'The message is empty, so nothing was sent.';
+      turn.onRoomPost({ type: 'text', content: `@${roomMember.name} ${body}` });
+      return `${roomMember.name} is in this group, so this was posted to the room as "@${roomMember.name} ..." `
+        + 'instead of a private message. They will answer in the room on their own turn.';
     }
     const agentToAgent = tm.backgroundWakes?.agentToAgent;
     if (typeof agentToAgent?.receiveFromPeer !== 'function' || typeof agentToAgent.runAgentInboundWake !== 'function') {
@@ -204,8 +263,74 @@ export function createAgentMessageSender({ tm, fromAgentId, federation }) {
       : wake()).catch((error) => {
       tm.hostLog?.(`agent message wake for ${targetId} failed: ${error?.message ?? error}`, 'error');
     });
-    return `Delivered to ${target.name} (id: ${targetId}). Delivery is asynchronous; a reply, if any, arrives in this conversation.`;
+    const delivered = `Delivered to ${target.name} (id: ${targetId}). Delivery is asynchronous; a reply, if any, arrives in this conversation.`;
+    const shared = sharedGroupRooms(tm, roster.filter((agent) => canReach(agent.id)), fromAgentId, targetId);
+    if (shared.length === 0) return delivered;
+    const room = shared[0];
+    return `${delivered} You and ${target.name} are both in the group "${room.name}" (${room.id}): for work the user `
+      + `should follow there, use PostToGroupChat { groupBotId: "${room.id}" } with "@${target.name} ..." instead.`;
   };
+}
+
+/** Local group rooms on the roster that hold both agents (none when the glue cannot say). */
+function sharedGroupRooms(tm, roster, a, b) {
+  const glue = tm.groupChat;
+  if (typeof glue?.localGroupConfig !== 'function' || typeof tm.sessionStore?.getAgentDir !== 'function') return [];
+  const rooms = [];
+  for (const agent of roster) {
+    if (!agent?.isGroup) continue;
+    try {
+      const memberIds = glue.localGroupConfig(tm.sessionStore.getAgentDir(agent.id))?.memberIds ?? [];
+      if (memberIds.includes(a) && memberIds.includes(b)) rooms.push({ id: agent.id, name: agent.name });
+    } catch {}
+  }
+  return rooms;
+}
+
+/**
+ * The runner's routine store, read through `sessionOf()` on every access: the Bot's own store, or the
+ * group room's while the Bot takes a turn there. Undefined when the Bot has no store at all.
+ */
+export function routineStoreFollowing(sessionOf, own) {
+  if (!own) return undefined;
+  const current = () => sessionOf()?.automations ?? own;
+  return new Proxy(own, {
+    get(_target, key) {
+      const store = current();
+      const value = Reflect.get(store, key, store);
+      return typeof value === 'function' ? value.bind(store) : value;
+    },
+    has(_target, key) { return Reflect.has(current(), key); },
+  });
+}
+
+/**
+ * Runs of a routine that belongs to a local group room, on its schedule or for a webhook event, speak
+ * in the room (runRoomRoutine); every other routine keeps the existing run. Returns false when there
+ * is nothing to wrap.
+ */
+export function installGroupRoomRoutines(api) {
+  let wrapped = false;
+  for (const name of ['runServerScheduledAutomation', 'runServerAutomationForEvent']) {
+    const original = api?.[name];
+    if (typeof original !== 'function' || original.__rokbotGroupRoutines) continue;
+    const run = async function runGroupAwareRoutine(args) {
+      const agentId = args?.agentId;
+      let isRoom = false;
+      try { isRoom = typeof agentId === 'string' && api.groupChat?.isGroupAgentId?.(agentId) === true; } catch {}
+      if (!isRoom) return await original.call(api, args);
+      return await withBackgroundSessionLease(api.sessions, agentId, async (session) => (
+        isLocalGroupRoom(api, session)
+          ? await runRoomRoutine(api, session, { automation: args.automation, runUuid: args.runUuid,
+            ...(name === 'runServerAutomationForEvent' ? { event: args.event ?? {} } : {}) })
+          : await original.call(api, args)
+      ));
+    };
+    run.__rokbotGroupRoutines = true;
+    api[name] = run;
+    wrapped = true;
+  }
+  return wrapped;
 }
 
 const VISION_IMAGE_MIME_BY_EXT = {
@@ -339,7 +464,7 @@ export async function prepareTurnAttachments(attachmentPaths, { attachmentsExt, 
       } catch {}
 
       if (typeof attachmentsExt?.readImage === 'function') {
-        const rendered = await attachmentsExt.readImage({ path: resolvedPath });
+        const rendered = await attachmentsExt.readImage({ path: resolvedPath, rendition: 'original' });
         const parsed = parseDataUrlBytes(rendered?.dataUrl);
         if (parsed) {
           selectedImages.push({ data: parsed.data, path: resolvedPath, mimeType: parsed.mimeType });
@@ -466,22 +591,33 @@ function createLocalToolPermissionAdapter(localToolPermissionExt) {
     localToolPermissionExt &&
     typeof localToolPermissionExt.beginTurn === 'function' &&
     typeof localToolPermissionExt.directionEpoch === 'function' &&
-    typeof localToolPermissionExt.completeScope === 'function'
+    typeof localToolPermissionExt.completeScope === 'function' &&
+    typeof localToolPermissionExt.requiresApproval === 'function'
   ) {
     return localToolPermissionExt;
   }
   const epochs = new Map();
   return {
+    ...(localToolPermissionExt && typeof localToolPermissionExt === 'object' ? localToolPermissionExt : {}),
     beginTurn: (agentId) => {
+      if (typeof localToolPermissionExt?.beginTurn === 'function') {
+        return localToolPermissionExt.beginTurn(agentId);
+      }
       const next = (epochs.get(agentId) ?? 0) + 1;
       epochs.set(agentId, next);
       return next;
     },
-    directionEpoch: (agentId) => epochs.get(agentId) ?? 0,
-    completeScope: () => {},
+    directionEpoch: (agentId) => (
+      typeof localToolPermissionExt?.directionEpoch === 'function'
+        ? localToolPermissionExt.directionEpoch(agentId)
+        : (epochs.get(agentId) ?? 0)
+    ),
+    completeScope: (...args) => localToolPermissionExt?.completeScope?.(...args),
     resolveAsk: (...args) => localToolPermissionExt?.resolveAsk?.(...args),
     blockedReason: (...args) => localToolPermissionExt?.blockedReason?.(...args),
     requiresApproval: (...args) => localToolPermissionExt?.requiresApproval?.(...args) ?? false,
+    authorize: (...args) => localToolPermissionExt?.authorize?.(...args),
+    bindAgent: (...args) => localToolPermissionExt?.bindAgent?.(...args),
     awaitDesktopStandingDecision: async (...args) => (
       typeof localToolPermissionExt?.awaitDesktopStandingDecision === 'function'
         ? localToolPermissionExt.awaitDesktopStandingDecision(...args)
@@ -674,15 +810,8 @@ export function createLocalAgentMemoryStore(library, agentDir) {
   };
 }
 
-/**
- * Auto-review for a 2bb5e41 runner: the Auto-review switch (settings autoReviewInstructions)
- * enforces every surface, the Host-configured model classifies, and a BLOCK the model escalates
- * shows an approval card (host-auto-review.mjs createAutoReviewController).
- */
-export function localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt, postCard }) {
+export function createApprovalCardSink({ tm, session, postCard, tabId }) {
   const agentId = session.id;
-  const getAutoReviewInstructions = () => settingsExt?.getAutoReviewInstructions?.();
-  const classifier = autoReviewExt?.createClassifierExecutor?.();
   const settleCard = ({ entryId, requestId, status }) => {
     if (tm.widgetResponses?.settlePendingAutoReviewApprovalsOnSession?.({ agentId, status, requestId })) return;
     let updated = null;
@@ -694,10 +823,23 @@ export function localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt
     if (updated) tm.roster?.emit?.({ type: 'updated', entry: updated }, agentId);
   };
   const setAwaiting = (state) => {
-    void Promise.resolve(tm.sessionStore?.setAwaitingUserResponseForTab?.(agentId, AUTO_REVIEW_AWAITING_TAB_ID, state))
+    void Promise.resolve(tm.sessionStore?.setAwaitingUserResponseForTab?.(agentId, tabId, state))
       .then(() => tm.roster?.emitAgentUpdate?.(agentId)).catch(() => {});
   };
-  const controller = autoReviewExt?.createController?.({ agentId, postCard, settleCard, setAwaiting });
+  return { postCard, settleCard, setAwaiting };
+}
+
+/**
+ * Auto-review for a 2bb5e41 runner: the Auto-review switch (settings autoReviewInstructions)
+ * enforces every surface, the Host-configured model classifies, and a BLOCK the model escalates
+ * shows an approval card (host-auto-review.mjs createAutoReviewController).
+ */
+export function localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt, postCard }) {
+  const agentId = session.id;
+  const getAutoReviewInstructions = () => settingsExt?.getAutoReviewInstructions?.();
+  const classifier = autoReviewExt?.createClassifierExecutor?.();
+  const sink = createApprovalCardSink({ tm, session, postCard, tabId: AUTO_REVIEW_AWAITING_TAB_ID });
+  const controller = autoReviewExt?.createController?.({ agentId, ...sink });
   return {
     getAutoReviewInstructions,
     getAutoReviewModes: () => autoReviewModesFor(getAutoReviewInstructions()),
@@ -714,15 +856,16 @@ export function localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt
 export function remoteBoxDesktopOptions(remoteBox, env = process.env) {
   const override = String(env.ROKBOT_REMOTE_BOX_DESKTOP ?? '').trim().toLowerCase();
   const disabled = ['0', 'false', 'off', 'no'].includes(override);
-  const hasDesktop = Boolean(remoteBox) && !disabled;
+  const isAvailableSync = () => Boolean(remoteBox) && remoteBox.isNoBox !== true && remoteBox.isUnavailable !== true;
+  const hasDesktop = isAvailableSync() && remoteBox.hasDesktop !== false && !disabled;
   return {
     remoteBoxHasDesktop: hasDesktop,
-    // Must be synchronous; the forever-box HostBox exposes no sync probe, so presence is availability.
-    getRemoteBoxAvailable: () => Boolean(remoteBox),
+    // Must be synchronous; respects dynamic no-box and unavailable-box guards on per-bot proxies.
+    getRemoteBoxAvailable: isAvailableSync,
   };
 }
 
-export function createRunnerForSession(library, tm, session, { extensions, emitGatewayEvent } = {}) {
+export function createRunnerForSession(library, tm, session, { extensions, emitGatewayEvent, createGroup, canReachAgent } = {}) {
   const RunnerClass = withLocalLibraryRunner(library.SandAgentRunner, library);
   const extApi = (id) => extensions?.(id);
   const inferenceExt = extApi('inference');
@@ -749,15 +892,34 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const agentDir = tm.sessionStore?.getAgentDir?.(agentId) ?? '';
   const dataDir = process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? '';
   const sandRoot = library.getSandRootDir?.() ?? (dataDir ? join(dataDir, 'host-data') : '');
-  const remoteBox = foreverBoxExt?.box;
+  const agentOwnerId = readAgentOwnerSync(sandRoot, agentId);
+  const boxRouter = extApi('box-router') ?? tm.boxRouter;
+  const remoteBox = boxRouter
+    ? boxRouter.createBotSandBoxProxy(agentId)
+    : foreverBoxExt?.box;
   if (localExecExt && !localExecExt.box) {
     throw new Error('local-exec extension is missing box; refusing to fall back to forever-box');
   }
-  const box = localExecExt?.box ?? remoteBox;
+  const box = (agentOwnerId ? localExecExt?.boxForOwner?.(agentOwnerId) : undefined) ?? localExecExt?.box ?? remoteBox;
+  const scopedUserComputers = (agentOwnerId ? localExecExt?.userComputersForOwner?.(agentOwnerId) : undefined) ?? localExecExt?.userComputers;
   const memoryStore = memoryExt?.createAgentStore
     ? memoryExt.createAgentStore(agentDir)
     : createLocalAgentMemoryStore(library, agentDir);
-  const userMemory = memoryExt?.userMemory ?? createLocalUserMemoryStore(library, sandRoot);
+  const userMemory = agentOwnerId
+    ? createLocalUserMemoryStore(library, sandRoot, { userId: agentOwnerId })
+    : (memoryExt?.userMemory ?? createLocalUserMemoryStore(library, sandRoot, { agentId }));
+  // The core keeps one roster for the whole Host. Every tool of this Bot that looks at other Bots
+  // (teammates, messages, transcripts, activity, group chats) sees only its owner's. Without the
+  // gateway's ownership mirror there are no users and every Bot is the one user's.
+  // The runner option may already filter reachability (the multi-tenant Host passes one scoped to the
+  // caller's own Bots); layer the owner check on top, then derive `reachable` from the result.
+  const ownerScoped = agentOwnerId
+    ? (id) => readAgentOwnerSync(sandRoot, id) === agentOwnerId
+    : () => true;
+  const reachable = typeof canReachAgent === 'function'
+    ? (id) => canReachAgent(id) && ownerScoped(id)
+    : ownerScoped;
+  const ownedByPrimaryUser = !agentOwnerId || agentOwnerId === PRIMARY_USER_ID;
 
   const baseGates = typeof pt.defaultSandRunnerGates === 'function'
     ? pt.defaultSandRunnerGates('local-host')
@@ -769,6 +931,10 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   let activeRequestId = null;
   // Set while this Bot takes a turn in a local group (local-group-turns.mjs).
   let groupTurn = null;
+  // Set while this Bot runs outside a room turn (a wake, a nudge, a message from a teammate) and the
+  // work it was last given came from a room: what it posts goes to that room (createRoomWorkCapture).
+  let workCapture = null;
+  const roomTurn = () => groupTurn ?? workCapture;
 
   const recordRequestId = (requestId) => {
     if (typeof requestId !== 'string' || !requestId) return;
@@ -785,9 +951,142 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
 
   const persistImage = createAgentImagePersister(agentDir);
 
+  /**
+   * Issue #100: deliver a generated image the Host itself. The bot gets the saved path back and
+   * often never attaches it with SendToUser, or the client's render of the tool image throws
+   * (`Cannot read properties of undefined (reading 'replace')`), so the picture sat in `assets/`
+   * unseen while the turn reported a generation failure. The asset is copied into `attachments/`
+   * and posted as a send-message of this Bot; `imageDeliverySent` keeps a later SendToUser of the
+   * same file from posting it twice.
+   */
+  const imageDeliverySent = new Map();
+  const generatedImageKey = (filePath) => generatedImageAssetName(agentDir, filePath) ?? `file:${filePath}`;
+  /** Short sha256 of the image bytes for the diagnostic snapshot (never the bytes themselves). */
+  const imageChecksum = (bytes) => {
+    if (!bytes || typeof bytes.length !== 'number') return null;
+    return createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+  };
+  /** Fields every image-delivery diagnostic line carries, so a failure names the Bot and the request. */
+  const imageDeliveryFields = (extra = {}) => ({ agentId, requestId: activeRequestId, ...extra });
+
+  const deliverGeneratedImageMessage = ({ absolutePath, failure, fileUrl } = {}) => {
+    if (failure) {
+      logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.SAVE_IMAGE, failure instanceof Error ? failure : new Error(String(failure)),
+        imageDeliveryFields({ absolutePath, fileUrl }));
+      return undefined;
+    }
+    if (typeof absolutePath !== 'string' || absolutePath.length === 0) return undefined;
+    const key = generatedImageKey(absolutePath);
+    if (imageDeliverySent.has(key)) return undefined;
+    imageDeliverySent.set(key, absolutePath);
+    const url = typeof fileUrl === 'string' && fileUrl.length > 0 ? fileUrl : pathToFileURL(absolutePath).href;
+    const message = { type: 'attachment', url };
+    try {
+      const entries = readSessionTranscriptEntries(tm, session);
+      const sendId = nextEntryId(entries, 'send-message', readSessionStoredIds(session));
+      const entry = {
+        ...createSendMessageEntry(sendId, message, Date.now()),
+        ...(activeRequestId ? { requestId: activeRequestId } : {}),
+      };
+      persistTranscriptEntry(tm, session, entry);
+      emitGatewayEvent?.({ type: 'transcript', agentId, update: { type: 'send-message', message, timestampMs: entry.timestampMs } });
+    } catch (error) {
+      logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.POST_TO_TRANSCRIPT, error, imageDeliveryFields({ absolutePath, url }));
+    }
+    return message;
+  };
+  /**
+   * GenerateImage delivery for this Bot: save under `assets/` (upstream's persistImage), copy the
+   * asset into `attachments/` so nginx and the Library can serve it, and post it in the chat once.
+   * Returns upstream's shape plus `saved` (the tool then skips its own write and shows the image).
+   */
+  const deliverGeneratedImage = async (bytes, mimeType) => {
+    let saved;
+    try {
+      saved = await persistImage(bytes, mimeType);
+    } catch (error) {
+      logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.SAVE_IMAGE, error,
+        imageDeliveryFields({ mimeType, bytes, checksum: imageChecksum(bytes) }));
+      throw error;
+    }
+    if (!saved?.absolutePath) {
+      logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.SAVE_IMAGE,
+        new Error('the image persister returned no absolutePath'),
+        imageDeliveryFields({ mimeType, bytes, checksum: imageChecksum(bytes), saved }));
+      throw new Error('The generated image was saved but the Host could not record where it was saved.');
+    }
+    if (typeof attachmentsExt?.ingest === 'function') {
+      try {
+        await attachmentsExt.ingest(agentDir, saved.absolutePath);
+      } catch (error) {
+        // Not fatal: the image is still posted from assets/, so keep going but leave the reason behind.
+        logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.COPY_TO_ATTACHMENTS, error,
+          imageDeliveryFields({ absolutePath: saved.absolutePath, mimeType, checksum: imageChecksum(bytes), bytes }));
+      }
+    }
+    try {
+      deliverGeneratedImageMessage({ absolutePath: saved.absolutePath, fileUrl: saved.fileUrl });
+    } catch (error) {
+      logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.POST_TO_TRANSCRIPT, error,
+        imageDeliveryFields({ absolutePath: saved.absolutePath, mimeType, checksum: imageChecksum(bytes), bytes }));
+    }
+    return { ...saved, saved: true };
+  };
+  /** Runner-side hook (engine-runner-host patched): an image the runner already saved and reported. */
+  const ingestGeneratedImage = (filePath, mimeType) => {
+    if (typeof filePath !== 'string' || filePath.length === 0) return undefined;
+    try {
+      const bytes = readFileSync(filePath);
+      try {
+        deliverGeneratedImageMessage({ absolutePath: filePath });
+      } catch (error) {
+        logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.POST_TO_TRANSCRIPT, error,
+          imageDeliveryFields({ absolutePath: filePath, mimeType, bytes, checksum: imageChecksum(bytes) }));
+      }
+      return { filePath, bytes, mimeType: mimeType ?? imageMimeTypeForPath(filePath) };
+    } catch (error) {
+      // Keep the file usable by the tool result; only the attachment post is lost, and it is logged.
+      logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.READ_BYTES, error, imageDeliveryFields({ absolutePath: filePath, mimeType }));
+      return { filePath, bytes: null, mimeType: mimeType ?? imageMimeTypeForPath(filePath) };
+    }
+  };
+  /**
+   * Turn one GenerateImage success into a tool result that carries the image. The upstream render
+   * only shows images from `artifactsFolder` (cloud) and otherwise re-encodes `imageData`; here the
+   * file is already on the Host, so the result is built from the saved bytes instead.
+   */
+  const renderDeliveredImageResult = (result) => {
+    const filePath = typeof result?.filePath === 'string' ? result.filePath : '';
+    if (filePath.length === 0) return undefined;
+    const mimeType = typeof result.mimeType === 'string' && result.mimeType.trim().length > 0
+      ? result.mimeType.trim()
+      : imageMimeTypeForPath(filePath);
+    let bytes;
+    try {
+      bytes = readGeneratedImageBytes(result, readFileSync);
+    } catch (error) {
+      logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.READ_BYTES, error, imageDeliveryFields({ absolutePath: filePath, mimeType }));
+      throw error;
+    }
+    if (!bytes) {
+      const error = new Error(`Generated image was saved to ${filePath} but its bytes could not be read back, so it was not shown to the user. The file is still there; attach ${filePath} with SendToUser or tell the user where it is.`);
+      logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.READ_BYTES, error,
+        imageDeliveryFields({ absolutePath: filePath, mimeType, resultFields: Object.keys(result ?? {}) }));
+      throw error;
+    }
+    try {
+      deliverGeneratedImageMessage({ absolutePath: filePath });
+    } catch (error) {
+      logImageDeliveryFailure(IMAGE_DELIVERY_STAGES.POST_TO_TRANSCRIPT, error,
+        imageDeliveryFields({ absolutePath: filePath, mimeType, bytes, checksum: imageChecksum(bytes) }));
+    }
+    const note = `Generated image saved to ${filePath} and sent to the user in this chat.`;
+    return { content: [{ type: 'text', text: note }, { type: 'image', data: bytes.toString('base64'), mimeType }], isError: false };
+  };
 
   const generateImageService = attachmentsExt?.createGenerateImageService?.({
     persistImage,
+    deliverGeneratedImage,
     onRequestId: (requestId) => {
       recordRequestId(requestId);
       emitGatewayEvent?.({ type: 'transcript', agentId, update: { type: 'request-id', requestId, source: 'generate-image' } });
@@ -805,10 +1104,11 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
         return;
       }
       if (update.type === 'send-message' && update.message) {
-        const routed = groupTurn ? captureGroupSend(update) : null;
+        const turn = roomTurn();
+        const routed = turn ? captureGroupSend(update) : null;
         if (routed?.route === 'room') {
           // A group reply: the room posts it with this Bot as author; the 1:1 chat does not get it.
-          groupTurn.onRoomPost(update.message);
+          turn.onRoomPost(update.message);
           return undefined;
         }
         const entries = readSessionTranscriptEntries(tm, session);
@@ -824,20 +1124,50 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
             ...(update.boxHandoff.reason != null ? { boxReason: update.boxHandoff.reason } : {}),
           } : {}),
           ...(update.userForm?.requestId ? { formRequestId: update.userForm.requestId } : {}),
+          // A card raised in a group turn: its answer wakes this Bot in that room (resumeRoomCard).
+          ...(routed?.approval && turn.room?.id ? { groupRoomId: turn.room.id } : {}),
         };
         persistTranscriptEntry(tm, session, entry);
         lastSentMessageId = sendId;
+        if (update.message?.type === 'user-form' || update.message?.type === 'widget') {
+          tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'form', label: '等待用户确认表单/选项' });
+        } else if (update.message?.type === 'secret-request') {
+          tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'form', label: '等待用户输入密钥' });
+        } else if (update.message?.type === 'auto-review-approval') {
+          tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'approval', label: '等待操作审批' });
+        } else if (typeof update.message?.content === 'string' && update.message.content.trim()) {
+          tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'message', label: update.message.content.trim() });
+        }
         emitGatewayEvent?.({ type: 'transcript', agentId, update });
         // A card raised in a group turn stays in this 1:1 chat; the room only gets a notice.
-        if (routed?.approval) groupTurn.onApproval(update.message);
+        if (routed?.approval) turn.onApproval(update.message);
         return sendId;
       }
       if (update.type === 'react-to-message') {
-        try {
-          const applied = tm.widgetResponses?.applyReaction?.(agentId, update.messageAddress, update.emoji);
-          lastReactionApplied = Boolean(applied);
-        } catch {
-          lastReactionApplied = false;
+        lastReactionApplied = false;
+        if (!groupTurn) {
+          try {
+            const entryId = typeof update.messageAddress === 'string' ? update.messageAddress.trim() : '';
+            const emoji = typeof update.emoji === 'string' ? update.emoji.trim() : '';
+            if (entryId && emoji && typeof tm.widgetResponses?.applyReaction === 'function') {
+              const isActive = session.id === tm.sessions?.activeSession?.id;
+              const applied = tm.widgetResponses.applyReaction({
+                session,
+                entryId,
+                emoji,
+                by: agentId,
+              });
+              lastReactionApplied = Boolean(applied);
+              if (applied && !isActive) {
+                const updatedEntry = session.db?.getEntryById?.(entryId);
+                if (updatedEntry) {
+                  tm.roster?.emit?.({ type: 'updated', entry: updatedEntry }, agentId);
+                }
+              }
+            }
+          } catch {
+            lastReactionApplied = false;
+          }
         }
         emitGatewayEvent?.({ type: 'transcript', agentId, update });
         return;
@@ -861,25 +1191,89 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
         emitGatewayEvent?.({ type: 'transcript', agentId, update });
         return;
       }
+      if (typeof update.toolName === 'string' || typeof update.name === 'string') {
+        const toolName = String(update.toolName || update.name || '').trim();
+        if (!isBookkeepingActivity(toolName)) {
+          const rawDetail = update.command
+            || update.args?.command
+            || update.input?.command
+            || update.path
+            || update.args?.path
+            || update.input?.path
+            || update.query
+            || update.args?.query
+            || update.label
+            || update.title
+            || update.description
+            || '';
+          const detailText = typeof rawDetail === 'string' ? rawDetail.replace(/\s+/g, ' ').trim() : '';
+          const rawLine = detailText ? `${toolName}: ${detailText}` : toolName;
+          const label = humanizeActivityLabel(rawLine);
+          if (label) {
+            tm.rokbotTaskProgress?.noteActivity?.(agentId, {
+              kind: 'tool',
+              label,
+              status: update.status,
+            });
+          }
+        }
+      } else if (update.type === 'status' || update.type === 'progress' || update.type === 'activity') {
+        const text = String(update.label || update.message || update.text || update.status || '').trim();
+        if (text && !isBookkeepingActivity(text)) {
+          const label = humanizeActivityLabel(text);
+          if (label) tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'tool', label });
+        }
+      }
       emitGatewayEvent?.({ type: 'transcript', agentId, update });
     },
     lastSentMessageId: () => lastSentMessageId,
     lastReactionApplied: () => lastReactionApplied,
+    reactionBlockReason: () => (groupTurn ? 'Reactions are not available in group chats.' : undefined),
   };
 
+  // A routine asked for during a group turn belongs to the room, not to this Bot (local-group-turns.mjs):
+  // routine writes and the routine list follow the room's session for the length of that turn.
+  const automationSession = () => groupTurn?.room?.session?.automations ? groupTurn.room.session : session;
   const agentState = createLocalAgentStatePort({
-    library, tm, session, agentId, agentDir, memoryStore, userMemory, remoteBox, automationsExt,
+    library, tm, session, agentId, agentDir, memoryStore, userMemory, remoteBox, automationsExt, automationSession,
   });
   const automationRunLog = createLocalAutomationRunLogPort({ session });
   const botReference = agentDir ? createLocalBotReferencePort({ agentDir, agentId, remoteBox, library }) : undefined;
   const { botResources, botResourceRemoval } = createLocalBotResourcesPorts({
     agentId, dataDir, session, tm, mcpExt,
   });
-  const trackedTasks = agentDir ? createLocalTrackedTasksPort({ library, agentDir }) : undefined;
-  const agentManagement = createLocalAgentManagementPort({ tm, dataDir });
-  const { messagingGroupBots, messagingGroupRead, messagingGroupPost } = createLocalGroupChatPorts({ tm, agentId });
-  const transcriptReader = createLocalTranscriptReaderPort({ tm, session, agentId });
-  const agentActivity = createLocalAgentActivityPort({ tm, agentId });
+  const trackedTasks = agentDir
+    ? createLocalTrackedTasksPort({ library, agentDir, onChange: () => tm.rokbotTaskProgress?.notifyTasksChanged?.(agentId) })
+    : undefined;
+  const agentManagement = createLocalAgentManagementPort({ tm, dataDir, canReach: reachable, hostLists: ownedByPrimaryUser });
+  const { messagingGroupBots, messagingGroupRead, messagingGroupPost } = createLocalGroupChatPorts({ tm, agentId, canReach: reachable });
+  // CreateGroupChat asks the same local `createGroup` the clients' "+ 创建群聊" sends, through the
+  // caller's owned gateway API (installLocalGroups patches that API), so the room is an ordinary local
+  // group. The owner is read per call: a runner is usually built by the first caller to need it
+  // (onboarding runs before the Host API exists), and a captured owner would then be missing forever.
+  const groupTools = createLocalGroupTools({
+    library, agentId, tm, canReach: reachable,
+    createGroup: typeof createGroup === 'function'
+      ? createGroup
+      : (args) => {
+        // The runner's own manager is the group store this Bot writes to. The one a Host API named
+        // (groupOwner) is only a fallback: some runners are built on a manager stand-in.
+        const manager = typeof tm?.createGroup === 'function' ? tm : groupOwner(tm);
+        if (typeof manager?.createGroup !== 'function') {
+          throw new Error('This Bot cannot create a group chat yet: the Host is still starting up.');
+        }
+        // Same normalisation as local-groups.mjs: the manager's createGroup goes straight to
+        // GroupChatGlue#createGroup, which reads `memberIds` (a gateway request says memberAgentIds).
+        return manager.createGroup({
+          name: args.name,
+          description: args.description,
+          memberIds: args.memberIds ?? args.memberAgentIds ?? [],
+          ...(args.namedBy === undefined ? {} : { namedBy: args.namedBy }),
+        });
+      },
+  }).tools;
+  const transcriptReader = createLocalTranscriptReaderPort({ tm, session, agentId, canReach: reachable });
+  const agentActivity = createLocalAgentActivityPort({ tm, agentId, canReach: reachable });
   const boxHandoff = createLocalBoxHandoffPort({ sessionExt });
   const userForm = createLocalUserFormPort({ sessionExt });
   const botFileCopy = createLocalBotFileCopyPort({ dataDir, agentId, remoteBox, library });
@@ -887,15 +1281,33 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const effortTool = createLocalEffortToolPort({ session });
   // Local canvases replace the official cloud canvas service (WriteCanvas & co.).
   const canvasTools = dataDir ? createLocalCanvasTools({ library, dataDir, agentId }).tools : [];
+  // Notes are the user's, not the Host's: the primary user keeps <dataDir>/notes (or ROKBOT_NOTES_DIR),
+  // every other user's Bots get a folder of their own.
+  const notesDir = ownedByPrimaryUser || !dataDir || !VALID_USER_ID_RE.test(agentOwnerId)
+    ? undefined
+    : join(resolve(dataDir), 'tenants', agentOwnerId, 'notes');
+  const notesTools = ownedByPrimaryUser
+    ? ((dataDir || process.env.ROKBOT_NOTES_DIR) ? createLocalNotesTools({ library, dataDir }).tools : [])
+    : (notesDir ? createLocalNotesTools({ library, dataDir, notesDir }).tools : []);
+  const routineTools = createLocalRoutineTools({
+    library,
+    session,
+    defaultTimeZone: settingsExt?.getUserTimeZone?.(),
+  }).tools;
+  const systemTools = createLocalSystemTools({ library, dataDir, session, tm, mcpExt, canReach: reachable, notesDir }).tools;
   // Read-only CurrentModel: the model (or fallback) that actually served this runner's latest call,
   // plus the configured route for the next turns from the same live routing object inference uses.
   const servedModels = createServedModelTracker();
   const liveRouting = inferenceExt?.liveModelRouting;
   // T-59 part 2: ProposeModelChange. Who started each run is recorded around runner.run (below).
   const turnProvenance = createTurnProvenance();
-  const modelChange = modelChangeControllerFor(tm, { dataDir, liveRouting, nextEntryId, createSendMessageEntry });
+  const modelChange = modelChangeControllerFor(tm, { dataDir, hostDataDir: sandRoot || undefined, liveRouting, nextEntryId, createSendMessageEntry });
   const localExtraTools = [
     ...canvasTools,
+    ...notesTools,
+    ...routineTools,
+    ...systemTools,
+    ...groupTools,
     createCurrentModelTool(library, servedModels, { configured: () => describeRouteSummary(liveRouting?.summary?.(agentId)) }),
     createProposeModelChangeTool(library, {
       controller: modelChange, provenance: turnProvenance, agentId,
@@ -973,9 +1385,12 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     offeredTools: new Set(lastOfferedTools),
     installedSkillIds: getInstalledSkillIds(),
   });
-  const trackedInference = tm.rokbotAutoCompaction
+  const baseTrackedInference = tm.rokbotAutoCompaction
     ? tm.rokbotAutoCompaction.wrapInference(agentId, servedModels.wrapInference(inferenceExt?.port))
     : servedModels.wrapInference(inferenceExt?.port);
+  const trackedInference = tm.rokbotContextInspector
+    ? tm.rokbotContextInspector.wrapInference(agentId, baseTrackedInference)
+    : baseTrackedInference;
   const wrappedInference = wrapInferenceForSelfHosted(trackedInference, {
     getOfferedTools: () => lastOfferedTools,
     getInstalledSkillIds,
@@ -995,9 +1410,9 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     remoteBox,
     ...remoteBoxDesktopOptions(remoteBox),
     isOwnerDirectChat: true,
-    userComputers: localExecExt?.userComputers,
-    rejectUnknownMachineIds: Boolean(localExecExt?.userComputers),
-    mcp: mcpExt?.mcp,
+    userComputers: scopedUserComputers,
+    rejectUnknownMachineIds: Boolean(scopedUserComputers),
+    mcp: mcpExt?.mcp?.forAgent?.(agentId) ?? mcpExt?.mcp,
     attachBoxServers: mcpExt?.attachBoxServers,
     mcpManagement: mcpExt?.management ?? mcpExt?.mcpManagement,
     gates,
@@ -1008,7 +1423,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     ...(userMemory ? { userMemory } : {}),
     memorySnapshots: session.db,
     profilePromptSnapshots: session.db,
-    automationStore: session.automations,
+    automationStore: routineStoreFollowing(automationSession, session.automations),
     automationRunLog,
     ...(botReference ? { botReference } : {}),
     botResources,
@@ -1027,15 +1442,33 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     effortTool,
     skillStore,
     readManagedSkill,
-    ...localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt,
-      postCard: (message) => transport.onUpdate({ type: 'send-message', message, timestampMs: Date.now() }) }),
-    localToolPermission: createLocalToolPermissionAdapter(localToolPermissionExt),
+    ...(() => {
+      const postCard = (message) => transport.onUpdate({ type: 'send-message', message, timestampMs: Date.now() });
+      const localToolPermission = createLocalToolPermissionAdapter(localToolPermissionExt);
+      localToolPermission.bindAgent?.(agentId, createApprovalCardSink({
+        tm,
+        session,
+        postCard,
+        tabId: LOCAL_TOOL_PERMISSION_AWAITING_TAB_ID,
+      }));
+      return {
+        ...localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt, postCard }),
+        localToolPermission,
+      };
+    })(),
     webSearchService: inferenceExt?.createWebSearch?.(),
     webFetchService: inferenceExt?.createWebFetch?.(),
     generateImageService,
     generateImageResourceAccessor,
-    ingestAttachment: createAttachmentIngest({ library, attachmentsExt, remoteBox, agentId, agentDir }),
+    // A SendToUser attachment that names a generated image is already posted (deliverGeneratedImageMessage).
+    ingestAttachment: (sourcePath) => {
+      const posted = imageDeliverySent.get(generatedImageKey(normalizeAttachmentPath(sourcePath)));
+      return posted ? Promise.resolve(posted) : createAttachmentIngest({ library, attachmentsExt, remoteBox, agentId, agentDir })(sourcePath);
+    },
+    renderImageResult: renderDeliveredImageResult,
     persistImage,
+    // engine-runner-host (patched) calls this for an image it already saved itself.
+    ingestGeneratedImage,
     readMediaDimensions: attachmentsExt?.readMediaDimensions,
     getAgentId: () => agentId,
     getAgentDir: () => agentDir,
@@ -1050,7 +1483,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     ),
     agentDirectory: () => {
       const local = (tm.roster?.listAgentsSync?.() ?? [])
-        .filter((a) => a.id !== agentId && !a.isGroup)
+        .filter((a) => a.id !== agentId && !a.isGroup && reachable(a.id))
         .map(({ id, name, description }) => ({ id, name, description }));
       const remote = federationExt?.directory?.(agentId) ?? [];
       return [...local, ...remote];
@@ -1061,72 +1494,126 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
       }),
       resolveRules: async () => (await skillsExt?.resolveTeamRules?.()) ?? [],
     },
-    sendToAgent: createAgentMessageSender({ tm, fromAgentId: agentId, federation: federationExt }),
+    sendToAgent: createAgentMessageSender({ tm, fromAgentId: agentId, federation: federationExt, canReach: reachable,
+      groupTurn: roomTurn }),
     transport,
   });
   // Record who started each run; ProposeModelChange refuses outside a client-sent user turn.
   if (typeof runner.run === 'function') {
     const runUnrecorded = runner.run.bind(runner);
-    runner.run = (prompt, options, ...rest) => turnProvenance.run({
-      hidden: options?.hidden === true,
-      requestSource: options?.requestSource,
-      inAutomationRun: options?.inAutomationRun === true,
-      group: groupTurn != null,
-      // A run whose user line was not written to the chat (a silent card answer) was not typed now.
-      typedText: options?.hidden === true || options?.appendUserMessage === false
+    runner.run = (prompt, options, ...rest) => {
+      const turnStartMs = Date.now();
+      const typedText = options?.hidden === true || options?.appendUserMessage === false
         ? null
-        : userTypedTextForRun(readSessionTranscriptEntries(tm, session), prompt),
-    }, async () => {
-      let result;
-      let threw = false;
-      try {
-        result = await runUnrecorded(prompt, options, ...rest);
-        return result;
-      } catch (error) {
-        threw = true;
-        throw error;
-      } finally {
-        if (!isSummarizingAgent(agentId) && !tm.rokbotAutoCompaction?.isCompacting?.(agentId)) {
-          tm.rokbotAutoCompaction?.onTurnFinished?.(agentId, {
-            aborted: Boolean(threw || result?.aborted || result?.pausedForUpgrade),
-            isGroupMemberTurn: groupTurn != null,
-          });
+        : userTypedTextForRun(readSessionTranscriptEntries(tm, session), prompt);
+      const userText = typeof typedText === 'string'
+        ? typedText
+        : (typeof prompt === 'string' ? prompt : '');
+      return turnProvenance.run({
+        hidden: options?.hidden === true,
+        requestSource: options?.requestSource,
+        inAutomationRun: options?.inAutomationRun === true,
+        group: groupTurn != null,
+        // A run whose user line was not written to the chat (a silent card answer) was not typed now.
+        typedText,
+      }, async () => {
+        let result;
+        let threw = false;
+        // A hidden run outside a room turn (a background or restart wake, a task nudge, a teammate's
+        // message) carries on the work the Bot was last given. When that came from a room, the run
+        // posts there. A proactive check-in is the Bot's own and a routine run has its own destination:
+        // both stay where they were.
+        const workRooms = memberWorkRooms(tm);
+        const ownRun = options?.isProactiveCheckIn === true || options?.requestSource === 'proactive'
+          || options?.inAutomationRun === true;
+        const carriesRoomWork = groupTurn == null && options?.hidden === true && !ownRun && workRooms.has(agentId);
+        const ownCapture = carriesRoomWork ? await createRoomWorkCapture(tm, workRooms.get(agentId), agentId) : null;
+        if (carriesRoomWork && !ownCapture) workRooms.delete(agentId);
+        if (ownCapture) workCapture = ownCapture;
+        tm.rokbotTaskProgress?.invalidateAndEmit?.(agentId);
+        try {
+          // The Bot is told where this run's posts go; otherwise it reaches for PostToGroupChat or its 1:1 chat.
+          if (options?.hidden !== true) localToolPermissionExt?.beginTurn?.(agentId);
+          const runPrompt = ownCapture && typeof prompt === 'string' ? roomWorkPrompt(prompt, ownCapture.room.name) : prompt;
+          result = await runUnrecorded(runPrompt, options, ...rest);
+          return result;
+        } catch (error) {
+          threw = true;
+          throw error;
+        } finally {
+          if (ownCapture && workCapture === ownCapture) workCapture = null;
+          // A room turn gives the Bot the room's work; the user's own message in the 1:1 chat takes it back.
+          if (groupTurn?.room?.id) workRooms.set(agentId, groupTurn.room.id);
+          else if (typeof typedText === 'string') workRooms.delete(agentId);
+          if (ownCapture) void ownCapture.wakeRoom();
+          const aborted = Boolean(threw || result?.aborted);
+          if (!isSummarizingAgent(agentId) && !tm.rokbotAutoCompaction?.isCompacting?.(agentId)) {
+            tm.rokbotAutoCompaction?.onTurnFinished?.(agentId, {
+              aborted: Boolean(threw || result?.aborted || result?.pausedForUpgrade),
+              isGroupMemberTurn: groupTurn != null,
+            });
+          }
+          if (!result?.pausedForUpgrade && (aborted || isStopTaskPrompt(userText))) {
+            tm.rokbotTaskProgress?.reconcileStoppedTurn?.(agentId, { turnStartMs, aborted });
+          }
+          tm.rokbotTaskProgress?.invalidateAndEmit?.(agentId);
         }
-      }
-    });
+      });
+    };
   }
   tm.rokbotBackgroundRecovery?.attachRunner(runner, agentId);
   runner.rokbotBeginGroupTurn = (capture) => {
     groupTurn = capture;
     return () => { if (groupTurn === capture) groupTurn = null; };
   };
+  // The room of the member turn this runner is taking now: background work started in it belongs to
+  // that room (background-recovery.mjs records it and wakes the member there).
+  runner.rokbotGroupRoomId = () => roomTurn()?.room?.id ?? null;
   return runner;
 }
 
 const modelChangeControllers = new WeakMap();
 
 /**
+ * The transcript manager that owns a group store. CreateGroupChat creates through its own
+ * `createGroup` — the same manager `installLocalGroups` puts behind the clients' "+ 创建群聊" — so a
+ * Bot-made room is the same kind of room. Tracked weakly: a Host that is gone takes it with it.
+ */
+const groupOwners = new WeakMap();
+
+/** The manager local-groups.mjs tagged onto a `createGroup` it answered (a Host may wrap it; the tag follows). */
+const groupManagerTag = (createGroup) => (typeof createGroup === 'function'
+  ? createGroup[Symbol.for('rokbot.localGroups.manager')]
+  : undefined);
+
+/** The manager that owns the group store behind `tm`, or undefined before any Host API was seen. */
+export function groupOwner(tm) {
+  return groupOwners.get(tm) ?? groupOwners.get(groupOwners.get(tm));
+}
+
+/**
  * One ProposeModelChange controller per transcript manager. It installs the confirmation hook on
  * the kernel's submitUserForm / dismissUserForm; if that is impossible every proposal is refused.
  */
-function modelChangeControllerFor(tm, { dataDir, liveRouting, nextEntryId, createSendMessageEntry }) {
+function modelChangeControllerFor(tm, { dataDir, hostDataDir, liveRouting, nextEntryId, createSendMessageEntry }) {
   const existing = modelChangeControllers.get(tm);
   if (existing) return existing;
   const modelFile = process.env.ROKBOT_MODEL_ENV ?? process.env.GROKBOT_MODEL_ENV;
   const controller = createModelChangeController({
     dataDir,
+    hostDataDir,
     liveRouting,
     openModels: () => (modelFile && dataDir ? new Models(dataDir, { filename: modelFile }) : null),
   });
   installModelChangeConfirmation(tm, controller, {
     locate: async (agentId, entryId) => {
       if (typeof agentId !== 'string' || typeof entryId !== 'string') return null;
-      await tm.sessions?.ensureActionTarget?.(agentId);
-      const active = tm.sessions?.activeSession;
-      const session = active?.id === agentId ? active : tm.sessions?.liveSessions?.get?.(agentId);
-      if (!session || session.id !== agentId) return null;
-      const entry = readSessionTranscriptEntries(tm, session).find((item) => item?.id === entryId);
-      return entry ? { session, entry } : null;
+      // The card must be in this Bot's own transcript; ids repeat across Bots.
+      return await withAgentActionTarget(tm, agentId, async (session) => {
+        const entry = session.db?.getEntryById?.(entryId)
+          ?? readSessionTranscriptEntries(tm, session).find((item) => item?.id === entryId);
+        return entry ? { session, entry } : null;
+      });
     },
     settle: async ({ session, entry }, resolution, message) => {
       const responses = tm.userFormResponses;
@@ -1153,7 +1640,7 @@ function modelChangeControllerFor(tm, { dataDir, liveRouting, nextEntryId, creat
  * Run one member's hidden turn in a local group on that member's own runner, serialized with
  * its other runs. Room posts and cards are routed through `capture` (local-group-turns.mjs).
  */
-export async function runLocalGroupMemberOnRunner(tm, runtimeCtx, memberId, prompt, capture) {
+export async function runLocalGroupMemberOnRunner(tm, runtimeCtx, memberId, prompt, capture, attachments = {}) {
   return await withBackgroundSessionLease(tm.sessions, memberId, async (session) => {
     const runner = tm.ensureRunnerRegistry(runtimeCtx).getRunner(session);
     if (typeof runner.rokbotBeginGroupTurn !== 'function') throw new Error('runner cannot take a group turn');
@@ -1163,11 +1650,14 @@ export async function runLocalGroupMemberOnRunner(tm, runtimeCtx, memberId, prom
       tm.runLifecycle?.beginSessionRun?.(session);
       const end = runner.rokbotBeginGroupTurn(capture);
       try {
+        // The room's user line carries the same prepared attachments a 1:1 turn would: members read
+        // images inline and get file paths, instead of only a "user sent an attachment" notice (#81).
         result = await runner.run(prompt, {
           hidden: true,
           isSilenceAllowed: true,
           isGroupMemberTurn: true,
           autoReviewEpoch: 'continue',
+          ...attachments,
         }, { kind: 'all' });
       } finally {
         end();
@@ -1190,14 +1680,25 @@ export async function runLocalGroupMemberOnRunner(tm, runtimeCtx, memberId, prom
  * Run one hidden wake turn for a bot, serialized with its other runs (the d0a4baa
  * subagent-revival path). Resolves 'delivered', 'superseded', 'paused' or 'cancelled'.
  */
-export async function runBackgroundWake(tm, runtimeCtx, agentId, prompt, { source = 'background-revival', entries } = {}) {
+export async function runBackgroundWake(
+  tm,
+  runtimeCtx,
+  agentId,
+  prompt,
+  { source = 'background-revival', entries, isProactiveCheckIn = false, skipPlainTextNudge = false } = {},
+) {
   return await withBackgroundSessionLease(tm.sessions, agentId, async (session) => {
     const runner = tm.ensureRunnerRegistry(runtimeCtx).getRunner(session);
     let outcome = 'cancelled';
     const task = async () => {
       tm.runLifecycle?.beginSessionRun?.(session);
       try {
-        const wakeOptions = { hidden: true, isSilenceAllowed: true, autoReviewEpoch: 'continue' };
+        const wakeOptions = {
+          hidden: true,
+          isSilenceAllowed: true,
+          autoReviewEpoch: 'continue',
+          ...(isProactiveCheckIn ? { isProactiveCheckIn: true, requestSource: 'proactive' } : {}),
+        };
         const result = await runner.run(prompt, wakeOptions, { kind: 'all' });
         if (result?.aborted) outcome = 'superseded';
         else if (result?.pausedForUpgrade === true) outcome = 'paused';
@@ -1205,7 +1706,7 @@ export async function runBackgroundWake(tm, runtimeCtx, agentId, prompt, { sourc
         // The wake is silence-allowed, so plain text it ends on is never shown. That text is often
         // the very result the bot promised the user; ask once whether it is meant for them.
         // A failed nudge must not turn a delivered wake into a retried (duplicate) one.
-        if (outcome === 'delivered' && entries && followUpChecksEnabled() && wakeEndedOnUndeliveredAnswer(result)) {
+        if (!skipPlainTextNudge && outcome === 'delivered' && entries && followUpChecksEnabled() && wakeEndedOnUndeliveredAnswer(result)) {
           const log = tm.rokbotBackgroundRecovery?.log ?? console.log;
           log(`[rokbot:follow-up] ${agentId} answered a background wake with plain text; asking it to deliver or stay quiet`);
           try {
@@ -1233,6 +1734,104 @@ export async function runBackgroundWake(tm, runtimeCtx, agentId, prompt, { sourc
 }
 
 const USER_FORM_RESUME_WRAPPED = Symbol('rokbot.userFormResumeWrapped');
+const USER_FORM_PORT_GUARDED = Symbol('rokbot.userFormPortGuarded');
+const DEFAULT_USER_FORM_FILL_TIMEOUT_MS = 20_000;
+
+/**
+ * Status-only ack prompt delivered to a local bot after the user submits a `secret-request` card.
+ * Never includes the secret value itself; only names the label and where the value was stored.
+ */
+export function buildSecretSubmittedAck(secretRequest) {
+  const label = String(secretRequest?.label ?? '').trim() || 'secret';
+  const target = secretRequest?.target;
+  let location = 'saved to the secret store';
+  if (target?.kind === 'box-env' && typeof target.name === 'string' && target.name) {
+    location = `saved to the box environment as ${target.name} (available as process.env.${target.name} in new box processes)`;
+  } else if (target?.kind === 'channel-credential' && typeof target.platform === 'string' && target.platform) {
+    location = `saved as the ${target.platform} connector credential${target.field ? ` (${target.field})` : ''}`;
+  }
+  return `[The user submitted the secret "${label}". It has been ${location}. The secret value is never shown in chat or returned to you. Continue the task now.]`;
+}
+
+function driverUnavailableFillResult(values, submitAfterFill, stage = 'ensure_ready') {
+  const list = Array.isArray(values) ? values : [];
+  const outcomes = list.map((entry) => (
+    entry?.field?.target != null
+      ? { id: entry.field.id, filled: false, fillFailed: true }
+      : { id: entry.field.id, filled: false }
+  ));
+  const kinds = Object.fromEntries(
+    list
+      .filter((entry) => entry?.field?.target != null)
+      .map((entry) => [entry.field.id, 'driver_unavailable']),
+  );
+  return {
+    outcomes,
+    ...(Object.keys(kinds).length > 0 ? { fillFailureKinds: kinds, driverFailureStage: stage } : {}),
+    ...(submitAfterFill === true ? { submit: { attempted: false } } : {}),
+  };
+}
+
+/**
+ * Guard `tm.userFormPort` so submitting a `RequestUserForm` card never hangs for 180s on an
+ * unreachable box before stamping `formResolution` and waking the Bot.
+ *
+ * Also disables `holdForRemap`: RokBot's `createLocalUserFormPort` has no remap write path, so
+ * refusing remap holds guarantees `settleSubmittedForm` runs cleanly before the Bot resumes.
+ */
+export function installLocalUserFormPortGuard(tm, runtimeCtx, { timeoutMs } = {}) {
+  const port = tm?.userFormPort;
+  if (!port || typeof port.fill !== 'function') return false;
+  if (port[USER_FORM_PORT_GUARDED]) return true;
+  const origFill = port.fill.bind(port);
+  const envTimeout = Number(process.env.ROKBOT_USER_FORM_FILL_TIMEOUT_MS);
+  const limitMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_USER_FORM_FILL_TIMEOUT_MS);
+
+  port.fill = async (agentId, values, consentedHost, submitAfterFill) => {
+    const list = Array.isArray(values) ? values : [];
+    const hasTargets = consentedHost != null || list.some((entry) => entry?.field?.target != null);
+    if (!hasTargets) {
+      return {
+        outcomes: list.map((entry) => ({ id: entry.field.id, filled: false })),
+      };
+    }
+    const boxRouter = runtimeCtx?.extensions?.('box-router') ?? tm.boxRouter;
+    if (typeof boxRouter?.resolveSandBoxForBot === 'function') {
+      const resolved = boxRouter.resolveSandBoxForBot(agentId);
+      if (resolved?.mode === 'none' || resolved?.mode === 'unavailable') {
+        return driverUnavailableFillResult(list, submitAfterFill, 'ensure_ready');
+      }
+    }
+    let timer;
+    let timedOut = false;
+    const fillPromise = Promise.resolve().then(() => origFill(agentId, values, consentedHost, submitAfterFill));
+    const timeoutPromise = new Promise((resolveTimeout) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolveTimeout(undefined);
+      }, limitMs);
+      timer.unref?.();
+    });
+    try {
+      const result = await Promise.race([fillPromise, timeoutPromise]);
+      if (timedOut) {
+        fillPromise.catch(() => {});
+        tm.hostLog?.(`[rokbot:user-form] fill timed out after ${limitMs}ms for ${agentId}; settling so the bot can resume`, 'warn');
+        return driverUnavailableFillResult(list, submitAfterFill, 'ensure_ready');
+      }
+      return result;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  if (typeof port.holdForRemap === 'function') {
+    port.holdForRemap = () => false;
+  }
+  port[USER_FORM_PORT_GUARDED] = true;
+  return true;
+}
 
 /**
  * Resume a local 1:1 bot after the user submits or dismisses its RequestUserForm card (T-58).
@@ -1251,6 +1850,7 @@ const USER_FORM_RESUME_WRAPPED = Symbol('rokbot.userFormResumeWrapped');
  * through the woken turn.
  */
 export function installLocalUserFormResume(tm, runtimeCtx, { library } = {}) {
+  installLocalUserFormPortGuard(tm, runtimeCtx);
   const hostFlowBindings = library?.getHostFlowRecoveryBindings?.() ?? {};
   const entries = {
     nextEntryId: hostFlowBindings.nextEntryId ?? fallbackNextEntryId,
@@ -1265,7 +1865,17 @@ export function installLocalUserFormResume(tm, runtimeCtx, { library } = {}) {
     const agentId = located?.session?.id;
     if (typeof agentId !== 'string' || !agentId || typeof prompt !== 'string' || !prompt.trim()) return;
     if (tm.sessions?.isServerHostedAgent?.(agentId)) return await original(located, prompt);
-    void runUserFormResumeTurn(tm, runtimeCtx, agentId, prompt, entries).catch((error) => {
+    const isCard = (entry) => entry?.kind === 'send-message' && located.requestId != null
+      && entry.formRequestId === located.requestId;
+    void (async () => {
+      if (await resumeRoomCard(tm, located.session, isCard, prompt)) return;
+      await runCardResumeTurn(tm, runtimeCtx, agentId, prompt, {
+        ...entries,
+        source: 'user-form',
+        requestSource: 'user-form',
+        label: 'user form',
+      });
+    })().catch((error) => {
       tm.hostLog?.(`user form resume turn failed: ${error?.message ?? error}`, 'error');
     });
   };
@@ -1274,18 +1884,134 @@ export function installLocalUserFormResume(tm, runtimeCtx, { library } = {}) {
   return true;
 }
 
-async function runUserFormResumeTurn(tm, runtimeCtx, agentId, prompt, { nextEntryId, createSendMessageEntry }) {
+/**
+ * A card a member raised during a group room turn sits in its 1:1 chat stamped with that room
+ * (`groupRoomId`, see transport.onUpdate). Resuming it in the 1:1 chat ended the room's work there:
+ * the member's replies stayed private and its tools (the room's routines, for one) no longer reached
+ * the room. Its answer wakes the member in the room instead, with `prompt`, what the 1:1 chat would
+ * have got. Resolves false, having run nothing, when the card was not raised in a room or the room
+ * or the member is gone; the caller then resumes the 1:1 chat as before.
+ */
+async function resumeRoomCard(tm, memberSession, isCard, prompt) {
+  const entry = readSessionTranscriptEntries(tm, memberSession).find(isCard);
+  const roomId = entry?.groupRoomId;
+  if (typeof roomId !== 'string' || !roomId || tm.disposed || tm.sessions?.isAgentGone?.(roomId)) return false;
+  memberSession.db?.setAwaitingUserResponse?.(null);
+  void tm.roster?.emitAgentUpdate?.(memberSession.id);
+  return await withBackgroundSessionLease(tm.sessions, roomId,
+    (room) => resumeMemberInRoom(tm, room, memberSession.id, roomCardAnswerPrompt(prompt)));
+}
+
+/**
+ * A background wake for work a member started in a group room (background-recovery.mjs `roomId`): the
+ * member is woken in that room, so what the work produced (a file, a result, the next hand-over) is
+ * posted there. A wake in its 1:1 chat put the room's work where the room never saw it. Falls back to
+ * the 1:1 chat when the room or the member is gone.
+ */
+async function deliverBackgroundWake(tm, runtimeCtx, agentId, prompt, { source, roomId, entries }) {
+  if (roomId && !tm.disposed && !tm.sessions?.isAgentGone?.(roomId)) {
+    const woken = await withBackgroundSessionLease(tm.sessions, roomId,
+      (room) => resumeMemberInRoom(tm, room, agentId, roomBackgroundPrompt(prompt), { lane: 'agent' }));
+    if (woken) return 'delivered';
+  }
+  return await runBackgroundWake(tm, runtimeCtx, agentId, prompt, { source, entries });
+}
+
+// --- A member's room work outside room turns.
+// A member's posts reach its room while it takes a room turn. The work it was given there goes on
+// in runs outside one: a task-progress nudge, a wake after its model came back, a teammate's
+// SendToAgent, a restart. Those ran in its 1:1 chat, so the room's work (the finished video, the
+// next hand-over) went where the room never saw it. Each Bot keeps the room its last given work came
+// from (a room turn sets it, the user's own 1:1 message clears it); a hidden run outside a room turn
+// posts to that room through this capture, and the room then takes a turn for whoever it addressed.
+const workRoomsByHost = new WeakMap();
+
+function memberWorkRooms(tm) {
+  let rooms = workRoomsByHost.get(tm);
+  if (!rooms) workRoomsByHost.set(tm, rooms = new Map());
+  return rooms;
+}
+
+/** The ids of a local room's members, or null when the room is gone or the glue cannot say. */
+function roomMemberIds(tm, roomId) {
+  const glue = tm.groupChat;
+  if (tm.disposed || tm.sessions?.isAgentGone?.(roomId) || typeof glue?.localGroupConfig !== 'function') return null;
+  try {
+    const memberIds = glue.localGroupConfig(tm.sessionStore?.getAgentDir?.(roomId))?.memberIds;
+    return Array.isArray(memberIds) ? memberIds : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The capture for a member's run that carries `roomId`'s work, or null when it is no longer a member. */
+async function createRoomWorkCapture(tm, roomId, memberId) {
+  const glue = tm.groupChat;
+  const memberIds = roomMemberIds(tm, roomId);
+  if (!memberIds?.includes(memberId) || typeof glue?.postGroupMemberMessage !== 'function') return null;
+  const roster = tm.roster?.listAgentsSync?.() ?? [];
+  const nameOf = (id) => roster.find((agent) => agent.id === id)?.name || id;
+  const member = { id: memberId, name: nameOf(memberId) };
+  let posted = false;
+  let chain = Promise.resolve();
+  const post = (message) => {
+    posted = true;
+    chain = chain.then(() => withBackgroundSessionLease(tm.sessions, roomId, (room) => {
+      // The delivery record must exist before the line does, or it counts the line as seen.
+      glue.deliveryFor?.(room);
+      glue.postGroupMemberMessage(room, member, message);
+    })).catch((error) => tm.hostLog?.(`room post of ${memberId} to ${roomId} failed: ${error?.message ?? error}`, 'error'));
+  };
+  return {
+    room: { id: roomId, name: nameOf(roomId), members: memberIds.map((id) => ({ id, name: nameOf(id) })) },
+    onRoomPost: post,
+    onApproval: (message) => post(groupApprovalNotice(member, message)),
+    /** After the run: the room takes a turn, so a member its posts addressed answers there. */
+    async wakeRoom() {
+      if (!posted) return;
+      await chain;
+      if (typeof glue.runGroupTurn !== 'function' || !tm.sendPipeline?.nextTurnEpoch) return;
+      await withBackgroundSessionLease(tm.sessions, roomId, async (room) => {
+        tm.runLifecycle?.beginSessionRun?.(room);
+        const run = () => {
+          tm.runLifecycle?.activeRequestSources?.set?.(room.id, 'agent');
+          return glue.runGroupTurn(room, tm.sendPipeline.nextTurnEpoch(room), { lane: 'agent' });
+        };
+        await (tm.runLifecycle?.enqueueExclusiveRun
+          ? tm.runLifecycle.enqueueExclusiveRun(room.id, run, { lane: 'agent', source: 'agent' })
+          : run());
+      }).catch((error) => tm.hostLog?.(`room turn after ${memberId}'s work failed: ${error?.message ?? error}`, 'error'));
+    },
+  };
+}
+
+/** What a member is told of the user's answer to its choice card (the 1:1 chat gets the bare value). */
+function widgetAnswerPrompt(entry, value) {
+  const question = String(entry?.message?.widget?.prompt ?? '').replace(/\s+/g, ' ').trim();
+  return question ? `The user answered your question "${question}": ${value}` : `The user answered your question: ${value}`;
+}
+
+async function runCardResumeTurn(
+  tm,
+  runtimeCtx,
+  agentId,
+  prompt,
+  { nextEntryId, createSendMessageEntry, source = 'user-form', requestSource = 'user-form', label = 'user form' },
+) {
+  if (tm.disposed || tm.sessions?.isAgentGone?.(agentId)) return undefined;
   return await withBackgroundSessionLease(tm.sessions, agentId, async (session) => {
     const runner = tm.ensureRunnerRegistry(runtimeCtx).getRunner(session);
     const task = async () => {
       tm.runLifecycle?.beginSessionRun?.(session);
       session.db?.setAwaitingUserResponse?.(null);
       const entryIdsBeforeRun = new Set(readSessionTranscriptEntries(tm, session).map((e) => e?.id));
+      const epoch = tm.sendPipeline?.nextTurnEpoch?.(session);
       try {
         const result = await runner.run(prompt, {
           hidden: true,
           agentId,
-          requestSource: 'user-form',
+          ...(epoch !== undefined ? { epoch } : {}),
+          requestSource,
         }, { kind: 'all' });
         // The user is waiting on this turn, so a plain-text answer must still reach the chat.
         const fallbackText = !result?.aborted && !result?.pausedForUpgrade && !result?.awaitingUserSelection
@@ -1298,14 +2024,30 @@ async function runUserFormResumeTurn(tm, runtimeCtx, agentId, prompt, { nextEntr
             persistTranscriptEntry(tm, session, createSendMessageEntry(sendId, { type: 'text', content: fallbackText }, Date.now()));
           }
         }
+        if (settledNormally(result)) {
+          await followUpUnbackedPromise(tm, session, runner, result, entryIdsBeforeRun, { nextEntryId, createSendMessageEntry })
+            .catch((error) => tm.hostLog?.(`follow-up check failed: ${error?.message ?? error}`, 'error'));
+        }
         return result;
+      } catch (error) {
+        tm.hostLog?.(`${label} resume turn failed: ${error?.message ?? error}`, 'error');
+        if (error?.name !== 'AbortError' && !tm.disposed && !tm.sessions?.isAgentGone?.(agentId)) {
+          try {
+            tm.trayErrors?.pushError?.({
+              agentId,
+              title: 'Bot failed to respond',
+              titleKind: 'bot_failed_to_respond',
+            });
+          } catch {}
+        }
+        return undefined;
       } finally {
         tm.runLifecycle?.endSessionRun?.(session);
         await tm.roster?.emitAgentUpdate?.(agentId);
       }
     };
     if (tm.runLifecycle?.enqueueExclusiveRun) {
-      return await tm.runLifecycle.enqueueExclusiveRun(agentId, task, { lane: 'user', source: 'user-form' });
+      return await tm.runLifecycle.enqueueExclusiveRun(agentId, task, { lane: 'user', source });
     }
     return await task();
   });
@@ -1384,7 +2126,8 @@ export function installBackgroundRecovery(tm, { library, extensions, sandRoot, e
     filePath: pendingWakeFilePath(root),
     config: config ?? resolveBackgroundRecoveryConfig(env),
     log: hostLog,
-    deliver: (agentId, prompt, { source }) => runBackgroundWake(tm, runtimeCtx, agentId, prompt, { source, entries: wakeEntries }),
+    deliver: (agentId, prompt, { source, roomId }) => deliverBackgroundWake(tm, runtimeCtx, agentId, prompt,
+      { source, roomId, entries: wakeEntries }),
     // resume-ownership blocks local work from its start until the startup resume released it;
     // before it has started, the turn-execution default (allowed) says nothing about readiness.
     isReady: () => {
@@ -1631,7 +2374,7 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
                 ...(detail ? { detail } : {}),
               });
               session.automations?.recordRunDefinition?.(automation.id, finishedAt);
-              try { this.automationRuntime?.emitAutomations?.(session); } catch {}
+              publishAutomationsForSession(this, session);
             }
           };
           if (this.runLifecycle?.enqueueExclusiveRun) {
@@ -1688,7 +2431,7 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
                 ...(detail ? { detail } : {}),
               });
               session.automations?.recordRunDefinition?.(automation.id, finishedAt);
-              try { this.automationRuntime?.emitAutomations?.(session); } catch {}
+              publishAutomationsForSession(this, session);
             }
           };
           if (this.runLifecycle?.enqueueExclusiveRun) {
@@ -1760,12 +2503,16 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
           if (isGroupRoom) this.tm.groupChat.deliveryFor?.(session);
 
           const attachmentsExt = extensions?.('attachments');
-          const hasRemoteBox = Boolean(extensions?.('forever-box')?.box);
+          const boxRouterForAttachments = extensions?.('box-router') ?? this.tm.boxRouter;
+          const hasRemoteBox = boxRouterForAttachments
+            ? boxRouterForAttachments.resolveSandBoxForBot(agentId).available === true
+            : Boolean(extensions?.('forever-box')?.box);
           const preparedAttachments = attachmentPaths.length > 0
             ? await prepareTurnAttachments(attachmentPaths, { attachmentsExt, hasRemoteBox, options })
             : {};
 
           const batchId = attachmentPaths.length > 0 ? randomUUID() : undefined;
+          let firstAttachmentId;
           for (let i = 0; i < attachmentPaths.length; i++) {
             const filePath = attachmentPaths[i];
             const fileName = typeof attachmentNames[i] === 'string' && attachmentNames[i].trim().length > 0
@@ -1774,6 +2521,7 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
             const existing = readSessionTranscriptEntries(this.tm, session);
             const storedIds = readSessionStoredIds(session);
             const attachmentId = nextEntryId(existing, 'user-attachment', storedIds);
+            if (firstAttachmentId === undefined) firstAttachmentId = attachmentId;
             let dimensions;
             try {
               dimensions = await attachmentsExt?.readImageDimensions?.(filePath);
@@ -1797,10 +2545,11 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
             });
           }
 
+          let userEntryId;
           if (options.appendUserMessage !== false && trimmed.length > 0) {
             const existing = readSessionTranscriptEntries(this.tm, session);
             const storedIds = readSessionStoredIds(session);
-            const userEntryId = nextEntryId(existing, 'user-message', storedIds);
+            userEntryId = nextEntryId(existing, 'user-message', storedIds);
             persistTranscriptEntry(this.tm, session, {
               kind: 'message',
               id: userEntryId,
@@ -1812,6 +2561,9 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
               timestampMs: Date.now(),
               ...(nonce ? { clientNonce: nonce } : {}),
             });
+            if (!options.hidden) {
+              this.tm.rokbotProactive?.noteUserTurn?.(agentId);
+            }
           }
 
           if (isGroupRoom) {
@@ -1822,6 +2574,8 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
                 // runGroupTurn reports its own failures to the tray and ends the session run.
                 await this.tm.groupChat.runGroupTurn(session, epoch, {
                   lane: 'user',
+                  // Every member turn gets the same prepared attachments a 1:1 turn would (#81).
+                  attachments: preparedAttachments,
                   ...(trimmed.length === 0 && attachmentPaths.length > 0 ? { isAttachmentOnlyTurn: true } : {}),
                 });
               } finally {
@@ -1856,6 +2610,11 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
             ? connectorScopeOfSend(options.mcpConfigJson)
             : { kind: 'all' };
 
+          const explicitMessageId = typeof options.messageId === 'string' && options.messageId.trim().length > 0
+            ? options.messageId.trim()
+            : undefined;
+          const messageId = userEntryId ?? firstAttachmentId ?? explicitMessageId;
+
           let turnResult;
           const runTurn = async () => {
             this.tm.runLifecycle?.beginSessionRun?.(session);
@@ -1865,6 +2624,7 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
                 ...options,
                 ...preparedAttachments,
                 ...(replyContext ? { replyContext } : {}),
+                ...(messageId ? { messageId } : {}),
                 agentId,
                 epoch,
                 requestSource: options.requestSource ?? 'turn',
@@ -1899,14 +2659,33 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
               }
               return result;
             } catch (error) {
+              const classified = hostExecBindings?.classifyAgentError?.(error);
               if (nonce) {
-                const classified = hostExecBindings?.classifyAgentError?.(error);
                 session.db?.writeKv?.('lastTurnSettlement', JSON.stringify({
                   clientNonce: nonce,
                   outcome: 'error',
                   settledAtMs: Date.now(),
                   ...(classified?.code ? { errorCode: classified.code } : {}),
                 }));
+              }
+              // Detached RPCs have already acknowledged the send. Publish the failure through
+              // the same per-Bot error tray used by the rest of the Host.
+              if (options.awaitTurn === false && !options.hidden && error?.name !== 'AbortError' &&
+                  !this.tm.sessions.isAgentGone?.(agentId) && (this.currentTurnEpoch?.(session) ?? epoch) === epoch) {
+                const firstTokenStall = classified?.code === 'SAND-E0402';
+                try {
+                  this.tm.trayErrors?.pushError?.({
+                    agentId,
+                    title: 'Bot failed to respond',
+                    titleKind: 'bot_failed_to_respond',
+                    ...(firstTokenStall ? {
+                      errorKind: 'first_token_stall',
+                      detail: 'The model did not start responding in time.',
+                    } : {}),
+                  });
+                } catch {
+                  // A tray subscriber must not replace the original turn failure.
+                }
               }
               throw error;
             } finally {
@@ -1998,14 +2777,25 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
     return api;
   }
   if (extension.id === 'transcript') {
+    // CreateGroupChat creates through a manager's own `createGroup` (the one installLocalGroups puts
+    // behind this API), so name that manager on the API and on the transcript object it hands out
+    // (what ensureRunnerRegistry answers): every runner of this Host then finds it.
+    const apiTm = api.transcript;
+    const manager = groupManagerTag(api.createGroup)
+      ?? (apiTm && typeof apiTm.createGroup === 'function' ? apiTm : undefined);
+    if (manager) {
+      for (const holder of [api, apiTm]) {
+        if (holder && typeof holder === 'object' && !groupOwners.has(holder)) groupOwners.set(holder, manager);
+      }
+    }
     installLocalHarnessBridge(library, {
       extensions: (id) => apis.get(id),
       isInferenceReady: getInferenceReady,
     });
     if (api.groupChat) {
       installLocalGroupTurns(Object.getPrototypeOf(api.groupChat)?.constructor, {
-        runMember: (tm, memberId, prompt, capture) => runLocalGroupMemberOnRunner(
-          tm, { extensions: (id) => apis.get(id) }, memberId, prompt, capture),
+        runMember: (tm, memberId, prompt, capture, attachments) => runLocalGroupMemberOnRunner(
+          tm, { extensions: (id) => apis.get(id) }, memberId, prompt, capture, attachments),
       });
     }
     if ((process.env.ROKBOT_BACKGROUND_RECOVERY ?? '1') !== '0') {
@@ -2023,6 +2813,56 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
     if (autoCompaction) {
       context?.onStop?.(() => autoCompaction.dispose());
     }
+    const contextInspector = installContextInspector(api, {
+      dataDir: process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR,
+      env: process.env,
+      getModelRouteSummary: (id) => apis.get('inference')?.liveModelRouting?.summary?.(id) ?? null,
+    });
+    if (contextInspector) {
+      context?.onStop?.(() => contextInspector.dispose());
+    }
+    const runtimeCtx = { extensions: (id) => apis.get(id) };
+    const stateDir = process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? '/research/state';
+    const dataDir = process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? stateDir;
+    const hostFlowBindings = library?.getHostFlowRecoveryBindings?.() ?? {};
+    const wakeEntries = {
+      nextEntryId: hostFlowBindings.nextEntryId ?? fallbackNextEntryId,
+      createSendMessageEntry: hostFlowBindings.createSendMessageEntry ?? fallbackCreateSendMessageEntry,
+    };
+    const runWake = (targetId, wakePrompt, opts = {}) => runBackgroundWake(api, runtimeCtx, targetId, wakePrompt, {
+      entries: wakeEntries,
+      ...opts,
+    });
+    if (!api.rokbotTaskProgress) {
+      const taskProgress = createTaskProgressHub({
+        tm: api,
+        library,
+        runWake,
+        rosterRefresh: (targetId) => { void api.roster?.emitAgentUpdate?.(targetId); },
+      });
+      api.rokbotTaskProgress = taskProgress;
+      context?.onStop?.(() => taskProgress.dispose());
+    }
+    if (!api.rokbotProactive && (process.env.ROKBOT_PROACTIVE ?? '1') !== '0') {
+      const proactive = createProactiveEngine({
+        tm: api,
+        library,
+        dataDir,
+        stateDir,
+        taskProgress: api.rokbotTaskProgress,
+        settingsExt: apis.get('settings'),
+        isReady: () => {
+          if (api.disposed) return false;
+          if (apis.get('turn-execution')?.isLocalWorkAllowed === false) return false;
+          return (api.getPauseState?.()?.owner ?? null) === null;
+        },
+        runWake,
+        log: (line) => (api.hostLog ? api.hostLog(line) : console.log(line)),
+      });
+      api.rokbotProactive = proactive;
+      context?.onStop?.(() => proactive.dispose());
+      proactive.start();
+    }
     api.ensureRunnerRegistry?.({ extensions: (id) => apis.get(id) });
     if (typeof api.runServerScheduledAutomation !== 'function' && api.automationRuntime?.runServerScheduledAutomation) {
       api.runServerScheduledAutomation = (...args) => api.automationRuntime.runServerScheduledAutomation(...args);
@@ -2030,6 +2870,7 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
     if (typeof api.runServerAutomationForEvent !== 'function' && api.automationRuntime?.runServerAutomationForEvent) {
       api.runServerAutomationForEvent = (...args) => api.automationRuntime.runServerAutomationForEvent(...args);
     }
+    installGroupRoomRoutines(api);
     installLocalUserFormResume(api, { extensions: (id) => apis.get(id) }, { library });
     if (api.widgetResponses && typeof api.widgetResponses.respondToWidget === 'function' && !api.widgetResponses.respondToWidget.__rokbotResourceRemoval) {
       const origRespondToWidget = api.widgetResponses.respondToWidget.bind(api.widgetResponses);
@@ -2059,14 +2900,34 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
               if (!api.widgetResponses.recordWidgetResponse?.(entryId, trimmed)) {
                 return { accepted: false };
               }
+              const itemNames = Array.isArray(removal.items) && removal.items.length > 0
+                ? removal.items.map((item) => `"${item.name}"`).join(', ')
+                : `"${removal.name}"`;
               const summary = removed
-                ? `Removed ${removal.kind} "${removal.name}".`
-                : `Could not remove ${removal.kind} "${removal.name}" (it may have already been removed).`;
+                ? `Removed ${removal.kind} ${itemNames}.`
+                : `Could not remove ${removal.kind} ${itemNames} (it may have already been removed).`;
               await api.sendPrompt(summary, { agentId: targetSession.id });
               return { accepted: true };
             }
           } catch (error) {
             api.hostLog?.(`bot resource removal widget failed: ${error?.message ?? error}`, 'error');
+          }
+        }
+        // A choice card a member raised in a group room turn: the answer goes on in that room.
+        if (entryId && trimmed && trimmed !== 'bot-resource:remove') {
+          await api.sessions.ensureActionTarget(agentId);
+          const memberSession = api.sessions.activeSession;
+          const card = memberSession ? readSessionTranscriptEntries(api, memberSession).find((e) => e?.id === entryId) : undefined;
+          if (typeof card?.groupRoomId === 'string') {
+            if (!api.widgetResponses.recordWidgetResponse?.(entryId, trimmed)) return { accepted: false };
+            const memberId = memberSession.id;
+            const prompt = widgetAnswerPrompt(card, trimmed);
+            // Not awaited: the client's call must not wait for a whole room turn.
+            void withBackgroundSessionLease(api.sessions, memberId,
+              (session) => resumeRoomCard(api, session, (e) => e?.id === entryId, prompt))
+              .then((resumed) => resumed || api.sendPrompt(prompt, { agentId: memberId }))
+              .catch((error) => api.hostLog?.(`group card answer failed: ${error?.message ?? error}`, 'error'));
+            return { accepted: true };
           }
         }
         // Read at answer time so a settings change applies to the next answer without a restart.
@@ -2084,6 +2945,29 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
       wrappedRespondToWidget.__rokbotResourceRemoval = true;
       api.widgetResponses.respondToWidget = wrappedRespondToWidget;
     }
+    // Bind card actions to the Bot they came from (after the respondToWidget wrapper above, so it
+    // runs inside the same hold).
+    installAgentBoundCards(api, {
+      library,
+      onSecretSubmitted: ({ agentId, entryId, secretRequest }) => {
+        if (typeof agentId !== 'string' || !agentId) return;
+        if (api.sessions?.isServerHostedAgent?.(agentId)) return;
+        const prompt = buildSecretSubmittedAck(secretRequest);
+        void (async () => {
+          const inRoom = await withBackgroundSessionLease(api.sessions, agentId,
+            (session) => resumeRoomCard(api, session, (e) => e?.id === entryId, prompt));
+          if (inRoom) return;
+          await runCardResumeTurn(api, runtimeCtx, agentId, prompt, {
+            ...wakeEntries,
+            source: 'secret-request',
+            requestSource: 'secret-request',
+            label: 'secret',
+          });
+        })().catch((error) => {
+          api.hostLog?.(`secret resume turn failed: ${error?.message ?? error}`, 'error');
+        });
+      },
+    });
     if (api.backgroundWakes?.agentToAgent && typeof api.backgroundWakes.agentToAgent.runAgentInboundWake !== 'function') {
       // Ensure prototype or instance has runAgentInboundWake
       api.backgroundWakes.agentToAgent.runAgentInboundWake = async (agentId, messages) => {

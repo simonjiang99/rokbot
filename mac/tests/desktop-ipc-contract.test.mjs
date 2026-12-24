@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rmdir } from 'node:fs/promises';
+import { mkdtemp, readFile, rmdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { createGateway } from '../clients/desktop/gateway.mjs';
 import { createLocalServices, desktopEdges, probeLocalMethod } from '../clients/desktop/local-services.mjs';
 import { subscribe } from '../clients/desktop/streams.mjs';
@@ -51,6 +52,9 @@ test('desktop IPC probes require a trusted window, a declaration and an installe
   assert.equal(await call('fixtureView'), 1);
   assert.deepEqual(await call('listCursorTeamMembers', { teamId: 1 }), { members: [] });
   assert.equal(await call('getGrokBotInviteByEmailEligibility'), 'unknown');
+  assert.deepEqual(await call('getOktaBotCreateAvailability'), { kind: 'unavailable' });
+  assert.deepEqual(await call('createOktaBot', { teamId: 't', name: 'bot' }), { kind: 'unserved' });
+  assert.deepEqual(await call('findOktaCreatedBot', { teamId: 't', oktaUserId: 'u', login: 'l' }), { agentId: null });
   assert.equal(await call('getGrokBotAutomationPurchase', { agentId: 'a', automationId: 'b' }), null);
   await assert.rejects(call('toString'), /does not implement/);
 });
@@ -233,4 +237,77 @@ test('a Host without the device status endpoint gets the original prompt to pair
   assert.equal(prompted, 1);
   assert.notEqual(gw.getState(), 'disconnected');
   assert.equal(port.replies.find(f => f.requestId === 'legacy')?.outcome.failure.httpStatus, 401);
+});
+
+test('desktop wireCall returns an empty local team roster and forwards box routes via command', async t => {
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'desktop-wirecall-fixture-'));
+  t.after(() => rmdir(profile));
+  const commands = [];
+  const call = await createLocalServices(profile, {}, {
+    command: async (method, body) => {
+      commands.push({ method, body });
+      if (method === 'failMethod') throw new Error('boom');
+      return { ok: true, echoed: body };
+    },
+  });
+  assert.equal(call.supports('wireCall'), true);
+  assert.deepEqual(
+    await call('wireCall', {
+      route: 'cursor:aiserver.v1.DashboardService/GetTeams',
+      body: {},
+    }),
+    { kind: 'reply', json: { teams: [] } },
+  );
+  assert.deepEqual(
+    await call('wireCall', {
+      agentId: 'a1',
+      route: 'cursor:aiserver.v1.GrokBotService/RespondGrokBotWidget',
+      body: { entryId: 'e1', value: 'opt1' },
+    }),
+    { kind: 'rpc', code: 'unimplemented', message: 'Local RokBot Host uses box harness' },
+  );
+  assert.deepEqual(
+    await call('wireCall', {
+      agentId: 'a1',
+      route: 'box:respondToWidget',
+      body: { entryId: 'e1', value: 'opt1', agentId: 'a1' },
+    }),
+    { kind: 'reply', json: { ok: true, echoed: { entryId: 'e1', value: 'opt1', agentId: 'a1' } } },
+  );
+  assert.deepEqual(commands, [{ method: 'respondToWidget', body: { entryId: 'e1', value: 'opt1', agentId: 'a1' } }]);
+  assert.deepEqual(
+    await call('wireCall', { route: 'box:failMethod', body: {} }),
+    { kind: 'rpc', code: 'unknown', message: 'boom' },
+  );
+  assert.deepEqual(
+    await call('wireCall', { route: 'box:', body: {} }),
+    { kind: 'rpc', code: 'invalid_argument', message: 'Missing box wireCall method' },
+  );
+});
+
+test('the coordinator port carries the workspace account reported to the renderer', async t => {
+  const source = await readFile(new URL('../clients/desktop/main.mjs', import.meta.url), 'utf8');
+  const handler = source.match(/^ipcMain\.handle\('sand:coordinator-port-request',[\s\S]*?^\}\);/m);
+  assert.ok(handler, 'the Electron coordinator IPC handler is registered');
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'desktop-ipc-fixture-'));
+  t.after(() => rmdir(profile));
+  const call = await createLocalServices(profile, {}, {});
+  const currentAccount = await call('getCursorAuthStatus');
+  const port1 = new EventEmitter();
+  const port2 = {};
+  let sendPort;
+  let received;
+  const sender = { postMessage(channel, metadata, ports) { received = { channel, metadata, ports }; } };
+  vm.runInNewContext(handler[0], {
+    ipcMain: { handle(_channel, callback) { sendPort = callback; } },
+    trusted: event => event.sender === sender,
+    mainWindow: {}, config, ports: new Set(),
+    gateway: { attach(port) { assert.equal(port, port1); return () => {}; } },
+    MessageChannelMain: class { port1 = port1; port2 = port2; },
+    auth: currentAccount,
+  });
+  sendPort({ sender });
+  assert.equal(received.channel, 'sand:coordinator-port');
+  assert.equal(received.ports[0], port2);
+  assert.equal(received.metadata?.accountSlot, currentAccount.authId);
 });

@@ -2,15 +2,18 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import vm from 'node:vm';
-import { BUNDLE_SCHEMA, WEB_TAGS, bundleFiles, bundleZip, readWebIcons, resolveWebIcons, webIndexHtml } from '../patchers/patch.mjs';
+import { gunzipSync } from 'node:zlib';
+import { unpackOriginal } from '../../windows/patchers/desktop/original.mjs';
+import { BUNDLE_SCHEMA, WEB_TAGS, bundleFiles, bundleZip, readWebIcons, resolveWebIcons, stageWebArchive, webIndexHtml } from '../patchers/patch.mjs';
 import { RENDERER_PATCHES, applyPinnedRendererPatch, patchRendererFile, rendererPatches } from '../patchers/renderer-patches.mjs';
 import { adminPassword, hostOrigin, uploadBundle } from '../patchers/upload.mjs';
 
@@ -85,23 +88,23 @@ test('assets/logo RokBot icons match manifest.json and readWebIcons fails closed
   await assert.rejects(() => readWebIcons(badRoot), /Unexpected RokBot icon dimensions/);
 });
 
-test('supported.json pins 1.3.0 and rendererPatches validates 1.3.0 targets fail-closed', async () => {
+test('supported.json pins 1.11.1 and rendererPatches validates 1.11.1 targets fail-closed', async () => {
   const supported = JSON.parse(await readFile(path.join(repo, 'web/patchers/supported.json'), 'utf8'));
   assert.equal(supported.schema, 'rokbot-web-build/v1');
-  assert.equal(supported.desktopVersion, '1.3.0');
-  assert.equal(supported.rendererIndexSha256, '5ea1a0aa729a3a416b63c6f0aad62cabd0ab0986b5dba2750c8af72bd015961d');
-  assert.equal(supported.preloadSha256, 'e85046e06d5dc2834bd478af3f0b2e54d983c0ca847bd6e1636491a6252647d9');
-  assert.equal(supported.vncPreloadSha256, '4875cd8f20c2398f818b43674490bb23c223c9e06031159a57a0ce2f3e2a1487');
-  assert.deepEqual((supported.fallback ?? []).map(item => item.desktopVersion), ['1.2.3', '0.71.2']);
+  assert.equal(supported.desktopVersion, '1.11.1');
+  assert.equal(supported.rendererIndexSha256, 'ff91cbab046acf628ceb69325c8408ecd3b5e4391dfdf4d4a8af219b84ad7379');
+  assert.equal(supported.preloadSha256, '110f214629dfb802a799c42198bf346c0d2033bf7f964eae2127ce1e8e06eee7');
+  assert.equal(supported.vncPreloadSha256, 'b886a3f2750f9a14696c462fffe319823c48fdc91e912ca674212b305e6bd41e');
+  assert.deepEqual((supported.fallback ?? []).map(item => item.desktopVersion), ['1.7.0', '1.3.0', '1.2.3', '0.71.2']);
 
-  const patches = rendererPatches('1.3.0');
+  const patches = rendererPatches('1.11.1');
   assert.equal(patches.length, 3);
   assert.deepEqual(patches.map(p => p.file), [
-    'assets/index.eager-app-B8R_eIgV.js',
-    'assets/chunk-computer-screen-preview-CROh3_te.js',
-    'assets/chunk-view-BwAtZhGc.js',
+    'assets/index.eager-app-C0Zy4N4H.js',
+    'assets/chunk-computer-preview-guests-CjM2i-CF.js',
+    'assets/chunk-general-pane-Q16uu6SR.js',
   ]);
-  assert.ok(RENDERER_PATCHES['1.2.3'] && RENDERER_PATCHES['1.1.0'] && RENDERER_PATCHES['0.71.2']);
+  assert.ok(RENDERER_PATCHES['1.7.0'] && RENDERER_PATCHES['1.3.0'] && RENDERER_PATCHES['1.2.3'] && RENDERER_PATCHES['1.1.0'] && RENDERER_PATCHES['0.71.2']);
 
   // applyPinnedRendererPatch fails closed on wrong sha256, missing anchor, duplicate anchor, noop edit, or empty edits.
   const viewPatch = patches[2];
@@ -115,7 +118,141 @@ test('supported.json pins 1.3.0 and rendererPatches validates 1.3.0 targets fail
   assert.throws(() => applyPinnedRendererPatch({ file: viewPatch.file, sha256: sha(valid), edits: [] }, valid), /没有修改/);
   const patched = applyPinnedRendererPatch({ file: viewPatch.file, sha256: sha(valid), edits: viewPatch.edits }, valid);
   assert.match(patched.toString('utf8'), /__rokbotAndroidBoot\?\.updateStatus\?\.delivery==="in-app"/);
-  assert.equal(patchRendererFile('assets/not-patched.js', Buffer.from('x'), '1.3.0'), null);
+  assert.equal(patchRendererFile('assets/not-patched.js', Buffer.from('x'), '1.11.1'), null);
+});
+
+test('1.11.1 and 1.7.0 rendererPatches and supported.json stay aligned with Windows desktop recipe outputs', async t => {
+  const recipesDir = path.join(repo, 'windows/patchers/desktop/recipes');
+  const manifestPath = path.join(recipesDir, 'manifest.json');
+  if (!existsSync(manifestPath)) {
+    return t.skip('windows/patchers/desktop/recipes/manifest.json not present');
+  }
+  const readRecipe = async (dir, entry) => {
+    const gz = await readFile(path.join(dir, entry.recipe));
+    assert.equal(sha(gz), entry.sha256, `recipe gz digest mismatch for ${entry.path}`);
+    return JSON.parse(gunzipSync(gz, { maxOutputLength: 64 * 1024 * 1024 }));
+  };
+
+  const checkRelease = async (version, dir) => {
+    const manifest = JSON.parse(await readFile(path.join(dir, 'manifest.json'), 'utf8'));
+    const byPath = new Map(manifest.files.map(entry => [entry.path, entry]));
+    for (const patch of rendererPatches(version)) {
+      const entry = byPath.get(`dist/renderer/${patch.file}`);
+      if (patch.input === 'windows-recipe') {
+        assert.ok(entry, `missing Windows ${version} recipe for ${patch.file}`);
+        const recipe = await readRecipe(dir, entry);
+        assert.equal(patch.sha256, recipe.targetSha256, `${version} ${patch.file} pinned sha256 must match ${entry.recipe} targetSha256`);
+      } else if (patch.input === 'original') {
+        assert.equal(entry, undefined, `${version} ${patch.file} uses input: 'original' so no Windows recipe may modify it`);
+      } else {
+        assert.fail(`unexpected input mode ${patch.input} for ${patch.file}`);
+      }
+    }
+    return byPath;
+  };
+
+  const byPath1111 = await checkRelease('1.11.1', recipesDir);
+  const supported = JSON.parse(await readFile(path.join(repo, 'web/patchers/supported.json'), 'utf8'));
+  const indexEntry = byPath1111.get('dist/renderer/index.html');
+  assert.ok(indexEntry, 'missing Windows recipe for dist/renderer/index.html');
+  const indexRecipe = await readRecipe(recipesDir, indexEntry);
+  assert.equal(supported.rendererIndexSha256, indexRecipe.targetSha256, 'supported.json rendererIndexSha256 must match index.html recipe targetSha256');
+
+  const fallback170Dir = path.join(repo, 'windows/patchers/desktop/1.7.0/recipes');
+  if (existsSync(path.join(fallback170Dir, 'manifest.json'))) {
+    const byPath170 = await checkRelease('1.7.0', fallback170Dir);
+    const fallback170 = (supported.fallback ?? []).find(item => item.desktopVersion === '1.7.0');
+    assert.ok(fallback170, 'missing 1.7.0 fallback entry in supported.json');
+    const index170 = await readRecipe(fallback170Dir, byPath170.get('dist/renderer/index.html'));
+    assert.equal(fallback170.rendererIndexSha256, index170.targetSha256);
+  }
+});
+
+async function findLocalSource(supported) {
+  const archiveName = path.basename(new URL(supported.archive.url).pathname);
+  const candidates = [
+    process.env.ROKBOT_WEB_TEST_SOURCE,
+    process.env.ROKBOT_ANDROID_TEST_SOURCE,
+    path.join(repo, 'windows/.cache', archiveName),
+    path.join(repo, 'web/.cache', archiveName),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    const info = await stat(candidate);
+    if (info.isDirectory()) {
+      const asarPath = path.join(candidate, 'resources/app.asar');
+      if (existsSync(asarPath) && sha(await readFile(asarPath)) === supported.asarSha256) return candidate;
+    } else if (info.isFile()) {
+      const matchesArchive = info.size === supported.archive.bytes && sha(await readFile(candidate)) === supported.archive.sha256;
+      const matchesPayload = info.size === supported.payload.bytes && sha(await readFile(candidate)) === supported.payload.sha256;
+      if (matchesArchive || matchesPayload) return candidate;
+    }
+  }
+  return null;
+}
+
+test('1.11.1 RENDERER_PATCHES follow manifest.json and recipe-applied outputs', async t => {
+  const windowsDir = path.join(repo, 'windows/patchers/desktop');
+  const recipesDir = path.join(windowsDir, 'recipes');
+  const manifestPath = path.join(recipesDir, 'manifest.json');
+  if (!existsSync(manifestPath)) {
+    return t.skip('windows/patchers/desktop/recipes/manifest.json not present');
+  }
+  const supported = JSON.parse(await readFile(path.join(windowsDir, 'supported.json'), 'utf8'));
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const byPath = new Map(manifest.files.map(entry => [entry.path, entry]));
+  const patches = RENDERER_PATCHES['1.11.1'];
+  assert.ok(Array.isArray(patches) && patches.length > 0, 'RENDERER_PATCHES["1.11.1"] must be populated');
+
+  const localSource = await findLocalSource(supported);
+  if (localSource) {
+    const asar = createRequire(path.join(repo, 'mac/patchers/desktop/package.json'))('@electron/asar');
+    const tmp = await mkdtemp(path.join(tmpdir(), 'rokbot-web-recipe-follow-'));
+    t.after(() => rm(tmp, { recursive: true, force: true }));
+    const app = await unpackOriginal(localSource, tmp, supported);
+    const originalAsar = path.join(app, 'resources/app.asar');
+    assert.equal(sha(await readFile(originalAsar)), supported.asarSha256);
+    const unpacked = path.join(tmp, 'app');
+    await stageWebArchive(asar, originalAsar, unpacked, recipesDir, false, patches);
+
+    for (const patch of patches) {
+      const rel = `dist/renderer/${patch.file}`;
+      const entry = byPath.get(rel);
+      const stagedBytes = await readFile(path.join(unpacked, rel));
+      const actualSha = sha(stagedBytes);
+      if (entry) {
+        assert.equal(patch.input, 'windows-recipe', `${patch.file} is produced by ${entry.recipe} and must use input: 'windows-recipe'`);
+        assert.equal(stagedBytes.length, entry.targetBytes, `${patch.file} staged byte length must match manifest.json targetBytes`);
+      } else {
+        assert.equal(patch.input, 'original', `${patch.file} is not in manifest.json and must use input: 'original'`);
+        const origBytes = asar.extractFile(originalAsar, path.normalize(rel), false);
+        assert.equal(Buffer.compare(stagedBytes, origBytes), 0, `${patch.file} must remain untouched original ASAR bytes`);
+      }
+      assert.equal(patch.sha256, actualSha, `${patch.file} pinned sha256 must match actual recipe-applied output`);
+      const patched = applyPinnedRendererPatch(patch, stagedBytes);
+      assert.notEqual(Buffer.compare(patched, stagedBytes), 0, `${patch.file} patch must modify staged bytes`);
+    }
+  }
+
+  for (const patch of patches) {
+    const rel = `dist/renderer/${patch.file}`;
+    const entry = byPath.get(rel);
+    if (entry) {
+      assert.equal(patch.input, 'windows-recipe', `${patch.file} is in manifest.json and must use input: 'windows-recipe'`);
+      const gz = await readFile(path.join(recipesDir, entry.recipe));
+      assert.equal(sha(gz), entry.sha256, `manifest.json sha256 mismatch for ${entry.recipe}`);
+      const recipe = JSON.parse(gunzipSync(gz, { maxOutputLength: 64 * 1024 * 1024 }));
+      assert.equal(recipe.targetBytes, entry.targetBytes, `${entry.recipe} targetBytes must match manifest.json`);
+      const replayedBytes = recipe.ops.reduce(
+        (sum, op) => sum + (op[0] === 'copy' ? op[2] : Buffer.from(op[1], 'base64').length),
+        0,
+      );
+      assert.equal(replayedBytes, entry.targetBytes, `${entry.recipe} ops output size must equal manifest.json targetBytes`);
+      assert.equal(patch.sha256, recipe.targetSha256, `${patch.file} pinned sha256 must match ${entry.recipe} output sha256`);
+    } else {
+      assert.equal(patch.input, 'original', `${patch.file} is absent from manifest.json and must use input: 'original'`);
+    }
+  }
 });
 
 test('the bundle carries the interface, the shared bridge and the browser layer, with a manifest of every file', async t => {
@@ -441,7 +578,16 @@ test('pinned installers verify as web client sources', { skip: !sources.length &
     const core = coreKey ? (entries.get(coreKey)?.toString('utf8') ?? '') : '';
     return { core, orig, combined: `${core}\n${orig}` };
   };
-  if (built.rendererVersion === '1.3.0') {
+  if (built.rendererVersion === '1.7.0') {
+    const { core, combined } = readEagerApp('renderer/assets/index.eager-app-BDcuaw5P.js');
+    assert.ok(core.length > 0, 'index.eager-app-core-*.js must be emitted');
+    assert.ok(combined.includes('function Og(e){return!0}'));
+    assert.ok(combined.includes('rokbotActivityTime'));
+    const screen = entries.get('renderer/assets/chunk-computer-screen-preview-D8SN34oB.js')?.toString('utf8') ?? '';
+    assert.ok(screen.includes('--rokbot-anchor-top'));
+    const view = entries.get('renderer/assets/chunk-view-CA585xtH.js')?.toString('utf8') ?? '';
+    assert.ok(view.includes('__rokbotAndroidBoot?.updateStatus?.delivery==="in-app"'));
+  } else if (built.rendererVersion === '1.3.0') {
     const { core, combined } = readEagerApp('renderer/assets/index.eager-app-B8R_eIgV.js');
     assert.ok(core.length > 0, 'index.eager-app-core-*.js must be emitted');
     assert.ok(combined.includes('function jE(e){return!0}'));
@@ -466,7 +612,7 @@ test('pinned installers verify as web client sources', { skip: !sources.length &
 
   // Execute the real wrapped client/official-preload.js through client/bridge.js and
   // the real wrapped client/vnc-preload.js through client/vnc-bridge.js.
-  if (built.rendererVersion === '1.3.0' || built.rendererVersion === '1.2.3') {
+  if (built.rendererVersion === '1.7.0' || built.rendererVersion === '1.3.0' || built.rendererVersion === '1.2.3') {
     const clientStage = path.join(outDir, 'extracted-client');
     for (const [entryName, entryBytes] of entries) {
       if (!entryName.startsWith('client/')) continue;
@@ -497,6 +643,8 @@ test('pinned installers verify as web client sources', { skip: !sources.length &
       style: { colorScheme: '' },
       classList: {
         add: (...xs) => xs.forEach(x => classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        contains: x => classes.has(x),
         toggle: (x, force) => (force ? classes.add(x) : classes.delete(x)),
       },
     };
@@ -591,6 +739,13 @@ test('pinned installers verify as web client sources', { skip: !sources.length &
     assert.deepEqual(await desktop.main.getDesktopNotificationPermission(), { status: 'granted', canOpenSettings: false });
     assert.deepEqual(await desktop.main.requestDesktopNotificationPermission(), { status: 'granted', canOpenSettings: false });
     assert.equal(await desktop.main.openDesktopNotificationSettings(), false);
+    assert.deepEqual(await desktop.main.getOktaBotCreateAvailability(), { kind: 'unavailable' });
+    assert.deepEqual(await desktop.main.createOktaBot({ teamId: 't', name: 'bot' }), { kind: 'unserved' });
+    assert.deepEqual(await desktop.main.findOktaCreatedBot({ teamId: 't', oktaUserId: 'u', login: 'l' }), { agentId: null });
+    assert.deepEqual(await desktop.main.listCursorTeamMembers({ teamId: 1 }), { members: [] });
+    assert.equal(await desktop.main.getGrokBotInviteByEmailEligibility(), 'unknown');
+    assert.equal(await desktop.main.getGrokBotAutomationPurchase({ agentId: 'a', automationId: 'b' }), null);
+    assert.deepEqual(await desktop.main.readDeviceToolPermission(), { tools: {}, unavailable: true });
 
     // Execute real wrapped client/vnc-preload.js through client/vnc-bridge.js.
     const parentMessages = [];

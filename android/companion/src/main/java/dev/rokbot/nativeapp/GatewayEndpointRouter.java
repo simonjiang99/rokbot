@@ -43,6 +43,49 @@ public final class GatewayEndpointRouter {
             "ListPublicGrokBotMarketplaceListings"
     )));
 
+    /** Direct RPCs forwarded verbatim (with Bearer token) to Host for 1.31.0 upstream takeover. */
+    private static final Set<String> UPSTREAM_TAKEOVER_RPCS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "/aiserver.v1.GrokBotService/SuggestGrokBotReplies",
+            "/aiserver.v1.DashboardService/UploadUserProfilePicture",
+            "/aiserver.v1.GrokBotService/AcceptGrokBotAutomationSuggestion",
+            "/aiserver.v1.GrokBotService/ListGrokBotSkillRevisions",
+            "/aiserver.v1.GrokBotService/RevertGrokBotSkill",
+            "/aiserver.v1.GrokBotService/ListGrokBotAgentSkills",
+            "/aiserver.v1.GrokBotService/ListGrokBotUserSkills",
+            "/aiserver.v1.GrokBotService/AddGrokBotAgentSkill",
+            "/aiserver.v1.GrokBotService/UpdateGrokBotAgentSkill",
+            "/aiserver.v1.GrokBotService/RemoveGrokBotAgentSkill",
+            "/aiserver.v1.GrokBotService/RemoveGrokBotAgentReferenceItem",
+            "/aiserver.v1.GrokBotService/SearchGrokBotTranscripts",
+            "/aiserver.v1.DashboardService/ResolvePageAddress",
+            "/aiserver.v1.DashboardService/SetPageAddress",
+            "/aiserver.v1.DashboardService/GetCanvasMetadata",
+            "/aiserver.v1.DashboardService/GetCanvasPayload",
+            "/aiserver.v1.DashboardService/ListUserCanvases",
+            "/aiserver.v1.DashboardService/SetCanvasVisibility",
+            "/aiserver.v1.DashboardService/RefreshCanvasSources",
+            "/aiserver.v1.DashboardService/RunCanvasConnectorAction",
+            "/aiserver.v1.GrokBotService/RunGrokBotAgentAutomationFromPage",
+            "/aiserver.v1.GrokBotService/ReportGrokBotPageOpened",
+            "/aiserver.v1.AppPublishService/PublishApp",
+            "/aiserver.v1.AppPublishService/ListApps",
+            "/aiserver.v1.AppPublishService/UpdateApp",
+            "/aiserver.v1.AppPublishService/GetPublishStatus",
+            "/aiserver.v1.AppPublishService/ListPublishProposals",
+            "/aiserver.v1.AppPublishService/ConfirmPublishProposal",
+            "/aiserver.v1.AppPublishService/DismissPublishProposal",
+            "/aiserver.v1.AiService/StreamSttSSE",
+            "/aiserver.v1.BidiService/BidiAppend"
+    )));
+
+    public static boolean isUpstreamTakeoverRpc(String path) {
+        return path != null && UPSTREAM_TAKEOVER_RPCS.contains(path);
+    }
+
+    public static boolean isConnectStreamingRpc(String path) {
+        return "/aiserver.v1.AiService/StreamSttSSE".equals(path);
+    }
+
     private GatewayEndpointRouter() {}
 
     public static String getLastAgentId() {
@@ -64,9 +107,12 @@ public final class GatewayEndpointRouter {
                 || "/api/getAgentAutomations".equals(path)
                 || "/api/getAgentWorkflows".equals(path)
                 || "/api/setAgentNotifyOnUpdates".equals(path)
+                || "/api/setGroupMembers".equals(path)
+                || "/api/createGroup".equals(path)
                 || "/api/markAgentRead".equals(path)
                 || "/api/markAgentViewed".equals(path)
-                || "/api/getForeverBoxStatus".equals(path);
+                || "/api/getForeverBoxStatus".equals(path)
+                || VOICE_CALL_HARNESS_SESSION_RPC.equals(path);
     }
 
     public static void observeAgentIdFromJson(byte[] raw) {
@@ -86,6 +132,11 @@ public final class GatewayEndpointRouter {
             if (!id.isEmpty() && id.length() <= 256) {
                 setLastAgentId(id);
                 ComposerSuggestionsOverlay.onGatewayRequest(path, id);
+                TaskProgressOverlay.onGatewayRequest(path, id);
+                CodingLinkCardOverlay.onGatewayRequest(path, id);
+                VoiceCallOverlay.onGatewayRequest(path, id);
+                MessageDeleteHelper.onGatewayRequest(path, id);
+                BotProfileCardBridge.prewarmAgentProfile(RokBotBootstrap.getAppContext(), id);
             }
         }
     }
@@ -105,7 +156,14 @@ public final class GatewayEndpointRouter {
         String id = obj.optString("agentId", "");
         if (id.isEmpty()) id = obj.optString("id", "");
         if (id.isEmpty()) id = obj.optString("agent_id", "");
-        if (!id.isEmpty() && id.length() <= 256) ComposerSuggestionsOverlay.onGatewayRequest(path, id);
+        if (!id.isEmpty() && id.length() <= 256) {
+            ComposerSuggestionsOverlay.onGatewayRequest(path, id);
+            TaskProgressOverlay.onGatewayRequest(path, id);
+            CodingLinkCardOverlay.onGatewayRequest(path, id);
+            VoiceCallOverlay.onGatewayRequest(path, id);
+            MessageDeleteHelper.onGatewayRequest(path, id);
+            BotProfileCardBridge.prewarmAgentProfile(RokBotBootstrap.getAppContext(), id);
+        }
     }
 
     public static JSONObject parseJsonObject(byte[] data) {
@@ -356,10 +414,139 @@ public final class GatewayEndpointRouter {
         }
     }
 
+    /**
+     * Account avatar RPCs (Hermes: getGrokBotUserProfile / setGrokBotUserProfileSelfie, the avatar
+     * page's Done). The Host answers them with its profile and user-profile.json, so the app's avatar
+     * is one record with the web/desktop profile. Until this mapping they 404'd: the avatar page's
+     * selfie state stayed "unreadable" and Done closed without saving anything, without a word.
+     */
+    public static final String USER_PROFILE_RPC = "/aiserver.v1.GrokBotService/GetGrokBotUserProfile";
+    public static final String USER_PROFILE_PHOTO_RPC = "/aiserver.v1.GrokBotService/SetGrokBotUserProfilePhoto";
+    /** The only photo kind the Host profile stores (GROK_BOT_USER_PROFILE_PHOTO_KIND_SELFIE). */
+    public static final String USER_PROFILE_SELFIE_KIND = "GROK_BOT_USER_PROFILE_PHOTO_KIND_SELFIE";
+
+    /** Routine Webhook credential RPC alias emitted by patched AutomationsService.webhookCredential. */
+    public static final String WEBHOOK_CREDENTIAL_ALIAS_PATH = "/api/webhookCredential";
+    public static final String WEBHOOK_CREDENTIAL_HOST_PATH = "/api/getAutomationWebhookCredential";
+
+    public static boolean isWebhookCredentialAliasPath(String path) {
+        return WEBHOOK_CREDENTIAL_ALIAS_PATH.equals(path);
+    }
+
+    /** Rewrites a direct Host /api/webhookCredential URL to /api/getAutomationWebhookCredential while preserving origin, query, and fragment. */
+    public static String rewriteWebhookCredentialUrl(String fullUrl) {
+        if (fullUrl == null || fullUrl.isEmpty()) return null;
+        try {
+            URI uri = URI.create(fullUrl);
+            if (!WEBHOOK_CREDENTIAL_ALIAS_PATH.equals(uri.getRawPath())) return null;
+            String rawQuery = uri.getRawQuery();
+            String rawFragment = uri.getRawFragment();
+            StringBuilder sb = new StringBuilder();
+            if (uri.getScheme() != null) sb.append(uri.getScheme()).append("://");
+            if (uri.getRawAuthority() != null) sb.append(uri.getRawAuthority());
+            sb.append(WEBHOOK_CREDENTIAL_HOST_PATH);
+            if (rawQuery != null) sb.append('?').append(rawQuery);
+            if (rawFragment != null) sb.append('#').append(rawFragment);
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Normalizes { agentId | id, automationId } -> { id, automationId } for Host /api/getAutomationWebhookCredential. */
+    public static byte[] normalizeWebhookCredentialBody(byte[] raw) {
+        JSONObject input = parseJsonObject(raw);
+        if (input == null) return null;
+        String id = input.optString("id", "").trim();
+        if (id.isEmpty()) id = input.optString("agentId", "").trim();
+        String automationId = input.optString("automationId", "").trim();
+        if (id.isEmpty() || id.length() > 256 || automationId.isEmpty() || automationId.length() > 256) {
+            return null;
+        }
+        try {
+            JSONObject output = new JSONObject();
+            output.put("id", id);
+            output.put("automationId", automationId);
+            return output.toString().getBytes(StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** -> the Host's user-profile-photo.mjs path for this RPC, or null for any other path. */
+    public static String rewriteUserProfilePath(String path) {
+        if (USER_PROFILE_RPC.equals(path)) return "/local/profile";
+        if (USER_PROFILE_PHOTO_RPC.equals(path)) return "/local/profile/photo";
+        return null;
+    }
+
+    /**
+     * The Host body for SetGrokBotUserProfilePhoto: the RPC's { kind, imageDataUrl } as is, or null
+     * when the request carries something else (the interceptor then answers with a readable error).
+     */
+    public static byte[] userProfilePhotoBody(byte[] raw) {
+        JSONObject input = parseJsonObject(raw);
+        if (input == null || !USER_PROFILE_SELFIE_KIND.equals(input.optString("kind", ""))) return null;
+        Object value = input.opt("imageDataUrl");
+        if (!(value instanceof String)) return null;
+        String imageDataUrl = ((String) value).trim();
+        if (!imageDataUrl.isEmpty() && !imageDataUrl.startsWith("data:image/")) return null;
+        return raw;
+    }
+
+    public static final String VOICE_CALL_HARNESS_SESSION_RPC = "/aiserver.v1.GrokBotService/VoiceCallHarnessSession";
+    public static final String VOICE_CALL_HARNESS_TOOL_RPC = "/aiserver.v1.GrokBotService/VoiceCallHarnessTool";
+    public static final String RECORD_VOICE_CALL_RPC = "/aiserver.v1.GrokBotService/RecordGrokBotVoiceCall";
+    public static final String GET_VOICE_CALL_RPC = "/aiserver.v1.GrokBotService/GetGrokBotVoiceCall";
+
+    private static final String VOICE_CALL_HARNESS_SESSION_JSON =
+            "{\"instructions\":\"\",\"tools\":[],\"hasOverheard\":false,"
+                    + "\"greeting\":{\"direction\":\"\",\"withLandedWork\":\"\"},"
+                    + "\"receipt\":{\"output\":{\"receipt\":\"\"},\"instructions\":\"\"}}";
+    private static final String VOICE_CALL_HARNESS_TOOL_JSON =
+            "{\"kind\":\"VOICE_CALL_HARNESS_TOOL_OUTCOME_KIND_SERVED\",\"output\":{}}";
+
+    /**
+     * Local response for official VoiceCallHarness RPCs once paired. Voice turns and tool handling
+     * run on the Host over /local/voice/realtime, so the client only needs a valid empty plan/outcome
+     * instead of hitting cloud auth (which threw notAuthenticated).
+     */
+    public static String localVoiceHarnessResponseJson(String path) {
+        if (VOICE_CALL_HARNESS_SESSION_RPC.equals(path)) return VOICE_CALL_HARNESS_SESSION_JSON;
+        if (VOICE_CALL_HARNESS_TOOL_RPC.equals(path)) return VOICE_CALL_HARNESS_TOOL_JSON;
+        return null;
+    }
+
+    public static boolean isVoiceCallRecordRpc(String path) {
+        return RECORD_VOICE_CALL_RPC.equals(path) || GET_VOICE_CALL_RPC.equals(path);
+    }
+
+    /** Copies agentId -> id for Host /api/getVoiceCall (which keys device-rpc policy on "id"). */
+    public static byte[] normalizeGetVoiceCallBody(byte[] raw) {
+        JSONObject input = parseJsonObject(raw);
+        if (input == null) return raw;
+        if (input.optString("id", "").trim().isEmpty()) {
+            String agentId = input.optString("agentId", "").trim();
+            if (!agentId.isEmpty() && agentId.length() <= 256) {
+                try {
+                    input.put("id", agentId);
+                    return input.toString().getBytes(StandardCharsets.UTF_8);
+                } catch (Throwable ignored) {}
+            }
+        }
+        return raw;
+    }
+
     public static String rewriteRpcPath(String path) {
         if (path == null) return null;
         if ("/aiserver.v1.GrokBotService/MintSandVoiceCallSecret".equals(path)) {
             return "/local/voice/session";
+        }
+        if (RECORD_VOICE_CALL_RPC.equals(path)) {
+            return "/api/recordVoiceCall";
+        }
+        if (GET_VOICE_CALL_RPC.equals(path)) {
+            return "/api/getVoiceCall";
         }
         if ("/aiserver.v1.AiService/TranscribeAudio".equals(path)) {
             return "/local/audio/transcriptions";
@@ -369,6 +556,9 @@ public final class GatewayEndpointRouter {
         }
         if (AVATAR_IMAGE_RPC.equals(path)) {
             return "/local/avatar/generate";
+        }
+        if (WEBHOOK_CREDENTIAL_ALIAS_PATH.equals(path)) {
+            return WEBHOOK_CREDENTIAL_HOST_PATH;
         }
         String appIntentMethod = getAppIntentMethod(path);
         if (appIntentMethod != null) {
@@ -385,6 +575,44 @@ public final class GatewayEndpointRouter {
     public static boolean isLocalPreferenceRpc(String path) {
         return "/aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam".equals(path)
                 || "/aiserver.v1.BackgroundComposerService/GetBackgroundComposerUserSettings".equals(path);
+    }
+
+    public static final String GET_USER_RUNTIME_SETTINGS_RPC = "/aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings";
+    public static final String UPDATE_USER_RUNTIME_SETTINGS_RPC = "/aiserver.v1.GrokBotService/UpdateGrokBotUserRuntimeSettings";
+    private static final String USER_RUNTIME_SETTINGS_JSON = "{\"settings\":{\"hasSeenOnboarding\":true}}";
+
+    /**
+     * Local response for user runtime settings RPCs once paired. Reporting hasSeenOnboarding=true
+     * matches Desktop and Web, preventing 1.27.0 FirstRunFlow from trapping 0-bot paired Hosts on
+     * onboarding where createAgentFromTemplate is unsupported.
+     */
+    public static String localUserRuntimeSettingsResponse(String path) {
+        if (GET_USER_RUNTIME_SETTINGS_RPC.equals(path) || UPDATE_USER_RUNTIME_SETTINGS_RPC.equals(path)) {
+            return USER_RUNTIME_SETTINGS_JSON;
+        }
+        return null;
+    }
+
+    /** Optional voice helper RPCs that only need a local stub response when paired to a Host. */
+    public static String localVoiceStubResponse(String path) {
+        if ("/aiserver.v1.GrokBotService/ReportGrokBotClientPresence".equals(path)
+                || "/aiserver.v1.GrokBotService/SetGrokBotAgentVoice".equals(path)
+                || RECORD_VOICE_CALL_RPC.equals(path)) {
+            return "{}";
+        }
+        return null;
+    }
+
+    /** Attaches the saved per-Bot voice/speed preference to a /local/voice/session request body. */
+    public static void attachVoicePreference(Context context, JSONObject payload) {
+        if (context == null || payload == null) return;
+        String agentId = payload.optString("agentId", "").trim();
+        JSONObject pref = Storage.getVoicePreferenceObject(context, agentId);
+        if (pref != null) {
+            try {
+                payload.put("voice", pref);
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static boolean isTelemetryPath(String path) {

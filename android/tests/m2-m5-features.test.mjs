@@ -239,7 +239,7 @@ test('M3-Pipeline: strips legacy v1 META-INF, keeps resources.arsc uncompressed,
     });
 
     assert.equal(report.actualPackageName, 'ai.x.grok.bot');
-    assert.equal(report.actualVersionName, '1.27.0');
+    assert.equal(report.actualVersionName, '1.31.0');
     assert.equal(report.mode, 'rn-official-apk-patch');
     assert.equal(report.bundlePatched, false);
     assert.equal(report.bundlePatchMode, 'companion-runtime-fallback');
@@ -2698,6 +2698,28 @@ public class VerifyR3Harness {
         check(resolveViewM.invoke(null, reactAct, agentNotifTitle) == null, "NotificationsToggle with subtitle must NOT hijack");
         check(findAtPointM.invoke(null, reactAct, agentProfileGroup, 200f, 470f) == null, "NotificationsToggle point hit with subtitle must stay in RN");
 
+        // Bot Profile single-row "通知" + HostView switch card with caption outside card + Bot Profile rows must NOT hijack to PushSettingsActivity
+        FakeViewGroup botProfileScreen = new FakeViewGroup();
+        botProfileScreen.leftPx = 0; botProfileScreen.topPx = 0; botProfileScreen.wPx = 1080; botProfileScreen.hPx = 2400; botProfileScreen.res = res;
+        FakeTextView bpRoutines = new FakeTextView();
+        bpRoutines.leftPx = 92; bpRoutines.topPx = 1100; bpRoutines.wPx = 400; bpRoutines.hPx = 58; bpRoutines.text = "定时任务";
+        FakeViewGroup bpNotifCard = new FakeViewGroup();
+        bpNotifCard.leftPx = 42; bpNotifCard.topPx = 1800; bpNotifCard.wPx = 996; bpNotifCard.hPx = 160; bpNotifCard.res = res;
+        FakeTextView bpNotifTitle = new FakeTextView();
+        bpNotifTitle.leftPx = 92; bpNotifTitle.topPx = 1850; bpNotifTitle.wPx = 400; bpNotifTitle.hPx = 58; bpNotifTitle.text = "通知";
+        expo.modules.ui.HostView bpNotifSw = new expo.modules.ui.HostView();
+        bpNotifSw.leftPx = 852; bpNotifSw.topPx = 1815; bpNotifSw.wPx = 137; bpNotifSw.hPx = 126; bpNotifSw.desc = "通知";
+        bpNotifCard.addMockChild(bpNotifTitle);
+        bpNotifCard.addMockChild(bpNotifSw);
+        FakeTextView bpCaption = new FakeTextView();
+        bpCaption.leftPx = 92; bpCaption.topPx = 1980; bpCaption.wPx = 700; bpCaption.hPx = 44; bpCaption.text = "Bot完成任务或等你处理时通知你";
+        botProfileScreen.addMockChild(bpRoutines);
+        botProfileScreen.addMockChild(bpNotifCard);
+        botProfileScreen.addMockChild(bpCaption);
+        check(resolveViewM.invoke(null, reactAct, bpNotifTitle) == null, "Bot Profile 通知 row must NOT hijack to PushSettingsActivity");
+        check(findAtPointM.invoke(null, reactAct, botProfileScreen, 200f, 1870f) == null, "Bot Profile 通知 text tap must stay in RN");
+        check(findAtPointM.invoke(null, reactAct, botProfileScreen, 920f, 1870f) == null, "Bot Profile 通知 switch tap must stay in RN");
+
         // 7) "Usage, 12%" + SVG multi-node (<= 32 nodes) -> UsageActivity
         FakeViewGroup usageCard = new FakeViewGroup();
         usageCard.leftPx = 0; usageCard.topPx = 200; usageCard.wPx = 680; usageCard.hPx = 120; usageCard.clickable = true; usageCard.res = res;
@@ -2936,7 +2958,7 @@ function resolveTrackAXapkPath() {
 const TRACK_A_XAPK_PATH = resolveTrackAXapkPath();
 
 test(
-  'Track A-HBC: verifies patched LoadTrue/LoadFalse stubs, stampSender, and tail-patched BackendClient.call/callPublic 22 RPCs',
+  'Track A-HBC: verifies patched LoadTrue/LoadFalse stubs, stampSender, and tail-patched BackendClient.call/callPublic RPCs',
   {
     skip: !TRACK_A_XAPK_PATH &&
       'Official grok-bot-1.26.0.xapk not found; set ROKBOT_ANDROID_TEST_XAPK or place in inputs/android/',
@@ -2948,7 +2970,7 @@ test(
   const realMeta = loadGatewayTemplateMetadata(path.join(NATIVE_ROOT, 'recipes/gateway-template.json'));
   assert.equal(realMeta.bodyOffset, 38303476);
   assert.equal(realMeta.bodyCapacity, 24600);
-  assert.equal(realMeta.bodyLengthOffset, 38330520);
+  assert.equal(realMeta.bodyLengthOffset, 38331220);
 
   const tplJsonRaw = fs.readFileSync(path.join(NATIVE_ROOT, 'recipes/gateway-template.json'));
   const tplJsonGbp = loadBytepatchRecipe(path.join(NATIVE_ROOT, 'recipes/gateway-template.json.gbp.gz'));
@@ -3027,21 +3049,25 @@ test(
   const bodyEnd = realMeta.bodyOffset + realMeta.bodyCapacity;
   assert.equal(bodyEnd, 0x248d70c);
   const expectedSids = [
-    8322, 6128, 8287, 6420, 8309, 8313, 96076, 8314, 87633, 96042, 95969, 89137, 67947, 95958,
-    95997, 95976, 80996, 90079, 77443, 95986, 95956, 6442, 75196, 96013, 96069,
+    8322, 6128, 8287, 6420, 8309, 8313, 96076, 8314, 75726, 74153,
+    87633, 96042, 95969, 89137, 67947, 95958, 95997, 95976, 80996, 90079,
+    77443, 95986, 95956, 6442, 75196, 96013, 96069, 76198, 94417, 94421,
+    96080, 8320, 81517, 96028, 96001, 96078, 96054, 96059, 95992, 90654,
+    78818, 95978, 95990, 95981, 83949, 90471, 95948, 95946, 95947, 8292,
   ];
+  const expectedSlashedSids = [2326, 2333];
   for (const fid of [26618, 26620]) {
     const fn = readFnHeader(pairedRes.buffer, fid);
     assert.equal(fn.overflow, true, `fn[${fid}] must use LargeFuncHeader`);
     assert.ok(fn.bcOff >= bodyEnd, `fn[${fid}] bytecode must sit >= 0x248d70c`);
     if (fid === 26618) assert.ok(fn.lo >= bodyEnd, 'LFH[26618] must sit >= 0x248d70c');
     else assert.equal(fn.lo, 0x2253f38);
-    assert.equal(fn.bcSz, 395);
+    assert.equal(fn.bcSz, 746);
     assert.equal(fn.readCache, 2);
     const code = pairedRes.buffer.subarray(fn.bcOff, fn.bcOff + fn.bcSz);
     let pos = 3; // after LoadParam r0, 1
     const seenSids = [];
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < expectedSids.length; i++) {
       const op = code[pos];
       if (op === 144) {
         seenSids.push(code.readUInt16LE(pos + 2));
@@ -3052,10 +3078,25 @@ test(
         pos += 6;
       }
       assert.equal(code[pos], 212, `fn[${fid}] RPC check #${i} must use JStrictEqualLong (212)`);
-      assert.equal(pos + code.readInt32LE(pos + 1), 344, `fn[${fid}] JStrictEqualLong must jump to bypass@344`);
+      assert.equal(pos + code.readInt32LE(pos + 1), 695, `fn[${fid}] JStrictEqualLong must jump to bypass@695`);
       pos += 7;
     }
     assert.deepEqual(seenSids, expectedSids);
+    // "/" (sid 13486) + r0, then slashed RPC SID checks
+    assert.equal(code[pos], 144);
+    assert.equal(code.readUInt16LE(pos + 2), 13486);
+    assert.deepEqual([...code.subarray(pos + 4, pos + 8)], [30, 2, 2, 0]); // Add r2, r2, r0
+    pos += 8;
+    const seenSlashed = [];
+    for (let i = 0; i < expectedSlashedSids.length; i++) {
+      assert.equal(code[pos], 144);
+      seenSlashed.push(code.readUInt16LE(pos + 2));
+      pos += 4;
+      assert.equal(code[pos], 212, `fn[${fid}] slashed RPC check #${i} must use JStrictEqualLong (212)`);
+      assert.equal(pos + code.readInt32LE(pos + 1), 695, `fn[${fid}] slashed JStrictEqualLong must jump to bypass@695`);
+      pos += 7;
+    }
+    assert.deepEqual(seenSlashed, expectedSlashedSids);
     assert.equal(code[code.length - 1], 0x00);
     assert.equal(code[code.length - 2], 0x76); // Ret r0 at end of 51B bypass
   }

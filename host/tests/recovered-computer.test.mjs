@@ -42,6 +42,68 @@ export function createRecoveredModule(deps) {
 }
 `;
 
+const SCREENSHOT_MODULE_SOURCE = `
+export function createRecoveredModule() {
+  const makeTool = () => ({
+    async render(_ctx, output) {
+      return { content: [
+        { type: 'text', text: output.text },
+        ...(output.data ? [{ type: 'image', data: output.data, mimeType: 'image/webp' }] : []),
+      ], isError: output.isError ?? false };
+    },
+  });
+  return { createComputerTool: makeTool, createScreenshotTool: makeTool };
+}
+`;
+
+async function installScreenshotFixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'rokbot-screenshot-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(join(directory, 'computer-tool.mjs'), SCREENSHOT_MODULE_SOURCE);
+  const { bindings } = await installRecoveredComputer({
+    computerRecoveryPlan: { modules: [{
+      name: 'computer-tool.mjs', exports: ['createComputerTool', 'createScreenshotTool'],
+      dependencies: [], recoveredDependencies: [], originalDependencies: [],
+    }] },
+    getComputerRecoveryBindings: () => ({ ToolCall: AgentToolCall }),
+    installRecoveredComputer: installed => installed,
+  }, directory);
+  return bindings;
+}
+
+const HOST_PATH = 'file:///data/runtime/host-data/agents/test/assets/generated-1.webp';
+const OFF_BOX_TEXT = `Screenshot saved to ${HOST_PATH}; attach this file:// path with SendToUser.\nIt is stored off your box; open it with Read.\nCursor is at (12, 34).`;
+const WEBP = 'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAUAmJaQAA3AA/v89WAAAAA==';
+
+test('off-box screenshots keep their inline image and SendToUser path, with no instruction to use Read', async t => {
+  const bindings = await installScreenshotFixture(t);
+  for (const createTool of [bindings.createScreenshotTool, bindings.createComputerTool]) {
+    const result = await createTool().render({}, { text: OFF_BOX_TEXT, data: WEBP });
+    assert.deepEqual(result.content[1], { type: 'image', mimeType: 'image/webp', data: WEBP });
+    const { text } = result.content[0];
+    assert.ok(text.includes(HOST_PATH) && text.includes('SendToUser'));
+    assert.match(text, /image is included inline/i);
+    assert.doesNotMatch(text, /open it with Read/i);
+    assert.match(text, /Cursor is at \(12, 34\)/);
+  }
+});
+
+test('off-box screenshot guidance reports when no pixels were returned without changing errors or box-local behavior', async t => {
+  const { createScreenshotTool } = await installScreenshotFixture(t);
+  const tool = createScreenshotTool();
+  const result = await tool.render({}, { text: OFF_BOX_TEXT });
+  assert.equal(result.content.length, 1);
+  assert.match(result.content[0].text, /No inline screenshot image was returned/);
+  assert.doesNotMatch(result.content[0].text, /open it with Read/i);
+  assert.ok(result.content[0].text.includes(HOST_PATH));
+
+  const error = await tool.render({}, { text: OFF_BOX_TEXT, isError: true });
+  assert.equal(error.isError, true);
+  assert.equal(error.content[0].text, OFF_BOX_TEXT);
+  const text = 'Screenshot saved to file:///tmp/screenshot.webp.';
+  assert.equal((await tool.render({}, { text, data: WEBP })).content[0].text, text);
+});
+
 test('installRecoveredComputer loads unshadowed runner bindings from adjacent sand-eval-library-reliable.cjs while keeping host-owned bindings', async t => {
   const root = await mkdtemp(join(tmpdir(), 'rokbot-rec-comp-disk-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -151,4 +213,41 @@ test('installRecoveredComputer falls back to engine ToolCall when sand-eval-libr
   const serialized = installed.createScreenshotTool().serializeError(new Error('x'));
   assert.equal(serialized instanceof AgentToolCall, true);
   assert.equal(serialized.tool?.case, 'computerUseToolCall');
+});
+
+test('installRecoveredComputer propagates applyEnvironment through nested SharedDesktop/Seat wrapper layers', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rokbot-rec-comp-nested-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const applied = [];
+  class InnerRemoteBox {
+    async applyEnvironmentToLiveForkWindows(_ctx, update) {
+      applied.push(['forks', update.env]);
+    }
+  }
+  class SeatRouterWrapper {
+    constructor(inner) { this.inner = inner; }
+  }
+  class SharedDesktopWrapper {
+    constructor(inner) { this.inner = inner; }
+    async applyEnvironment(_ctx, update) {
+      applied.push(['primary', update.env]);
+    }
+  }
+  const bindings = {
+    LoopbackSandBox: InnerRemoteBox,
+    SharedDesktopSandBox: SharedDesktopWrapper,
+    ToolCall: AgentToolCall,
+  };
+  await installRecoveredComputer({
+    directBundle: true,
+    computerRecoveryPlan: { directBundle: true, modules: [] },
+    getComputerRecoveryBindings: () => bindings,
+    installRecoveredComputer: next => next,
+  }, dir);
+  const shared = new SharedDesktopWrapper(new SeatRouterWrapper(new InnerRemoteBox()));
+  await shared.applyEnvironment({}, { env: { FOO: 'bar' } });
+  assert.deepEqual(applied, [
+    ['primary', { FOO: 'bar' }],
+    ['forks', { FOO: 'bar' }],
+  ]);
 });

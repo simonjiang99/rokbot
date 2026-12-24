@@ -39,7 +39,7 @@ function normalizeReload(reload) {
   if (!reload || typeof reload !== 'object') return reload;
   return {
     ...reload,
-    error: reload.error ?? reload.message ?? '',
+    error: reload.error ?? (reload.status === 'error' ? reload.message : '') ?? '',
   };
 }
 
@@ -59,7 +59,7 @@ function normalizeModelResponse(data) {
 }
 
 // Only the known report parameters, as strings of bounded length.
-const USAGE_REPORT_KEYS = ['range', 'from', 'to', 'model', 'provider', 'profile', 'kind', 'agent', 'status', 'offset', 'limit'];
+const USAGE_REPORT_KEYS = ['range', 'from', 'to', 'model', 'provider', 'profile', 'kind', 'agent', 'user', 'status', 'scope', 'offset', 'limit'];
 function usageReportQuery(timeZone, report) {
   const query = new URLSearchParams({ timeZone });
   for (const key of USAGE_REPORT_KEYS) {
@@ -70,7 +70,7 @@ function usageReportQuery(timeZone, report) {
   return query.toString();
 }
 
-export function createModelBridge({ getGateway, getConnected, text = rokText } = {}) {
+export function createModelBridge({ getGateway, getConnected, text = rokText, onLocalStatus = null } = {}) {
   const disconnectedResult = () => ({
     ok: false,
     status: 503,
@@ -104,7 +104,11 @@ export function createModelBridge({ getGateway, getConnected, text = rokText } =
       if (!gw) return disconnectedResult();
       try {
         const data = await gw.request('/local/status', undefined, AbortSignal.timeout(15000), 'GET');
-        return { ok: true, ...(data && typeof data === 'object' ? data : {}) };
+        const out = { ok: true, ...(data && typeof data === 'object' ? data : {}) };
+        if (typeof onLocalStatus === 'function') {
+          try { onLocalStatus(out); } catch {}
+        }
+        return out;
       } catch (error) {
         return failureResult(error);
       }
@@ -181,6 +185,18 @@ export function createModelBridge({ getGateway, getConnected, text = rokText } =
           latencyMs: typeof data?.latencyMs === 'number' ? data.latencyMs : elapsed,
           reply: data?.reply ?? data?.message ?? '',
         };
+      } catch (error) {
+        return failureResult(error);
+      }
+    },
+
+    async forceReloadModel(payload = {}) {
+      const gw = activeGateway();
+      if (!gw) return disconnectedResult();
+      try {
+        const headers = extractAdminHeaders(payload);
+        const data = await gw.request('/local/model/reload/force', {}, AbortSignal.timeout(15000), 'POST', headers);
+        return normalizeModelResponse(data);
       } catch (error) {
         return failureResult(error);
       }

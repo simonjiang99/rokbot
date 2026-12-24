@@ -152,8 +152,8 @@ Bot 做有风险的操作前，原版会问官方分类服务。这里改用你�
 - **Windows**：`windows/patchers/desktop/patch.mjs` 默认用 1.1.0 安装包，`--version 0.71.2` 改用回退版本，`--source` 可指定安装包、`app-64.7z` 或已安装目录（按大小和 SHA-256 识别版本）。从 NSIS 安装包取出 `app-64.7z`，用 Windows 自带的 `tar.exe`（Windows 10 用 7-Zip）解包，核对 `app.asar` 并回放 recipe；`--verify-only` 到此为止。生成时换入共用主进程，重打 ASAR，输出便携目录、便携 ZIP、安装包和 `*.patch.json`。改过的 `Grok Bot.exe` 不再带官方签名。
 - **Windows 运行时**：关窗后留在托盘；通知用带 AppUserModelID 的开始菜单快捷方式；本机命令用 PowerShell 并打开 UTF-8 输出（从 Git Bash 启动会改变 `cmd /c` 参数，请从开始菜单启动）；委派用本机 `codex.exe`，结束时 `taskkill /T`。Windows 没有 Mac 的鼠标键盘组件。
 - **1.1.0 接口**：preload 按 `desktop-mount`、`main`、`spotlight` 三条边声明方法，`local-services.mjs` 按边注册处理器；全局搜索由 `gateway.mjs` 转为 Host 的 `searchAgents` / `searchMedia`；听写把 16 kHz PCM 攒成 WAV 交给 Host 的 `/local/audio/transcriptions`。
-- **recipe**：1.1.0 的 recipe 由 `windows/tools/desktop-recipes/build.mjs` 生成。`spec.mjs` 的每处修改以原文件里只出现一次的文本为锚点，追加的本项目代码在 `extensions/`；`--check` 从官方安装包重新生成并逐字节比较。0.71.2 的 recipe 由 `windows/tools/port-desktop-recipes.mjs` 从同版本的 Mac recipe 对齐生成，供 Windows 回退使用。`mac/clients/desktop/*-settings-extension.js` 是 0.71.2 recipe 加进设置页的代码的源码。
-- **安装器**：`windows/installer/` 用 Go 标准库把 `stub.exe`、便携 ZIP 和 32 字节尾部拼成按用户安装包，目标安装目录 `%LOCALAPPDATA%\Programs\RokBot Local`，支持 `/S`、`/D=目录`。重建 stub：在 `windows/installer/` 运行 `go build -trimpath -ldflags="-H=windowsgui -s -w" -o ../dist/installer/rokbot-setup-stub.exe .`；重建 Tailcat：`python host/network/build-tailcat.py --target windows-amd64 --output windows/dist/network`。
+- **recipe**：1.1.0 的 recipe 由 `windows/tools/desktop-recipes/build.mjs` 生成。`spec.mjs` 的每处修改以原文件里只出现一次的文本为锚点，追加的本项目代码在 `extensions/`；**客户端实际应用的是提交进仓库的 `*/patchers/desktop/recipes/*.gbp.gz`，不是 `spec.mjs`**：改完 `spec.mjs` 必须按四端重跑 `build.mjs`（`--target mac|windows|linux-x64|linux-arm64`，不带 `--check`），否则补丁打出来还是旧代码。生成时要用仓库 CI 的 Node 22（其 zlib 1.3.x）；用 Node 24（zlib 1.2.x）重压会让 recipe 字节全变。也正因如此，`spec.mjs` 里注入的代码只能引用同一语句之前的变量，否则会被后面的同名 `let` 遮蔽（见 issue #243）。`--check` 从官方安装包重新生成并逐字节比较。0.71.2 的 recipe 由 `windows/tools/port-desktop-recipes.mjs` 从同版本的 Mac recipe 对齐生成，供 Windows 回退使用。`mac/clients/desktop/*-settings-extension.js` 是 0.71.2 recipe 加进设置页的代码的源码。
+- **安装器**：`windows/installer/` 用 Go 标准库把 `stub.exe`、便携 ZIP 和 32 字节尾部拼成按用户安装包，目标安装目录 `%LOCALAPPDATA%\Programs\RokBot`，支持 `/S`、`/D=目录`。重建 stub：在 `windows/installer/` 运行 `go build -trimpath -ldflags="-H=windowsgui -s -w" -o ../dist/installer/rokbot-setup-stub.exe .`；重建 Tailcat：`python host/network/build-tailcat.py --target windows-amd64 --output windows/dist/network`。
 
 <a id="desktop-protocol"></a>
 **共享协议**：
@@ -187,6 +187,7 @@ RokBot 彻底舍弃了旧版「WebView 套壳 Windows 前端」的做法，改�
 **Host 端**（`host/server/web-client.mjs`）：
 
 - **安装**：按清单核对路径、大小和摘要，限制文件数和大小，解到旁边的目录后整体换入，任何一步失败都不动原包。
+- **缓存**：补丁器在 Vite 原文件名下改写文件，同名资源在下一个界面包里可能是另外的内容。Host 因此把页面里的资源链接改成 `renderer/assets-<版本号>/`（按全部资源的内容算出），只有这条路径可长期缓存（`immutable`）。换包后保留上一份资源不同的界面包，打开在前的页面仍能加载自己的分块；再换一次时删除。
 - **登录**：`/web/login` 是 Host 自己的页面（`public/web-login.*`）。`/web/api/pair` 用配对码创建 `platform: web` 的设备，令牌放进 `rokbot_web` Cookie（HttpOnly、SameSite=Strict，https 下加 Secure）。界面文件只提供给已登录的浏览器。
 - **设备接口**：带 Cookie 的请求还必须带 `x-rokbot-web: 1` 且 Origin 同源。其他网站发这个头要经 CORS 预检，Host 从不放行，这是 SameSite 之外的第二道防线。`web` 设备没有桌面执行权限；撤销设备时一并吊销电脑画面票据、推送登记和已打开的连接。
 - **电脑画面**：iframe 直接加载 Host 的 `/vnc/desktop/`、`/vnc/fork/`；Host 在 noVNC 页面插入取自界面包的桥接脚本（`vnc-bridge.js`）。
@@ -302,7 +303,7 @@ node --expose-internals windows/tools/inspect-desktop-preload.mjs <preload.cjs> 
 1. Windows 与网页版：把当前版本的输入和 recipe 移到 `windows/patchers/desktop/<版本>/` 作为回退，更新 `windows/patchers/desktop/supported.json`，按新原文件调整 `spec.mjs` 的锚点后运行 `build.mjs`。网页版另外验证浏览器桥接和 `web/patchers/renderer-patches.mjs`，再更新 `web/patchers/supported.json`（旧版本移进 `fallback`）。
 2. 检查 preload 的接口变化、Bot 目录和资料库、表格、弹窗与输入法，并确认错版输入会被拒绝。
 3. 在真实客户端上验证配对、吊销、Bot 列表与历史、两轮对话、取消、附件上传并读回、重连不重复、重启后历史仍在。
-4. 官方通道的观测记录在 `ci/official-snapshot.json`。更新它之后可运行 `node ci/homepage-versions.mjs --write`（如启用版本标记）；这不改变补丁接受的版本。
+4. 官方通道的观测记录在 `ci/official-snapshot.json`（实测依据见 [`ci/official-snapshot.md`](../ci/official-snapshot.md)，`node --test ci/official-snapshot.test.mjs` 核对它与各 pin 一致）。更新它之后可运行 `node ci/homepage-versions.mjs --write`（如启用版本标记）；这不改变补丁接受的版本。
 
 发布打包与校验规范见 `ci/release-packages.py`、`ci/verify-release.py`，品牌重命名边界与上游固定常量清单见 [REBRAND_COMPAT.md](REBRAND_COMPAT.md)。
 

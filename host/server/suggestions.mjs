@@ -51,6 +51,10 @@ const COMPLETION_MIN_CHARS = 2;
 const COMPLETION_MAX_INPUT_CHARS = 2_000;
 const COMPLETION_PROMPT_CHARS = 600;
 const MAX_COMPLETION_CHARS = 80;
+export const REPLY_SUGGESTIONS_RPC_PATH = '/aiserver.v1.GrokBotService/SuggestGrokBotReplies';
+export const REPLY_SUGGESTIONS_OUTCOME_SUGGESTED = 'GROK_BOT_REPLY_SUGGESTIONS_OUTCOME_SUGGESTED';
+export const REPLY_SUGGESTIONS_OUTCOME_UNAVAILABLE = 'GROK_BOT_REPLY_SUGGESTIONS_OUTCOME_UNAVAILABLE';
+
 // Quotes the next message replies to (the composer's reply pills): context, never the user's words.
 const MAX_QUOTES = 3;
 const MAX_QUOTE_CHARS = 500;
@@ -187,6 +191,9 @@ function sanitizeStoredState(raw) {
 
 export class SuggestionsSettings {
   constructor(directory) {
+    this.directory = directory;
+    this.userSettings = new Map();
+    this.userLoads = new Map();
     this.store = new JsonStore(join(directory, 'suggestions-settings.json'), {
       version: 1,
       enabled: true,
@@ -197,6 +204,44 @@ export class SuggestionsSettings {
       quickPhrases: [],
       updatedAt: null,
     });
+  }
+
+  async forUser(userId = 'default') {
+    check(typeof userId === 'string' && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(userId), 400, '用户 ID 无效');
+    if (userId === 'default') return this;
+    let instance = this.userSettings.get(userId);
+    if (!instance) {
+      instance = new SuggestionsSettings(join(this.directory, 'tenants', userId));
+      this.userSettings.set(userId, instance);
+    }
+    if (!instance.store.value) {
+      let pending = this.userLoads.get(userId);
+      if (!pending) {
+        pending = instance.load().finally(() => this.userLoads.delete(userId));
+        this.userLoads.set(userId, pending);
+      }
+      await pending;
+    }
+    return instance;
+  }
+
+  async removeUser(userId) {
+    check(typeof userId === 'string' && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(userId), 400, '用户 ID 无效');
+    if (userId === 'default') return;
+    const pending = this.userLoads.get(userId);
+    if (pending) await pending.catch(() => {});
+    const instance = this.userSettings.get(userId);
+    if (instance) {
+      await instance.store.tail.catch(() => {});
+      this.userSettings.delete(userId);
+    }
+  }
+
+  async flush() {
+    await Promise.all([
+      this.store.tail,
+      ...[...this.userSettings.values()].map(item => item.store.tail),
+    ]);
   }
 
   async load() {
@@ -457,6 +502,46 @@ export function parseSuggestionResponse(rawText) {
     if (result.length >= MAX_MODEL_ITEMS) break;
   }
   return result;
+}
+
+function parseReplySuggestionObjects(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return [];
+  let text = rawText.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fenced) text = fenced[1].trim();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const start = text.indexOf('[');
+    const end = text.lastIndexOf(']');
+    if (start >= 0 && end > start) {
+      try { parsed = JSON.parse(text.slice(start, end + 1)); } catch { parsed = null; }
+    }
+  }
+  if (Array.isArray(parsed) && parsed.some(x => x && typeof x === 'object')) {
+    const out = [];
+    const seen = new Set();
+    for (const item of parsed) {
+      if (typeof item === 'string') {
+        const clean = item.replace(/\s+/g, ' ').trim();
+        if (clean.length >= 2 && clean.length <= MAX_ITEM_CHARS && !isAssistantOfferPhrase(clean) && !seen.has(clean.toLowerCase())) {
+          seen.add(clean.toLowerCase());
+          out.push({ label: clean, prompt: clean });
+        }
+      } else if (item && typeof item === 'object') {
+        const prompt = String(item.prompt ?? item.label ?? '').replace(/\s+/g, ' ').trim();
+        const label = String(item.label ?? prompt).replace(/\s+/g, ' ').trim();
+        if (prompt.length >= 2 && prompt.length <= MAX_ITEM_CHARS && label.length >= 1 && !isAssistantOfferPhrase(prompt) && !seen.has(prompt.toLowerCase())) {
+          seen.add(prompt.toLowerCase());
+          out.push({ label: label.slice(0, 48), prompt });
+        }
+      }
+      if (out.length >= MAX_SUGGESTIONS) break;
+    }
+    if (out.length > 0) return out;
+  }
+  return parseSuggestionResponse(rawText).slice(0, MAX_SUGGESTIONS).map(t => ({ label: t, prompt: t }));
 }
 
 function clipMiddle(text, max) {
@@ -840,7 +925,7 @@ export class SuggestionsService {
    * Starts generating in the background (entering a chat, a Bot's new reply) so the next
    * request is answered from the cache. Concurrent prefetches of one Bot share one run.
    */
-  prefetch({ agentId = '', locale = '' } = {}) {
+  prefetch({ agentId = '', locale = '', userId = null } = {}) {
     if (!agentId || !AGENT_ID_RE.test(agentId)) return false;
     const cfg = this.settings?.current?.() ?? { enabled: true, aiEnabled: true };
     if (!cfg.enabled || !cfg.aiEnabled) return false;
@@ -849,7 +934,7 @@ export class SuggestionsService {
     // generate once. Nothing is generated while the turn runs.
     const run = async () => {
       for (let attempt = 0; ; attempt++) {
-        const result = await this.generate({ agentId, locale, foreground: false });
+        const result = await this.generate({ agentId, locale, foreground: false, userId });
         if (result?.source !== 'busy' || attempt >= this.maxBusyRetries) return result;
         await new Promise(resolve => { const timer = setTimeout(resolve, this.busyRetryMs); timer.unref?.(); });
       }
@@ -891,9 +976,10 @@ export class SuggestionsService {
     }
   }
 
-  async generate({ agentId = '', lastEntryId = '', locale = '', recentMessages, quotes: rawQuotes, force = false, foreground = true } = {}) {
+  async generate({ agentId = '', lastEntryId = '', locale = '', recentMessages, quotes: rawQuotes, force = false, foreground = true, settings: settingsOverride = null, userId = null } = {}) {
     const quotes = normalizeQuotes(rawQuotes);
-    const cfg = this.settings?.current?.() ?? { enabled: true, aiEnabled: true, quickPhrases: [] };
+    const activeSettings = settingsOverride ?? this.settings;
+    const cfg = activeSettings?.current?.() ?? { enabled: true, aiEnabled: true, quickPhrases: [] };
     const initialLang = detectSuggestionLanguage(locale, []);
     const learning = cfg.learningEnabled !== false;
     const localCompletion = cfg.localCompletionEnabled !== false;
@@ -991,7 +1077,7 @@ export class SuggestionsService {
       recentUserTexts,
       quotes,
     };
-    const task = this.#generateFromModel(route, history, lang, cacheKey, agentId, context);
+    const task = this.#generateFromModel(route, history, lang, cacheKey, agentId, { ...context, userId });
     this.inFlight.set(cacheKey, task);
     try {
       const outcome = await task;
@@ -1001,9 +1087,92 @@ export class SuggestionsService {
     }
   }
 
+  /**
+   * Message long-press quick reply suggestions (GrokBotService/SuggestGrokBotReplies).
+   * Reuses the configured low-latency suggestions model and respects per-user suggestion settings.
+   */
+  async suggestForMessage({ subject, context = [], locale = '', settings: settingsOverride = null, signal, userId = null, agentId = '' } = {}) {
+    const unavailable = () => ({ outcome: REPLY_SUGGESTIONS_OUTCOME_UNAVAILABLE, suggestions: [] });
+    const cfg = (settingsOverride ?? this.settings)?.current?.() ?? { enabled: true, aiEnabled: true };
+    if (!cfg.enabled || !cfg.aiEnabled) return unavailable();
+
+    const subjectText = typeof subject?.text === 'string' ? subject.text.replace(/\s+/g, ' ').trim().slice(0, MAX_MESSAGE_CHARS) : '';
+    const history = [];
+    if (Array.isArray(context)) {
+      for (const item of context.slice(-MAX_CONTEXT_MESSAGES)) {
+        const text = typeof item?.text === 'string' ? item.text.replace(/\s+/g, ' ').trim().slice(0, MAX_MESSAGE_CHARS) : '';
+        if (!text) continue;
+        const rawRole = String(item?.role ?? '');
+        const role = rawRole === 'GROK_BOT_REPLY_CONTEXT_ROLE_USER' || rawRole === 'user' ? 'user' : 'assistant';
+        history.push({ role, text });
+      }
+    }
+    if (subjectText) {
+      const subjectRole = String(subject?.kind ?? '').toLowerCase().includes('user') ? 'user' : 'assistant';
+      const last = history.at(-1);
+      if (!last || last.text !== subjectText) history.push({ role: subjectRole, text: subjectText });
+    }
+    if (history.length === 0) return unavailable();
+
+    const route = await this.#resolveRoute();
+    if (!route) return unavailable();
+
+    const lang = detectSuggestionLanguage(locale, history);
+    const sig = createHash('sha256').update(JSON.stringify({ subjectText, history, lang, m: route.model })).digest('hex').slice(0, 24);
+    const cacheKey = `msg-reply:${sig}:${route.profileId}:${route.effort}`;
+    const hit = this.#getCached(cacheKey, agentId || '');
+    if (hit && hit.aiSuggestions.length > 0) {
+      return {
+        outcome: REPLY_SUGGESTIONS_OUTCOME_SUGGESTED,
+        suggestions: hit.aiSuggestions.slice(0, MAX_SUGGESTIONS).map(text => ({ label: text, prompt: text })),
+      };
+    }
+
+    const isZh = lang === 'zh';
+    const systemPrompt = isZh
+      ? '用户长按了对话中的一条消息，请为他生成 2 到 3 个最合适点击发送的“快捷回复建议”。' +
+        '要求：1) 紧密围绕被长按的消息（Subject）和最近上下文，具体有用；' +
+        '2) 每条都是用户对 Bot 说的话（口吻自然简短，不超过 18 个汉字，避免空泛词如“继续”“好的谢谢”）；' +
+        '3) 只输出 JSON 数组，例如 [{"label":"短标签","prompt":"完整回复文本"}] 或字符串数组；不要输出解释或 Markdown。'
+      : 'The user long-pressed a message in a chat and wants 2 to 3 quick reply suggestions to send next. ' +
+        'Rules: 1) Base suggestions concretely on the targeted Subject message and recent context; ' +
+        '2) Write from the USER speaking to the assistant (concise, natural, <= 8 words, no generic filler like "Continue" or "Thanks"); ' +
+        '3) Output ONLY a JSON array of strings or {"label","prompt"} objects, with no explanation or Markdown.';
+
+    const lines = history.slice(0, -1).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`);
+    const userPrompt = isZh
+      ? `${lines.length ? `上下文：\n${lines.join('\n')}\n\n` : ''}被长按的消息：\n${subjectText || history.at(-1).text}`
+      : `${lines.length ? `Context:\n${lines.join('\n')}\n\n` : ''}Target message:\n${subjectText || history.at(-1).text}`;
+
+    try {
+      const output = await this.#streamText(route, [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ], {
+        timeoutMs: this.timeoutMs,
+        maxTokens: SUGGESTION_MAX_TOKENS,
+        kind: 'suggestions',
+        label: 'reply-suggestions',
+        signal,
+        agentId: agentId || undefined,
+        userId,
+      });
+
+      const items = parseReplySuggestionObjects(output);
+      if (items.length === 0) return unavailable();
+      this.#setCached(cacheKey, { aiSuggestions: items.map(x => x.prompt), source: 'model', lang }, agentId || '');
+      return {
+        outcome: REPLY_SUGGESTIONS_OUTCOME_SUGGESTED,
+        suggestions: items.slice(0, MAX_SUGGESTIONS),
+      };
+    } catch {
+      return unavailable();
+    }
+  }
+
   /** Client feedback (a tapped suggestion, a dismissed strip). */
-  async feedback({ agentId = '', action = '', text = '', shown = [] } = {}) {
-    const cfg = this.settings?.current?.() ?? {};
+  async feedback({ agentId = '', action = '', text = '', shown = [], settings: settingsOverride = null } = {}) {
+    const cfg = (settingsOverride ?? this.settings)?.current?.() ?? {};
     if (!agentId || !AGENT_ID_RE.test(agentId) || cfg.learningEnabled === false) return { recorded: false };
     if (!['tap', 'dismiss'].includes(action)) return { recorded: false };
     const clean = list => (Array.isArray(list) ? list : [])
@@ -1022,9 +1191,45 @@ export class SuggestionsService {
     return { cleared: true, ...this.habits.summary() };
   }
 
-  habitsSummary() {
-    const cfg = this.settings?.current?.() ?? {};
-    return { learningEnabled: cfg.learningEnabled !== false, ...this.habits.summary() };
+  async removeAgents(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+    if (!doomed.size) return 0;
+    for (const id of doomed) {
+      const timer = this.prefetchTimers.get(id);
+      if (timer) clearTimeout(timer);
+      this.prefetchTimers.delete(id);
+      for (const key of this.cache.keys()) {
+        if (key.startsWith(`${id}|`)) this.cache.delete(key);
+      }
+      for (const key of this.completionCache.keys()) {
+        if (key.startsWith(`${id}|`)) this.completionCache.delete(key);
+      }
+    }
+    const habitsRemoved = (await this.habits.removeAgents?.([...doomed]).catch(() => 0)) ?? 0;
+    let persistedRemoved = 0;
+    if (this.persisted?.value) {
+      persistedRemoved = await this.persisted.mutate(state => {
+        let count = 0;
+        for (const id of doomed) {
+          if (state.agents && Object.hasOwn(state.agents, id)) {
+            delete state.agents[id];
+            count++;
+          }
+        }
+        return count;
+      }).catch(() => 0);
+    }
+    return habitsRemoved + persistedRemoved;
+  }
+
+  habitsSummary({ settings: settingsOverride = null, agentFilter = null } = {}) {
+    const cfg = (settingsOverride ?? this.settings)?.current?.() ?? {};
+    const summary = this.habits.summary();
+    if (!agentFilter || !Array.isArray(summary.agents)) {
+      return { learningEnabled: cfg.learningEnabled !== false, ...summary };
+    }
+    const agents = summary.agents.filter(item => agentFilter(item.agentId));
+    return { learningEnabled: cfg.learningEnabled !== false, ...summary, agents, agentCount: agents.length };
   }
 
   async #resolveRoute() {
@@ -1044,7 +1249,7 @@ export class SuggestionsService {
   }
 
   /** Streams one short model answer; aborts after timeoutMs or when `signal` aborts. */
-  async #streamText(route, messages, { timeoutMs, maxTokens, kind, label, signal, agentId }) {
+  async #streamText(route, messages, { timeoutMs, maxTokens, kind, label, signal, agentId, userId }) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error(`${label} request timed out`)), timeoutMs);
     timer.unref?.();
@@ -1063,7 +1268,7 @@ export class SuggestionsService {
         },
         onUsage: async usage => {
           if (!this.usageDirectory) return;
-          await recordUsage(this.usageDirectory, { ...usage, kind, ...(agentId ? { agentId } : {}) }).catch(() => {});
+          await recordUsage(this.usageDirectory, { ...usage, kind, ...(agentId ? { agentId } : {}), ...(userId ? { userId } : {}) }).catch(() => {});
         },
       });
       const stream = session
@@ -1088,7 +1293,7 @@ export class SuggestionsService {
   async #generateFromModel(route, history, lang, cacheKey, agentId, context = {}) {
     try {
       const output = await this.#streamText(route, buildSuggestionMessages(history, lang, context), {
-        timeoutMs: this.timeoutMs, maxTokens: SUGGESTION_MAX_TOKENS, kind: 'suggestions', label: 'composer-suggestions', agentId,
+        timeoutMs: this.timeoutMs, maxTokens: SUGGESTION_MAX_TOKENS, kind: 'suggestions', label: 'composer-suggestions', agentId, userId: context.userId,
       });
       const parsed = parseSuggestionResponse(output);
       if (parsed.length === 0) {
@@ -1138,8 +1343,8 @@ export class SuggestionsService {
    * or the chat has no history. Failures are silent ({ completion: '' }) and never cached.
    * `signal` cancels the model call (the client went away or sent a newer request).
    */
-  async complete({ agentId = '', lastEntryId = '', locale = '', text = '', recentMessages, signal } = {}) {
-    const cfg = this.settings?.current?.() ?? { completionEnabled: true };
+  async complete({ agentId = '', lastEntryId = '', locale = '', text = '', recentMessages, signal, settings: settingsOverride = null, userId = null } = {}) {
+    const cfg = (settingsOverride ?? this.settings)?.current?.() ?? { completionEnabled: true };
     const draft = typeof text === 'string' ? text.slice(-COMPLETION_MAX_INPUT_CHARS) : '';
     const result = (completion, source, extra = {}) => ({
       enabled: cfg.completionEnabled !== false,
@@ -1178,6 +1383,7 @@ export class SuggestionsService {
           label: 'composer-completion',
           signal,
           agentId,
+          userId,
         });
         const parsed = voiceSafeCompletion(draft, parseCompletionResponse(output, draft));
         const completion = parsed && completionFitsDraft(draft, parsed) ? parsed : '';

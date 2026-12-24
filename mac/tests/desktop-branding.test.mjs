@@ -175,7 +175,7 @@ test('brand-assets applies Info.plist, wires RokBot icons into app.asar & bundle
 
 test('desktop branding constants, profile isolation, i18n alias, and deep links follow RokBot contracts', () => {
   assert.equal(APP_USER_MODEL_ID, 'dev.rokbot.local');
-  assert.equal(SHORTCUT_NAME, 'RokBot Local.lnk');
+  assert.equal(SHORTCUT_NAME, 'RokBot.lnk');
 
   const appDataDir = path.join(os.tmpdir(), 'app-data-fixture');
   assert.deepEqual(resolveDesktopProfile({ env: {}, appDataDir }), {
@@ -253,4 +253,5 @@ test('desktop defaults theme to follow system and pairing window supports light 
   const connectCss = await readFile(path.join(macRoot, 'clients/desktop/connect.css'), 'utf8');
   assert.match(connectCss, /color-scheme:\s*light dark/);
   assert.match(connectCss, /@media\s*\(prefers-color-scheme:\s*light\)/);
+  assert.match(connectCss, /overflow-y:\s*auto/);
 });

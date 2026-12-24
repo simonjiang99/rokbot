@@ -20,6 +20,9 @@ public final class R8OkHttpInterceptor implements oj.v {
     private static final int MAX_VOICE_REQ_BYTES = 16384;
     private static final long MAX_APP_INTENT_BYTES = 4L * 1024L * 1024L;
     private static final long MAX_SHARING_BYTES = 8192L;
+    private static final long MAX_WEBHOOK_CREDENTIAL_BYTES = 8192L;
+    /** Account avatar: a PNG the client rendered (data URL, ~4/3 of the bytes) for user-profile.json. */
+    private static final long MAX_PROFILE_PHOTO_BYTES = 3L * 1024L * 1024L;
 
     private final Context mContext;
 
@@ -77,15 +80,38 @@ public final class R8OkHttpInterceptor implements oj.v {
                     && GatewayEndpointRouter.getAppIntentMethod(path) != null;
             boolean isDashboard = "POST".equals(httpMethod)
                     && GatewayEndpointRouter.getDashboardMethod(path) != null;
+            boolean isWebhookCredential = "POST".equals(httpMethod)
+                    && GatewayEndpointRouter.isWebhookCredentialAliasPath(path);
+            boolean isUserProfile = GatewayEndpointRouter.rewriteUserProfilePath(path) != null;
+            String voiceHarnessJson = "POST".equals(httpMethod)
+                    ? GatewayEndpointRouter.localVoiceHarnessResponseJson(path)
+                    : null;
+            boolean isVoiceRecord = "POST".equals(httpMethod)
+                    && GatewayEndpointRouter.isVoiceCallRecordRpc(path);
 
             String token = Storage.getToken(mContext);
-            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard) && (token == null || token.isEmpty())) {
+            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential || voiceHarnessJson != null || isVoiceRecord) && (token == null || token.isEmpty())) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
             // Auto-review switch preference reads: a paired Host has no team or cloud-agent settings.
             if ("POST".equals(httpMethod) && GatewayEndpointRouter.isLocalPreferenceRpc(path)
                     && token != null && !token.isEmpty()) {
                 return jsonOkResponse(request, "{}");
+            }
+            String runtimeSettingsStub = ("POST".equals(httpMethod) && token != null && !token.isEmpty())
+                    ? GatewayEndpointRouter.localUserRuntimeSettingsResponse(path)
+                    : null;
+            if (runtimeSettingsStub != null) {
+                return jsonOkResponse(request, runtimeSettingsStub);
+            }
+            if (voiceHarnessJson != null) {
+                return jsonOkResponse(request, voiceHarnessJson);
+            }
+            String voiceStub = ("POST".equals(httpMethod) && token != null && !token.isEmpty())
+                    ? GatewayEndpointRouter.localVoiceStubResponse(path)
+                    : null;
+            if (voiceStub != null) {
+                return jsonOkResponse(request, voiceStub);
             }
 
             String gatewayUrl;
@@ -96,7 +122,8 @@ public final class R8OkHttpInterceptor implements oj.v {
             }
 
             if (gatewayUrl != null && !gatewayUrl.isEmpty()) {
-                String rewrittenPath = GatewayEndpointRouter.rewriteRpcPath(path);
+                String rewrittenPath = GatewayEndpointRouter.rewriteUserProfilePath(path);
+                if (rewrittenPath == null) rewrittenPath = GatewayEndpointRouter.rewriteRpcPath(path);
                 String query = extractRawQuery(url != null ? url.toString() : null);
                 String base = gatewayUrl.endsWith("/")
                         ? gatewayUrl.substring(0, gatewayUrl.length() - 1)
@@ -117,6 +144,7 @@ public final class R8OkHttpInterceptor implements oj.v {
                     try {
                         normalized.put("agentId", agentId);
                         normalized.put("audioProcessing", GatewayEndpointRouter.resolveAudioProcessingMode());
+                        GatewayEndpointRouter.attachVoicePreference(mContext, normalized);
                     } catch (Throwable ignored) {}
                     newReq.g("POST", createJsonRequestBody(normalized.toString()));
                     newReq.e("Content-Type", "application/json");
@@ -172,6 +200,39 @@ public final class R8OkHttpInterceptor implements oj.v {
                     if (input == null) input = new JSONObject();
                     newReq.g("POST", createJsonRequestBody(input.toString()));
                     newReq.e("Content-Type", "application/json");
+                } else if (isWebhookCredential) {
+                    byte[] credBody = GatewayEndpointRouter.normalizeWebhookCredentialBody(
+                            readRequestBodyBytes(request.a(), MAX_WEBHOOK_CREDENTIAL_BYTES));
+                    if (credBody == null) {
+                        return jsonErrorResponse(request, 400, "Invalid webhook credential request");
+                    }
+                    newReq.g("POST", createJsonRequestBody(new String(credBody, StandardCharsets.UTF_8)));
+                    newReq.e("Content-Type", "application/json");
+                } else if (isUserProfile) {
+                    if (GatewayEndpointRouter.USER_PROFILE_RPC.equals(path)) {
+                        // Reading the profile: no request body, the Host's JSON comes back.
+                        newReq.g("GET", null);
+                        newReq.e("Content-Type", "application/json");
+                    } else {
+                        // Done on the avatar page: the selfie the panel just rendered, or "" to clear it.
+                        byte[] photoBody = GatewayEndpointRouter.userProfilePhotoBody(
+                                readRequestBodyBytes(request.a(), MAX_PROFILE_PHOTO_BYTES));
+                        if (photoBody == null) {
+                            return jsonErrorResponse(request, 400, Localize.t(mContext, "头像需要图片数据，或留空清除头像。", "The avatar needs image data, or an empty value to clear it."));
+                        }
+                        newReq.g("POST", createJsonRequestBody(new String(photoBody, StandardCharsets.UTF_8)));
+                        newReq.e("Content-Type", "application/json");
+                    }
+                } else if (isVoiceRecord) {
+                    byte[] raw = observedRaw != null ? observedRaw : readRequestBodyBytes(request.a(), MAX_APP_INTENT_BYTES);
+                    if (raw == null && request.a() != null) {
+                        return jsonErrorResponse(request, 413, "Voice record payload too large");
+                    }
+                    if (GatewayEndpointRouter.GET_VOICE_CALL_RPC.equals(path)) {
+                        raw = GatewayEndpointRouter.normalizeGetVoiceCallBody(raw);
+                    }
+                    newReq.g("POST", createJsonRequestBody(raw != null ? new String(raw, StandardCharsets.UTF_8) : "{}"));
+                    newReq.e("Content-Type", "application/json");
                 } else if (observedRaw != null && request.a() != null) {
                     oj.D origBody = request.a();
                     oj.x mt = origBody.b() != null
@@ -221,6 +282,7 @@ public final class R8OkHttpInterceptor implements oj.v {
                         return jsonErrorResponse(request, 502, Localize.t(mContext, "无法连接语音服务。", "Could not connect to the voice service."));
                     }
                     GatewayEndpointRouter.rewriteVoiceCredentialUrls(mContext, cred);
+                    VoiceCallOverlay.onVoiceCallMinted(mContext, GatewayEndpointRouter.getLastAgentId());
                     return resp.x0()
                             .j("Content-Type", "application/json")
                             .b(oj.F.a.d(cred.toString().getBytes(StandardCharsets.UTF_8), oj.x.e.c("application/json")))
@@ -228,7 +290,7 @@ public final class R8OkHttpInterceptor implements oj.v {
                 }
                 return resp;
             }
-            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard) {
+            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential || isVoiceRecord) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
         }
@@ -246,6 +308,21 @@ public final class R8OkHttpInterceptor implements oj.v {
                 boolean modified = false;
                 if (rewrittenTailcatUrl != null) {
                     directReq.l(rewrittenTailcatUrl);
+                    modified = true;
+                }
+                if ("POST".equals(httpMethod) && GatewayEndpointRouter.isWebhookCredentialAliasPath(path)) {
+                    byte[] credBody = GatewayEndpointRouter.normalizeWebhookCredentialBody(
+                            readRequestBodyBytes(request.a(), MAX_WEBHOOK_CREDENTIAL_BYTES));
+                    if (credBody == null) {
+                        return jsonErrorResponse(request, 400, "Invalid webhook credential request");
+                    }
+                    String baseTargetUrl = rewrittenTailcatUrl != null ? rewrittenTailcatUrl : fullUrl;
+                    String rewrittenWebhookUrl = GatewayEndpointRouter.rewriteWebhookCredentialUrl(baseTargetUrl);
+                    if (rewrittenWebhookUrl != null) {
+                        directReq.l(rewrittenWebhookUrl);
+                    }
+                    directReq.g("POST", createJsonRequestBody(new String(credBody, StandardCharsets.UTF_8)));
+                    directReq.e("Content-Type", "application/json");
                     modified = true;
                 }
                 String auth = request.h("Authorization");

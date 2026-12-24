@@ -16,18 +16,43 @@
     // Any change of the dialog (a section opened by React, our own group list) is re-synced; our
     // own mutations are skipped and queued self-records are drained so sync() cannot loop on itself.
     let syncing = false;
+    let modalScrimOpen = false;
+    const syncModalScrim = () => {
+      const nextModal = Boolean(
+        document.querySelector('[data-component="base-dialog-backdrop"]:not([data-closed]), .sand-settings-dialog'),
+      );
+      if (nextModal === modalScrimOpen) return;
+      modalScrimOpen = nextModal;
+      ipcRenderer.send?.('rokbot-local:modal-scrim', nextModal);
+    };
     const isOwnMutation = m => {
       const target = m.target;
       if (!target) return false;
       if (target === document.documentElement && m.type === 'attributes' && m.attributeName === 'class') return true;
       return typeof target.closest === 'function'
-        && Boolean(target.closest('.rokbot-settings-nav-host') || target.closest('[data-rokbot-settings-pane]'));
+        && Boolean(target.closest('.rokbot-settings-nav-host')
+          || target.closest('[data-rokbot-settings-pane]')
+          || target.closest('[data-rokbot-proactive-page]')
+          || target.closest('[data-rokbot-proactive-nav]')
+          || target.closest('[data-rokbot-about-settings]')
+          || target.closest('[data-rokbot-about-page]')
+          || target.closest('[data-rokbot-about-nav]')
+          || target.closest('[data-rokbot-plugins-page]')
+          || target.closest('[data-rokbot-plugins-nav]')
+          || target.closest('[data-rokbot-plugin-settings]')
+          || target.closest('[data-rokbot-coding-entry]')
+          || target.closest('[data-rokbot-coding-card]')
+          || target.closest('[data-rokbot-suggestions-page]')
+          || target.closest('[data-rokbot-suggestions-nav]'));
     };
     let observer = null;
     const runSync = () => {
       if (syncing) return;
       syncing = true;
-      try { settingsNav.sync(); } finally {
+      try {
+        settingsNav.sync();
+        syncModalScrim();
+      } finally {
         observer?.takeRecords?.();
         syncing = false;
       }
@@ -36,7 +61,7 @@
       if (mutations.every(isOwnMutation)) return;
       runSync();
     });
-    observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current', 'data-active', 'class'] });
+    observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current', 'data-active', 'class', 'data-closed'] });
     runSync();
 
     // The official renderer can switch language without a reload.
