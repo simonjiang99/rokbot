@@ -50,7 +50,8 @@ export const ADMIN_UI_CORE_JS = `
     { key: 'memory', zh: '记忆提取', en: 'Memory extraction' },
     { key: 'autoReview', zh: '自动审核', en: 'Auto review' },
     { key: 'subagent', zh: '子 Agent 执行', en: 'Subagent execution' },
-    { key: 'automation', zh: '定时任务', en: 'Automations' }
+    { key: 'automation', zh: '定时任务', en: 'Automations' },
+    { key: 'voiceCall', zh: '语音通话', en: 'Voice call' }
   ];
 
   var BOT_STYLES = [
@@ -480,8 +481,26 @@ export const ADMIN_UI_CORE_JS = `
     return { page: page, tab: tab, token: query.token || '', query: query };
   }
 
+  var NAV_ALIASES = {
+    network: ['devices', ''],
+    plugins: ['connectors', 'plugins'],
+    skills: ['connectors', 'skills'],
+    automations: ['tasks', 'automations'],
+    box: ['execution', 'mode'],
+    sandbox: ['execution', 'mode'],
+    migrate: ['diagnostics', 'migrate'],
+    migration: ['diagnostics', 'migrate'],
+    settings: ['diagnostics', 'settings'],
+    invites: ['users', 'invites']
+  };
+
   function navigate(page, tab, opts) {
     opts = opts || {};
+    var resolvedAlias = NAV_ALIASES[page];
+    if (resolvedAlias) {
+      page = resolvedAlias[0];
+      if (!tab && resolvedAlias[1]) tab = resolvedAlias[1];
+    }
     var targetPage = page === 'setup' ? 'setup' : (VALID_PAGES.indexOf(page) !== -1 ? page : 'overview');
     if (targetPage === 'setup') {
       state.setupWizardActive = true;
@@ -2405,7 +2424,7 @@ export const ADMIN_UI_CORE_JS = `
       '<button type="button" class="btn btn-ghost btn-sm" id="updModalCloseBtn">' + esc(t('关闭', 'Close')) + '</button>' +
       '</div>';
 
-    openModal(t('系统更新与更新日志', 'System Updates & Changelog'), hostCard + boxCard + webCard + footerHtml, function () {
+    openModal(t('系统更新与更新日志', 'System Updates & Changelog'), hostCard + boxCard + webCard + footerHtml, function (closeModal) {
       var closeBtn = document.getElementById('updModalCloseBtn');
       if (closeBtn) closeBtn.onclick = closeModal;
       var refAllBtn = document.getElementById('updModalRefreshAllBtn');

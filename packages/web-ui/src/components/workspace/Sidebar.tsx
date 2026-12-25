@@ -165,6 +165,38 @@ const RichPreviewText: React.FC<{ text: string }> = ({ text }) => {
   );
 };
 
+const TASK_COUNTER_SUMMARY_RE =
+  /^\d+\s*\/\s*\d+\s+tasks?\s+done(?:\s*\(\d+\s+for\s+review\))?$/i;
+const GENERIC_PROGRESS_SUMMARY_RE =
+  /^(?:working|idle|waiting|running|blocked|\d+\s+background\s+workers?\s+running)$/i;
+
+export function formatRunningSidebarProgress(
+  agent: Pick<AgentSummary, 'activeProgress' | 'isComposingMessage' | 'lastMessagePreview'>,
+  lang: import('@/lib/i18n').Lang,
+): string {
+  const progress = agent.activeProgress as { summary?: string; title?: string } | null | undefined;
+  const rawCandidate = (progress?.title || progress?.summary || '').trim();
+  const meaningful =
+    rawCandidate &&
+    !TASK_COUNTER_SUMMARY_RE.test(rawCandidate) &&
+    !GENERIC_PROGRESS_SUMMARY_RE.test(rawCandidate)
+      ? rawCandidate
+      : '';
+  if (meaningful) {
+    return /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(meaningful)
+      ? resolveToolActivityLabel(meaningful, lang) || meaningful
+      : meaningful;
+  }
+  if (agent.isComposingMessage) {
+    return bi('正在输入回复…', 'Replying…', lang);
+  }
+  const preview = (agent.lastMessagePreview ?? '').trim();
+  if (preview) {
+    return /(?:…|\.\.\.)$/.test(preview) ? preview : `${preview}…`;
+  }
+  return bi('正在处理…', 'Working…', lang);
+}
+
 function renderPreviewText(
   agent: AgentSummary,
   groupKey: RosterGroupKey,
@@ -188,15 +220,7 @@ function renderPreviewText(
       body = agent.lastMessagePreview || bi('等待你的回复', 'Waiting for your reply', lang);
     }
   } else if (groupKey === 'running') {
-    const progress = agent.activeProgress as { summary?: string; title?: string } | null | undefined;
-    const rawProgress = (progress?.summary || progress?.title || '').trim();
-    const formattedProgress =
-      rawProgress && /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(rawProgress)
-        ? resolveToolActivityLabel(rawProgress, lang) || rawProgress
-        : rawProgress;
-    body =
-      formattedProgress ||
-      (agent.lastMessagePreview ? `${agent.lastMessagePreview}…` : bi('正在处理…', 'Working…', lang));
+    body = formatRunningSidebarProgress(agent, lang);
   } else if (agent.lastEntry) {
     if (agent.lastEntry.kind === 'text') {
       body = agent.lastEntry.text;
@@ -1122,8 +1146,8 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
       >
         <div
           className={`w-full flex flex-col items-center gap-2 pb-2 shrink-0 ${
-            framelessMac ? 'rok-titlebar-drag pt-[44px]' : 'pt-3'
-          }`}
+            getDesktopBridge() ? 'rok-titlebar-drag' : ''
+          } ${framelessMac ? 'pt-[44px]' : 'pt-3'}`}
         >
           <button
             type="button"
@@ -1248,8 +1272,8 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
       {/* Clean single-row 44px toolbar (shares macOS traffic-light row via pl-[78px]) */}
       <div
         className={`h-11 pr-3 flex items-center justify-between gap-1 shrink-0 relative ${
-          framelessMac ? 'rok-titlebar-drag pl-[78px]' : 'pl-3'
-        }`}
+          getDesktopBridge() ? 'rok-titlebar-drag' : ''
+        } ${framelessMac ? 'pl-[78px]' : 'pl-3'}`}
       >
         <div className="flex items-center gap-1">
           {trays.length > 0 && (
@@ -1282,7 +1306,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
               {outboxOpen && (
                 <div
                   data-testid="sidebar-outbox-popover"
-                  className="rok-pop-glass rok-popover-spring absolute left-0 top-9 w-72 rounded-[16px] p-2.5 z-50 bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] shadow-[var(--rok-shadow-popover)] space-y-2"
+                  className="rok-titlebar-no-drag rok-pop-glass rok-popover-spring absolute left-0 top-9 w-72 rounded-[16px] p-2.5 z-50 bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] shadow-[var(--rok-shadow-popover)] space-y-2"
                 >
                   <div className="flex items-center justify-between gap-2 px-1">
                     <span className="text-[11.5px] font-semibold text-[var(--rok-text-primary)]">
@@ -1454,7 +1478,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
             <div
               data-testid="sidebar-new-dropdown"
               style={{ '--rok-pop-origin': '100% 0%' } as React.CSSProperties}
-              className="rok-spring-pop origin-top-right absolute right-0 top-10 w-48 bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-[16px] shadow-[var(--rok-shadow-popover)] py-1.5 z-40 text-[13.5px]"
+              className="rok-titlebar-no-drag rok-spring-pop origin-top-right absolute right-0 top-10 w-48 bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-[16px] shadow-[var(--rok-shadow-popover)] py-1.5 z-40 text-[13.5px]"
             >
               <button
                 type="button"

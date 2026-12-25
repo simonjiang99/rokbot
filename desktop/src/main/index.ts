@@ -734,6 +734,10 @@ async function main(): Promise<void> {
     clientVersion: app.getVersion(),
     getTailcatBaseUrl: () => tailcat.getLocalBaseUrl(),
     getTailcatStatus: () => tailcat.getStatus(),
+    getLocalAgyProxy: () => {
+      const st = agyRemoteServiceRef?.getStatus();
+      return st ? { proxyUrl: st.proxyUrl, machineId: clientDeviceId, hubOnline: st.hubOnline } : null;
+    },
     requiredEventChannels: [
       'agents',
       'agent-upserted',
@@ -2728,12 +2732,18 @@ async function main(): Promise<void> {
   mainWindow.on('move', scheduleBoundsSave);
   attachWindowNavigationAndState(mainWindow);
 
+  let windowInactiveAtMs = 0;
   const clearActiveChatNotificationsOnShowOrFocus = () => {
     if (blurIdleTimer) {
       clearTimeout(blurIdleTimer);
       blurIdleTimer = null;
     }
+    const inactiveMs = windowInactiveAtMs > 0 ? Date.now() - windowInactiveAtMs : 0;
+    windowInactiveAtMs = 0;
     hostBridge.setForeground(true);
+    if (inactiveMs >= 5 * 60_000 || (inactiveMs >= 30_000 && !hostBridge.isEventsStreamHealthy(20_000))) {
+      void tailcat.ensureHealthyOnWake().catch(() => undefined);
+    }
     notificationDecider.setWindowFocused(true);
     if (currentViewingAgentId) {
       const tracked = trackedTrayAgents.get(currentViewingAgentId);
@@ -2758,6 +2768,9 @@ async function main(): Promise<void> {
   mainWindow.on('show', clearActiveChatNotificationsOnShowOrFocus);
 
   const handleWindowInactive = (startIdleTimer: boolean) => {
+    if (windowInactiveAtMs === 0) {
+      windowInactiveAtMs = Date.now();
+    }
     hostBridge.setForeground(false);
     notificationDecider.setWindowFocused(false);
     mainWindow?.webContents.send(IPC.WINDOW_FOCUS_CHANGED, false);
@@ -2895,6 +2908,7 @@ async function main(): Promise<void> {
   const handlePowerWake = () => {
     broadcastToAllRenderers(IPC.POWER_RESUME);
     hostBridge.restartStreams();
+    void tailcat.ensureHealthyOnWake().catch(() => undefined);
     void credentialStore.getActiveAccount().then((acc) => {
       if (acc) {
         cuaRelay.reconnect();

@@ -8,6 +8,7 @@ import type { AgentKernel } from '../kernel/kernel.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError, resolveAllowedCorsOrigin } from '../util/http.js';
+import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
 import { readSpeechConfig, readVoiceConfig, synthesizeSpeechFromConfig, transcribeAudio } from './external-services.js';
 
@@ -305,21 +306,26 @@ export async function synthesizeSpeechAudio(opts: {
     const timeoutSig = AbortSignal.timeout(12000);
     const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
     try {
-      const resp = await fetchFn(ttsUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        ttsUrl,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: 'tts-1',
+            input: inputText,
+            voice: resolvedVoice,
+            speed: resolvedSpeed,
+            response_format: 'mp3',
+          }),
+          signal,
         },
-        body: JSON.stringify({
-          model: 'tts-1',
-          input: inputText,
-          voice: resolvedVoice,
-          speed: resolvedSpeed,
-          response_format: 'mp3',
-        }),
-        signal,
-      });
+        { delaysMs: [350], signal },
+      );
       if (resp.ok) {
         const buf = Buffer.from(await resp.arrayBuffer());
         const rawCt = (resp.headers.get('content-type') ?? '').toLowerCase();
@@ -409,6 +415,7 @@ interface ActiveAgentCall {
   startedAt: number;
   ws: WebSocket;
   voice: NormalizedVoicePreference;
+  onTransferred?: (toAgentId: string) => void;
 }
 
 export function normalizeVoicePreference(
@@ -667,6 +674,7 @@ export class VoiceGateway {
     if (active && active.callId === params.callId) {
       this.activeCallsByAgent.delete(params.fromAgentId);
       active.agentId = params.toAgentId;
+      active.onTransferred?.(params.toAgentId);
       this.activeCallsByAgent.set(params.toAgentId, active);
       for (const dev of this.activeCallsByDevice.values()) {
         if (dev.callId === params.callId) dev.agentId = params.toAgentId;
@@ -1354,7 +1362,17 @@ export class VoiceGateway {
   private onConnected(ws: WebSocket, session: PendingVoiceSession, deviceKey: string, _proto: string): void {
     const callId = session.callId || `vcall-${uuid().slice(0, 12)}`;
     const startedAt = Date.now();
-    const activeCall: ActiveAgentCall = { callId, agentId: session.agentId, userId: session.userId, startedAt, ws, voice: session.voice };
+    const activeCall: ActiveAgentCall = {
+      callId,
+      agentId: session.agentId,
+      userId: session.userId,
+      startedAt,
+      ws,
+      voice: session.voice,
+      onTransferred: (nextId) => {
+        session.agentId = nextId;
+      },
+    };
     this.activeCallsByDevice.set(deviceKey, { callId, agentId: session.agentId, startedAt, ws });
     this.activeCallsByAgent.set(session.agentId, activeCall);
 
@@ -1444,11 +1462,21 @@ export class VoiceGateway {
     };
 
     const enqueueTurn = (itemId: string, userText: string, userPcm: Buffer | null) => {
-      turnQueue = turnQueue.then(() =>
-        this.processVoiceTurn(session, activeCall, sendEvent, itemId, userText, userPcm, callTurns, (next) => {
-          activeResponse = next;
-        }),
-      );
+      turnQueue = turnQueue
+        .then(() =>
+          this.processVoiceTurn(session, activeCall, sendEvent, itemId, userText, userPcm, callTurns, (next) => {
+            activeResponse = next;
+          }),
+        )
+        .catch((err) => {
+          sendEvent('error', {
+            error: {
+              type: 'server_error',
+              code: 'voice_turn_failed',
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        });
     };
 
     ws.on('message', (data, isBinary) => {
@@ -1638,6 +1666,12 @@ export class VoiceGateway {
           sendEvent('error', { error: { type: 'invalid_request_error', code: 'missing_target', message: 'toAgentId required' } });
           return;
         }
+        const targetAgent = this.db.getAgentRecord(toAgentId);
+        const caller = this.db.getUserById(session.userId);
+        if (!targetAgent || (caller?.role !== 'admin' && targetAgent.ownerUserId !== session.userId)) {
+          sendEvent('error', { error: { type: 'invalid_request_error', code: 'forbidden_target', message: 'access denied to target agent' } });
+          return;
+        }
         const transferred = this.transferActiveCall({
           callId,
           userId: session.userId,
@@ -1686,6 +1720,59 @@ export class VoiceGateway {
       }
       void this.kernel;
     });
+  }
+
+  transferCallForAgent(params: {
+    fromAgentId: string;
+    userId: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    reason?: string;
+  }): {
+    ok: boolean;
+    error?: string;
+    callId?: string;
+    fromAgentId?: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    handoffGreeting?: string;
+  } {
+    const active = this.activeCallsByAgent.get(params.fromAgentId);
+    if (!active) {
+      return { ok: false, error: 'No active voice call for this bot' };
+    }
+    const candidates = this.db
+      .listAgentRecordsForUser(params.userId, 'member')
+      .filter((a) => !a.isGroup);
+    const idNeedle = typeof params.toAgentId === 'string' ? params.toAgentId.trim() : '';
+    const nameNeedle = typeof params.toAgentName === 'string' ? params.toAgentName.trim().toLowerCase() : '';
+    const target = idNeedle
+      ? candidates.find((a) => a.id === idNeedle)
+      : nameNeedle
+        ? candidates.find((a) => a.name.toLowerCase() === nameNeedle)
+        : undefined;
+    if (!target) {
+      return { ok: false, error: `Target bot not found: ${idNeedle || params.toAgentName || '(empty)'}` };
+    }
+    if (target.id === params.fromAgentId) {
+      return { ok: false, error: 'Cannot transfer a voice call to the same bot' };
+    }
+    const out = this.transferActiveCall({
+      callId: active.callId,
+      userId: params.userId,
+      fromAgentId: params.fromAgentId,
+      toAgentId: target.id,
+      toAgentName: target.name,
+      reason: params.reason,
+    });
+    return {
+      ok: true,
+      callId: active.callId,
+      fromAgentId: params.fromAgentId,
+      toAgentId: target.id,
+      toAgentName: target.name,
+      handoffGreeting: out.handoffGreeting,
+    };
   }
 
   private extractVoiceText(msg: Record<string, unknown>): string {
@@ -1821,11 +1908,28 @@ export class VoiceGateway {
     sendEvent('response.output_item.added', { item: { id: outItemId, role: 'assistant' } });
 
     let pendingBuf = '';
+    let streamedReplySoFar = '';
+    let turnRecorded = false;
     let chunkIndex = 0;
     let emittedAnyAudioChunk = false;
     let emitChain: Promise<void> = Promise.resolve();
     const mp3CacheChunks: Buffer[] = [];
     const pcmCacheChunks: Buffer[] = [];
+
+    const recordInterruptedTurn = () => {
+      if (turnRecorded) return;
+      turnRecorded = true;
+      callTurns.push({ speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached });
+      const partial = streamedReplySoFar.trim();
+      if (partial) {
+        callTurns.push({
+          speaker: 'assistant',
+          text: `${partial} [interrupted]`,
+          timestampMs: now + 5,
+          hasCachedAudio: false,
+        });
+      }
+    };
 
     const enqueueSentenceTts = (rawSentence: string) => {
       if (respState.cancelled || respState.abortController.signal.aborted) return;
@@ -1884,6 +1988,7 @@ export class VoiceGateway {
 
     const feedTextDelta = (delta: string) => {
       if (!delta || respState.cancelled || respState.abortController.signal.aborted) return;
+      streamedReplySoFar += delta;
       sendEvent('response.audio_transcript.delta', { response_id: respId, item_id: outItemId, delta });
       pendingBuf += delta;
       const { ready, rest } = extractSpeakableSegments(pendingBuf, !emittedAnyAudioChunk);
@@ -1910,6 +2015,7 @@ export class VoiceGateway {
 
     if (respState.cancelled || respState.abortController.signal.aborted) {
       await emitChain.catch(() => {});
+      recordInterruptedTurn();
       return;
     }
 
@@ -1927,6 +2033,7 @@ export class VoiceGateway {
     await emitChain;
 
     if (respState.cancelled || respState.abortController.signal.aborted) {
+      recordInterruptedTurn();
       return;
     }
 
@@ -1953,10 +2060,13 @@ export class VoiceGateway {
       botTurnRecord.hasCachedAudio = this.cacheTurnWav(session.agentId, 'assistant', replyText, combinedWav);
     }
 
-    callTurns.push(
-      { speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached },
-      botTurnRecord,
-    );
+    if (!turnRecorded) {
+      turnRecorded = true;
+      callTurns.push(
+        { speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached },
+        botTurnRecord,
+      );
+    }
 
     const updated = this.db.updateAgentFields(session.agentId, {
       lastActivityAtMs: now + 5,

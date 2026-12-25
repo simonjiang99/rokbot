@@ -36,7 +36,8 @@ import {
   parseOpenRouterModelsPayload,
 } from './model-catalog.js';
 import type { MagpiePluginHost } from './magpie-plugin-host.js';
-import type { ModelOAuthManager } from './oauth-providers.js';
+import { OAuthTransientError, type ModelOAuthManager } from './oauth-providers.js';
+import { isTransientNetworkError } from '../util/fetch-retry.js';
 import { createCursorChatFetch, fetchCursorModels } from './providers/cursor-adapter.js';
 import { DemoLlmProvider } from './providers/demo.js';
 import { createProvider } from './providers/index.js';
@@ -68,6 +69,22 @@ export const MAX_OBSERVED_CEILINGS = 256;
 export const MAX_ROUTE_COOLDOWN_MS = 5 * 60 * 1000;
 const MAX_ADAPTATIONS = 256;
 const OBSERVED_CEILINGS_SCOPE = 'model_observed_ceilings';
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 export function maskApiKeyPreview(key?: string): string | undefined {
   if (!key || typeof key !== 'string') return undefined;
@@ -181,6 +198,7 @@ export class ModelRouter {
       fetchImpl?: FetchLike;
       oauthManager?: ModelOAuthManager;
       magpiePlugins?: MagpiePluginHost;
+      transientRetryDelaysMs?: number[];
     } = {},
   ) {
     this.oauthManager = opts.oauthManager;
@@ -1038,8 +1056,9 @@ export class ModelRouter {
     const parsed = parseContextLimitDetailsFromError(errorMessage);
     const observedLimit = parsed?.limit;
     if (!observedLimit || !Number.isSafeInteger(observedLimit) || observedLimit < 1_024) return null;
-    const apiFormat = cand.providerConfig?.apiFormat ?? cand.provider.apiFormat;
-    const baseUrl = cand.providerConfig?.baseUrl ?? '';
+    const activeCred = cand.providerConfig ? resolveActiveProviderCredentials(cand.providerConfig) : undefined;
+    const apiFormat = activeCred?.apiFormat ?? cand.providerConfig?.apiFormat ?? cand.provider.apiFormat;
+    const baseUrl = activeCred?.baseUrl ?? cand.providerConfig?.baseUrl ?? '';
     const key = candidateAdaptationKey(apiFormat, baseUrl, cand.model);
 
     let existing = this.observedCeilings.get(key);
@@ -1195,7 +1214,7 @@ export class ModelRouter {
         profile.summaryThresholdTokens ??
         provCfg.defaultSummaryThresholdTokens ??
         Math.round(baseCtx * 0.75);
-      const observed = this.getObservedContextCeiling(provCfg.apiFormat, provCfg.baseUrl, profile.model, now);
+      const observed = this.getObservedContextCeiling(activeCred.apiFormat, activeCred.baseUrl, profile.model, now);
       const effectiveCtx = observed ? Math.min(baseCtx, observed.contextWindowTokens) : baseCtx;
       const effectiveSummary = observed
         ? Math.min(baseSummary, observed.summaryThresholdTokens, Math.max(1, effectiveCtx - 1))
@@ -1300,6 +1319,9 @@ export class ModelRouter {
       const meta = await this.oauthManager.resolveAccessTokenWithMeta(provCfg.oauthAccountId, { forceRefresh }).catch((err) => {
         if (err instanceof ProviderError) throw err;
         const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof OAuthTransientError || isTransientNetworkError(err)) {
+          throw new ProviderError(`OAuth token refresh network error: ${msg}`, null, true, provCfg.id);
+        }
         throw new ProviderError(msg, 401, false, provCfg.id);
       });
       const oauthHeaders = this.buildOAuthHeaders(provCfg.oauthProviderId, meta.token, meta.chatgptAccountId);
@@ -1359,9 +1381,12 @@ export class ModelRouter {
       let emittedVisibleOutput = false;
       let strippedParams = false;
       let retriedOAuth = false;
+      let transientRetries = 0;
+      const retryDelays = this.opts.transientRetryDelaysMs ?? [350, 1000];
       let activeProvider: LlmProvider | null = null;
-      const adaptation = cand.providerConfig
-        ? this.getAdaptationState(cand.providerConfig.apiFormat, cand.providerConfig.baseUrl, cand.model)
+      const activeCred = cand.providerConfig ? resolveActiveProviderCredentials(cand.providerConfig) : undefined;
+      const adaptation = activeCred
+        ? this.getAdaptationState(activeCred.apiFormat, activeCred.baseUrl, cand.model)
         : undefined;
       attemptLoop: while (true) {
         try {
@@ -1376,14 +1401,32 @@ export class ModelRouter {
           const maxImagesLimit =
             cand.providerConfig?.modelMaxImagesPerRequest?.[cand.model] ??
             cand.providerConfig?.defaultMaxImagesPerRequest;
-          const effectiveMessages =
-            maxImagesLimit && maxImagesLimit > 0
-              ? req.messages.map((m) =>
-                  m.role === 'user' && m.images && m.images.length > maxImagesLimit
-                    ? { ...m, images: m.images.slice(-maxImagesLimit) }
-                    : m,
-                )
-              : req.messages;
+          const effectiveMessages = (() => {
+            if (!maxImagesLimit || maxImagesLimit <= 0) return req.messages;
+            let remaining = maxImagesLimit;
+            const out = req.messages.slice();
+            for (let mi = out.length - 1; mi >= 0; mi--) {
+              const m = out[mi]!;
+              if (m.role !== 'user' || !m.images || m.images.length === 0) continue;
+              if (remaining <= 0) {
+                const droppedNote = '[Earlier image omitted due to request image limit]';
+                out[mi] = {
+                  ...m,
+                  images: undefined,
+                  content: m.content ? `${m.content}\n${droppedNote}` : droppedNote,
+                };
+              } else if (m.images.length > remaining) {
+                out[mi] = { ...m, images: m.images.slice(-remaining) };
+                remaining = 0;
+              } else {
+                remaining -= m.images.length;
+              }
+            }
+            return out;
+          })();
+          // Buffer hidden pre-visible events (reasoning, signature, usage) until first text/tool-call/done
+          // so retries/fallbacks never leak duplicate reasoning or double-counted usage downstream.
+          const bufferedEvents: StreamEvent[] = [];
           for await (const event of activeProvider.stream({
             ...req,
             messages: effectiveMessages,
@@ -1397,12 +1440,32 @@ export class ModelRouter {
             promptCache: req.promptCache ?? true,
             statelessReasoning: req.statelessReasoning ?? true,
           })) {
-            // Hidden reasoning, its signature, and usage events do not escape to the user.
-            // Fallback remains safe until visible text or a tool call is emitted.
-            if (event.type === 'text' || event.type === 'tool-call') {
-              emittedVisibleOutput = true;
+            if (!emittedVisibleOutput) {
+              if (event.type === 'text' || event.type === 'tool-call') {
+                emittedVisibleOutput = true;
+                for (const prevEv of bufferedEvents) {
+                  yield { event: prevEv, candidate: cand };
+                }
+                bufferedEvents.length = 0;
+                yield { event, candidate: cand };
+              } else if (event.type === 'done') {
+                for (const prevEv of bufferedEvents) {
+                  yield { event: prevEv, candidate: cand };
+                }
+                bufferedEvents.length = 0;
+                yield { event, candidate: cand };
+              } else {
+                bufferedEvents.push(event);
+              }
+            } else {
+              yield { event, candidate: cand };
             }
-            yield { event, candidate: cand };
+          }
+          if (bufferedEvents.length > 0) {
+            for (const prevEv of bufferedEvents) {
+              yield { event: prevEv, candidate: cand };
+            }
+            bufferedEvents.length = 0;
           }
           this.providerCooldownUntil.delete(cand.providerId);
           this.routeCooldownUntil.delete(cand.profileId);
@@ -1464,6 +1527,33 @@ export class ModelRouter {
           ) {
             strippedParams = true;
             continue attemptLoop;
+          }
+
+          // Transient TLS / socket disconnect / stream reset or last-resort 5xx auto-retry before surfacing error
+          if (!emittedVisibleOutput && !req.signal?.aborted) {
+            const isTransientNetwork = err instanceof ProviderError && err.retryable && status === null;
+            const isTransientLastResort5xx =
+              err instanceof ProviderError &&
+              err.retryable &&
+              (status === 502 || status === 503 || status === 504 || status === 529) &&
+              i + 1 >= candidates.length;
+            const maxTransientRetries = isTransientNetwork
+              ? retryDelays.length
+              : isTransientLastResort5xx
+                ? Math.min(1, retryDelays.length)
+                : 0;
+            if (transientRetries < maxTransientRetries) {
+              const baseDelay = retryDelays[transientRetries] ?? 500;
+              const delayMs =
+                isTransientLastResort5xx && retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0
+                  ? Math.min(retryAfter, 2000)
+                  : baseDelay;
+              transientRetries += 1;
+              await sleepAbortable(delayMs, req.signal);
+              if (!req.signal?.aborted) {
+                continue attemptLoop;
+              }
+            }
           }
 
           const isQuotaErr = isQuotaExhaustedError({ status, code, message: errMsg });
@@ -1679,7 +1769,7 @@ export class ModelRouter {
             const refreshed = await this.oauthManager.resolveAccessToken(savedProvider.oauthAccountId, {
               forceRefresh: true,
             });
-            provider = buildTestProvider(refreshed);
+            provider = buildTestProvider(refreshed, await cursorFetchFor(refreshed));
             continue;
           }
           throw innerErr;

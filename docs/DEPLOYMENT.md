@@ -6,7 +6,7 @@ RokBot 将控制面（`@rokbot/host`）与执行面（`box`）解耦，支持 **
 
 | 部署模式 | `ROKBOT_BOX_MODE` | 架构组成 | 最低资源 | 推荐资源 | Shell / FS | GUI / 浏览器 / noVNC | 隔离级别 | 典型场景 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **容器 Box**（默认推荐） | `local` | Docker `host` + 隔离 `boxd` 桌面容器 | **2 vCPU / 4 GB RAM** / ~6–10 GB 磁盘 | **4 vCPU / 8 GB RAM** / 20 GB+ 磁盘 | 完整隔离 Linux Shell + 工作区 FS | 完整 Linux GUI + Chromium/Playwright CDP + noVNC + 最多 8 个 Fork 桌面 | 强隔离（独立容器） | 个人自托管、团队生产环境 |
+| **容器 Box**（默认推荐） | `local` | Docker `host` + 隔离 `boxd` 桌面容器 | **2 vCPU / 4 GB RAM** / ~6–10 GB 磁盘 | **4 vCPU / 8 GB RAM** / 20 GB+ 磁盘 | 完整隔离 Linux Shell + 工作区 FS | 完整 Linux GUI + Chromium（内置反爬伪装与 Cookie 持久化）+ Office 套件 + noVNC + 最多 8 个 Fork 桌面 | 强隔离（独立容器） | 个人自托管、团队生产环境 |
 | **宿主机模式** | `host` | 免 Docker，Host 直跑（`HostLocalBoxClient`），部署机即 Box | **1 vCPU / 512 MB–1 GB RAM** / ~300–500 MB 磁盘 | **2 vCPU / 2 GB+ RAM** | 直连宿主机工具链（Git / Node / Python / Xcode / GPU） | 可选：需图形会话并显式开启 `hostGuiEnabled`；noVNC 需外部 `hostVncUrl` | 进程级约束（无容器隔离） | Mac mini、闲置电脑、免 Docker 环境 |
 | **远程 Box 池** | `remote` | 轻量 Host 常驻 VPS/NAS，调度一台或多台远程 `boxd` | Host：**1C / 512 MB–1 GB**<br/>每台 Box：**2C / 4 GB** | Host：**1C / 1 GB**<br/>每台 Box：**4C / 8 GB+** | 与容器 Box 100% 一致（可接多台） | 与容器 Box 100% 一致（GUI / CDP / noVNC / Fork） | 强隔离（主机级分离） | 低价 VPS Host + 高性能计算节点、多租户隔离 |
 | **No-Box 模式** | `none` | 仅运行 `@rokbot/host`，禁用服务端云电脑 | **1 vCPU / 512 MB RAM** / ~300 MB 磁盘 | **1 vCPU / 1 GB RAM** | 关闭（返回 `E_NO_BOX`） | 关闭 | 最高（零服务端命令执行） | 1C512M–1G VPS、纯 AI 对话/语音/画布、严禁服务端执行命令 |
@@ -61,11 +61,29 @@ docker compose up -d --build
 - 始终拦截 `/proc`、`/sys`、`/dev`、`/etc/shadow`、`/etc/gshadow`、`/etc/sudoers`、`/run/boxd`。
 - 完整文件系统访问（`hostFullFs`）与宿主机 GUI 控制（`hostGuiEnabled`）默认关闭，需在管理后台显式开启；noVNC 需自备外部 `hostVncUrl`。
 
+#### 宿主机模式开启实时桌面（noVNC + 服务端免弹窗自动鉴权）
+
+1. **仅在本机回环启动 `websockify` + `noVNC`**（切勿绑定 `0.0.0.0`，让所有外部访问都经过 Host 的 `/vnc/desktop/...` 票据鉴权）：
+   - **macOS**：开启「系统设置 → 通用 → 共享 → 屏幕共享」（监听 `127.0.0.1:5900`），然后运行：
+     ```bash
+     websockify --heartbeat=30 --web /path/to/novnc 127.0.0.1:6080 127.0.0.1:5900
+     ```
+   - **Linux**：启动 `x11vnc -localhost -rfbport 5900`（配合图形会话），再用同一条 `websockify` 命令桥接到 `127.0.0.1:6080`。
+2. **在管理后台 `/admin/` 或环境变量中配置地址与自动代登凭据**：
+   - `ROKBOT_HOST_BOX_VNC_URL=http://127.0.0.1:6080`
+   - `ROKBOT_HOST_BOX_VNC_USERNAME=<系统账号>`（macOS 屏幕共享 ARD 认证必填；传统 VncAuth 可留空）
+   - `ROKBOT_HOST_BOX_VNC_PASSWORD=<VNC 或系统登录密码>`
+3. 配置密码后，RokBot Host 会在 WebSocket 代理握手阶段**于服务端自动完成 Apple ARD（type 30）或 RFC 6143 VncAuth（type 2）鉴权**，密码永不下发到浏览器或客户端，打开云电脑即直连桌面；未配置服务端凭据时，客户端会自动收起遮罩并放行 `#noVNC_credentials_dlg` / `#noVNC_password_dlg` 供手动输入。
+
 ### D. 远程 Box 池模式（`ROKBOT_BOX_MODE=remote`）
 
 1. 在算力节点启动 `box` 容器，并配置强随机 `BOXD_TOKEN`（推荐通过内网、Tailcat 或 HTTPS 反代访问）。
 2. 在 Host 节点设置 `ROKBOT_BOX_MODE=remote`，并在管理后台 `/admin/` 注册远程 Box 节点（支持 `local` / `remote` / `instabox` 类型）及对应 `execUrl` / `windowUrl` / `vncUrl` / `token`。
 3. 可为每个 Bot 或每个租户用户单独绑定不同的远程 Box（或设为 `host` / `none`）。
+
+### D2. Instabox 云电脑一键接入（新版原生镜像 + 闲置自动休眠）
+
+新版 Host 默认将 Instabox 切换为自研镜像 **`ghcr.io/hongfaqiu/rokbot-box:latest`**（内置 Office 套件与反爬伪装/Cookie 持久化），并通过回环网关避让 Instabox VM 自带的 `1337/1338/1339` 端口。Host 对所有 `instabox` 及 `.instabox.tech` 节点自动跳过被动健康轮询，避免阻止机器 30 分钟闲置自动休眠；完整步骤与旧版升级方式见 [docs/INSTABOX.md](./INSTABOX.md)。
 
 ### E. No-Box 模式（`ROKBOT_BOX_MODE=none`）
 
@@ -110,3 +128,23 @@ Docker Compose 默认挂载以下命名卷：
 - `box-workspace` / `box-home`：云电脑工作目录与用户主目录
 
 建议定期备份 `host-data` 卷，并妥善保管 `.env` 与管理员凭证。
+
+---
+
+## 6. 从旧版 RokBot Host 迁移
+
+从旧版 Docker Host（如 `rokbot-live-host-1`）、离线备份包（`.tgz` / `.zip` / `backup.py` 目录）或在线旧实例升级迁移到新版 Host 时，支持保留模型路由与 API Key、多用户与设备、Bot 与群聊、历史对话及非文本卡片、附件/资产、定时与 Webhook 任务（默认暂停防双跑）、Canvas、技能、连接器、记忆、任务、语音记录与历史用量。
+
+```bash
+# 推荐：大型实例 / Docker 迁宿主机（先 --dry-run 预检）
+rokbot-host migrate-legacy \
+  --from /path/to/legacy-snapshot/data \
+  --data /path/to/new-data \
+  --conflict overwrite \
+  --include-usage \
+  --preserve-primary-password \
+  --include-devices \
+  --rewrite-docker-host
+```
+
+小型实例（≤ 500 MB）也可直接在管理后台 **`/admin/` → 备份与诊断 → 旧版迁移** 中通过「在线一键迁移」或上传备份包完成。完整的零停机并行迁移步骤、Docker 排除缓存清单、逐库 `quick_check`、macOS 外接盘 `launchd` 避坑与回滚方案见 **[docs/MIGRATION.md](./MIGRATION.md)**。

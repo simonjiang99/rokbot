@@ -18,6 +18,106 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.1.29',
+    date: '2026-12-26',
+    highlightsZh: [
+      'Host v0.1.22 全面稳定性与安全加固：修复 Gemini/Anthropic/OpenAI 多模型协议与上下文压缩边界、Box/Instabox/CUA/插件/技能权限隔离、异常 Host 请求头 DoS 防护、媒体流与插件 UI Ticket 鉴权、OAuth 原地刷新及管理后台多项表单对齐。',
+      '主动关怀自动降级与休眠：多次未回复或长期无交互的 Bot 会自动渐进拉长间隔并进入休眠（避免频繁唤醒闲置 Bot），用户重新回复后自动恢复。',
+      '修复桌面端与 Web 端切换 Bot 会话时的 keep-alive 列表空白问题（Virtuoso epoch 重建与激活滚动恢复、工具尾部自动回填），并在切换后保留已加载的历史消息。',
+      'Host v0.1.21 支持重启后自动恢复中断与排队中的任务并修复悬挂工具调用；新增按可见消息计数的转录窗口、task_key 兼容匹配与工具异常隔离，缓冲纯空白流式分片以消除空气泡。',
+    ],
+    highlightsEn: [
+      'Host v0.1.22 comprehensive stability & security hardening: fixed Gemini/Anthropic/OpenAI provider & compaction edge cases, Box/Instabox/CUA/plugin/skill permission boundaries, malformed-Host/upgrade DoS protections, ticketed media/plugin-UI auth, in-place OAuth token refresh, and Admin Console parity.',
+      'Automatic proactive care degradation & dormancy: inactive Bots with repeated unanswered outreach progressively back off and enter dormant mode to avoid unnecessary wake-ups, resetting automatically once the user replies.',
+      'Fixed keep-alive <Virtuoso> blank screens when switching Bots (epoch remount guard, activation scroll recovery, auto-backfill for tool-only tails) and preserved loaded older history across chat switches.',
+      'Host v0.1.21 auto-resumes interrupted and queued turns on restart with dangling tool-call repair; added display-aware transcript windowing, task_key matching for tracked tasks, safe tool error containment, and blank streaming chunk buffering.',
+    ],
+    items: [
+      {
+        zh: 'Host v0.1.22 全面稳定性与安全加固：修复 Gemini/Anthropic/OpenAI 多模型协议与上下文压缩边界、Box/Instabox/CUA/插件/技能权限隔离、异常 Host 请求头 DoS 防护、媒体流与插件 UI Ticket 鉴权、OAuth 原地刷新及管理后台多项表单对齐。',
+        en: 'Host v0.1.22 comprehensive stability & security hardening: fixed Gemini/Anthropic/OpenAI provider & compaction edge cases, Box/Instabox/CUA/plugin/skill permission boundaries, malformed-Host/upgrade DoS protections, ticketed media/plugin-UI auth, in-place OAuth token refresh, and Admin Console parity.',
+        platforms: ['all'],
+      },
+      {
+        zh: '主动关怀自动降级与休眠：多次未回复或长期无交互的 Bot 会自动渐进拉长间隔并进入休眠（避免频繁唤醒闲置 Bot），用户重新回复后自动恢复。',
+        en: 'Automatic proactive care degradation & dormancy: inactive Bots with repeated unanswered outreach progressively back off and enter dormant mode to avoid unnecessary wake-ups, resetting automatically once the user replies.',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复桌面端与 Web 端切换 Bot 会话时的 keep-alive 列表空白问题（Virtuoso epoch 重建与激活滚动恢复、工具尾部自动回填），并在切换后保留已加载的历史消息。',
+        en: 'Fixed keep-alive <Virtuoso> blank screens when switching Bots (epoch remount guard, activation scroll recovery, auto-backfill for tool-only tails) and preserved loaded older history across chat switches.',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: 'Host v0.1.21 支持重启后自动恢复中断与排队中的任务并修复悬挂工具调用；新增按可见消息计数的转录窗口、task_key 兼容匹配与工具异常隔离，缓冲纯空白流式分片以消除空气泡。',
+        en: 'Host v0.1.21 auto-resumes interrupted and queued turns on restart with dangling tool-call repair; added display-aware transcript windowing, task_key matching for tracked tasks, safe tool error containment, and blank streaming chunk buffering.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
+    version: '0.1.28',
+    date: '2026-12-25',
+    highlightsZh: [
+      '优化前后台切换与休眠唤醒后的 SSE 长连接恢复：支持零延迟唤醒退避队列、快速响应头超时检测与失效连接池清理。',
+      '修复切回前台后消息发送误卡「待发送队列」及重连后待发消息等待旧退避计时的问题，恢复在线即刻冲刷。',
+      'Host 端强化旧版迁移完整性并开启 SSE TCP Keep-Alive 与 NoDelay，加速连接状态感知。',
+    ],
+    highlightsEn: [
+      'Accelerated foreground/wake SSE reconnection with zero-delay backoff wakeups, fast header timeouts, and stale connection eviction.',
+      'Fixed outgoing messages stalling in the queued state right after foreground return and flushed pending outbox items immediately upon reconnect.',
+      'Hardened Host legacy migration completeness and enabled SSE TCP Keep-Alive & NoDelay for faster link recovery.',
+    ],
+    items: [
+      {
+        zh: '优化前后台切换与休眠唤醒后的 SSE 长连接恢复：支持零延迟唤醒退避队列、快速响应头超时检测与失效连接池清理。',
+        en: 'Accelerated foreground/wake SSE reconnection with zero-delay backoff wakeups, fast header timeouts, and stale connection eviction.',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复切回前台后消息发送误卡「待发送队列」及重连后待发消息等待旧退避计时的问题，恢复在线即刻冲刷。',
+        en: 'Fixed outgoing messages stalling in the queued state right after foreground return and flushed pending outbox items immediately upon reconnect.',
+        platforms: ['all'],
+      },
+      {
+        zh: 'Host 端强化旧版迁移完整性并开启 SSE TCP Keep-Alive 与 NoDelay，加速连接状态感知。',
+        en: 'Hardened Host legacy migration completeness and enabled SSE TCP Keep-Alive & NoDelay for faster link recovery.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
+    version: '0.1.27',
+    date: '2026-12-25',
+    highlightsZh: [
+      '设置结构精简重组：「外观与交互」移至第二栏，拆清账户、外观与通知分组。',
+      '独立拎出「流式回答」开关，置于「对话与流式」顶部，不再混入外观或会话列表设置。',
+      '优化云电脑 VNC 启动连接遮罩、超时与旧版回退；修复 Host 系统更新弹窗关闭回调并增强网络/OAuth 重试。',
+    ],
+    highlightsEn: [
+      'Reorganized Settings cleanly: moved Appearance & Interaction to the 2nd section and separated Account, Appearance, and Notifications.',
+      'Extracted Streaming Replies into a standalone card at the top of Chat & Streaming instead of burying it inside Appearance or Conversation List.',
+      'Improved cloud computer VNC connecting overlay, connect timeout, and legacy fallback; fixed Host system update modal close callback and hardened network/OAuth retries.',
+    ],
+    items: [
+      {
+        zh: '设置结构精简重组：「外观与交互」移至第二栏，拆清账户、外观与通知分组。',
+        en: 'Reorganized Settings cleanly: moved Appearance & Interaction to the 2nd section and separated Account, Appearance, and Notifications.',
+        platforms: ['all'],
+      },
+      {
+        zh: '独立拎出「流式回答」开关，置于「对话与流式」顶部，不再混入外观或会话列表设置。',
+        en: 'Extracted Streaming Replies into a standalone card at the top of Chat & Streaming instead of burying it inside Appearance or Conversation List.',
+        platforms: ['all'],
+      },
+      {
+        zh: '优化云电脑 VNC 启动连接遮罩、超时与旧版回退，并修复 Host 系统更新弹窗关闭回调。',
+        en: 'Improved cloud computer VNC connecting overlay, connect timeout, and legacy fallback, and fixed Host system update modal close callback.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
     version: '0.1.22',
     date: '2026-12-25',
     highlightsZh: [

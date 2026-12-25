@@ -2,21 +2,40 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BoxdClient, type BoxClientLike, type BoxManager } from '../box/client.js';
+import {
+  BoxdClient,
+  type BoxClientLike,
+  type BoxManager,
+  type ResolvedExecutionCapabilities,
+} from '../box/client.js';
+import { HostLocalBoxClient } from '../box/host-local-box.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import { getPluginEngine } from '../plugins/engine.js';
-import { generateMediaImage, generateMediaVideo, runWebFetch, runWebSearch } from '../server/external-services.js';
+import {
+  generateMediaImageWithResult,
+  generateMediaVideoWithResult,
+  isTtsConfigured,
+  readSpeechConfig,
+  readVoiceConfig,
+  runWebFetch,
+  runWebSearch,
+  synthesizeSpeechDirect,
+  transcribeAudioDirect,
+} from '../server/external-services.js';
+import { estimateMp3DurationMs, stripMarkdownForSpeech, synthesizeSpeechAudio } from '../server/voice.js';
 import type { HostDatabase } from '../storage/db.js';
 import { getDecryptedEnvForAgent } from '../server/r24-routes.js';
 import { mimeForFilename, readImageDimensions } from '../server/attachments.js';
 import { compileCanvasTsx } from '../server/canvas-compiler.js';
 import { extractDocumentText } from '../util/doc-extract.js';
 import { sha256Hex, uuid } from '../util/ids.js';
+import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { scrubSecrets } from '../util/vault-crypto.js';
 import { generateArtisticAvatarPng, makeDemoPng } from '../util/png.js';
 import type { CuaRelay } from './cua-relay.js';
 import { runBoxBrowserAction, validateBrowserUrl, validateUploadPaths } from './box-browser.js';
+import { DeferredInteractionPauseError } from './engine/tool-framework.js';
 import { isOasisAvailable, runOasisAction } from './oasis-browser.js';
 import { compileVmprintPdf, type VmprintMargins, type VmprintPageSize, type VmprintPreset } from './vmprint-doc.js';
 import { registerToolHints } from './engine/tool-hints.js';
@@ -30,6 +49,16 @@ export const APPROVAL_CARD_TTL_MS = 30 * 60 * 1000;
 const BOX_UNCONFIGURED_MSG = 'Cloud computer (boxd) is not configured — set ROKBOT_BOX_EXEC_URL';
 const BOX_DISABLED_MSG =
   'Cloud Box is disabled on this Host (boxMode=none). Switch to host or remote mode in Admin Console or ROKBOT_BOX_MODE.';
+const BOX_BROWSER_TOOLS = new Set([
+  'box_browser_navigate',
+  'box_browser_snapshot',
+  'box_browser_act',
+  'box_browser_eval',
+  'box_browser_tabs',
+  'box_browser_console',
+]);
+const BOX_GUI_TOOLS = new Set(['box_screenshot', 'box_gui_action']);
+const BOX_VNC_TOOLS = new Set(['box_request_takeover']);
 const BOX_DISABLED_TOOLS = new Set([
   'box_exec',
   'await_shell',
@@ -53,7 +82,116 @@ const BOX_DISABLED_TOOLS = new Set([
   'CopyToBox',
   'CopyFromBox',
 ]);
-const BOX_MUTATING_TOOLS = new Set(['box_exec', 'box_write_file', 'box_edit_file', 'box_mkdir']);
+
+function adaptToolSpecForExecutionEnv(spec: ToolSpec, caps: ResolvedExecutionCapabilities): ToolSpec {
+  if (caps.hasContainerBox) return spec;
+
+  const cloneWithPathDesc = (description: string, pathDesc?: string): ToolSpec => {
+    if (!pathDesc || !spec.parameters || typeof spec.parameters !== 'object') {
+      return { ...spec, description };
+    }
+    const params = spec.parameters as { properties?: Record<string, Record<string, unknown>> };
+    const props = params.properties;
+    if (!props || !props.path) {
+      return { ...spec, description };
+    }
+    return {
+      ...spec,
+      description,
+      parameters: {
+        ...params,
+        properties: {
+          ...props,
+          path: { ...props.path, description: pathDesc },
+        },
+      },
+    };
+  };
+
+  if (caps.boxMode === 'none') {
+    if (spec.name === 'send_file') {
+      return cloneWithPathDesc(
+        'Deliver a file from current agent attachment storage directly into the user chat (cloud Box is disabled in boxMode=none; use render_pdf, canvas_create, or render_card for new outputs).',
+        'Absolute file path inside current agent attachment storage.',
+      );
+    }
+    return spec;
+  }
+
+  // boxMode === 'host'
+  const platformLabel = `${caps.platform ?? process.platform}/${caps.arch ?? process.arch}`;
+  const wsRoot = caps.workspaceRoot ?? '<host-workspace>';
+  const wsHint = `on the deployment Host workspace (${wsRoot}, alias /workspace)`;
+
+  switch (spec.name) {
+    case 'box_exec':
+      return {
+        ...spec,
+        description: `Execute a shell command directly on the deployment Host machine (${platformLabel}; workspace: ${wsRoot}, alias /workspace). Not an isolated container.`,
+      };
+    case 'await_shell':
+      return {
+        ...spec,
+        description: `Execute or wait for completion of a shell command directly on the deployment Host machine (${platformLabel}) with extended polling budget.`,
+      };
+    case 'box_read_file':
+      return { ...spec, description: `Read UTF-8 text content from a file ${wsHint}.` };
+    case 'box_write_file':
+      return { ...spec, description: `Write UTF-8 text content to a file ${wsHint}.` };
+    case 'box_edit_file':
+      return {
+        ...spec,
+        description: `Perform a surgical exact-string replacement inside an existing UTF-8 file ${wsHint}. Prefer this over box_write_file when editing existing files.`,
+      };
+    case 'box_glob':
+      return { ...spec, description: `Find files matching a glob pattern under a directory ${wsHint} (e.g. "**/*.ts").` };
+    case 'box_grep':
+      return { ...spec, description: `Search file contents ${wsHint} using an extended regular expression.` };
+    case 'box_list_files':
+      return { ...spec, description: `List files and directories ${wsHint}.` };
+    case 'box_mkdir':
+      return { ...spec, description: `Create a directory ${wsHint}.` };
+    case 'send_file':
+      return cloneWithPathDesc(
+        'Deliver an image, chart, PDF, document, or file from the Host workspace (/workspace or allowed Host path) or agent storage directly into the user chat.',
+        'File path inside the Host workspace (/workspace/...) or current agent attachment storage.',
+      );
+    case 'box_send_file':
+      return {
+        ...spec,
+        description: 'Alias of send_file: deliver a generated image or file from the Host workspace (/workspace) directly into the user chat.',
+      };
+    case 'CopyToBox':
+      return {
+        ...spec,
+        description: 'Copy an agent attachment or memory file from Host storage into the Host workspace directory (/workspace).',
+      };
+    case 'CopyFromBox':
+      return {
+        ...spec,
+        description: 'Copy a file from the Host workspace (/workspace) into the agent Host attachments.',
+      };
+    case 'box_screenshot':
+      return {
+        ...spec,
+        description:
+          'Capture a screenshot from the deployment Host machine display for internal inspection. Set shareToChat=true ONLY if the user explicitly asked to see the desktop screenshot.',
+      };
+    case 'box_gui_action':
+      return {
+        ...spec,
+        description: 'Perform GUI/window/mouse/keyboard/browser actions directly on the deployment Host machine display.',
+      };
+    case 'box_request_takeover':
+      return {
+        ...spec,
+        description: 'Request the user to take over the deployment Host desktop via configured VNC (e.g. for login, 2FA, or CAPTCHA).',
+      };
+    default:
+      return spec;
+  }
+}
+const BOX_MUTATING_TOOLS = new Set(['box_exec', 'await_shell', 'box_write_file', 'box_edit_file', 'box_mkdir']);
 const BOX_READ_ONLY_TOOLS = new Set([
   'box_list_files',
   'box_read_file',
@@ -239,6 +377,22 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'library_list',
     description: 'List files stored in the agent library.',
     parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'ListAttachments',
+    description:
+      'List recent uploaded or generated file/audio/image/video attachments in this conversation along with their exact paths, MIME types, sizes, and timestamps. Use this to recover file paths for TranscribeAudio, doc_extract_text, CopyToBox, or UpdateAvatar across turns.',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Max attachments to return (default 20, max 50).' },
+        kind: {
+          type: 'string',
+          enum: ['all', 'audio', 'image', 'video', 'document'],
+          description: 'Filter attachments by media kind (default "all").',
+        },
+      },
+    },
   },
   {
     name: 'generate_demo_image',
@@ -481,13 +635,15 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'CreateRoutine',
-    description: 'Create a scheduled cron or webhook routine for this agent.',
+    description:
+      'Create a scheduled cron or webhook routine for this agent. Cron schedules default to the user configured timeZone unless timeZone is specified.',
     parameters: {
       type: 'object',
       properties: {
         name: { type: 'string' },
         triggerType: { type: 'string', enum: ['cron', 'webhook'] },
         cron: { type: 'string' },
+        timeZone: { type: 'string', description: 'Optional IANA time zone (e.g. Asia/Shanghai, UTC).' },
         prompt: { type: 'string' },
         enabled: { type: 'boolean' },
       },
@@ -504,6 +660,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         name: { type: 'string' },
         triggerType: { type: 'string', enum: ['cron', 'webhook'] },
         cron: { type: 'string' },
+        timeZone: { type: 'string', description: 'Optional IANA time zone (e.g. Asia/Shanghai, UTC).' },
         prompt: { type: 'string' },
         enabled: { type: 'boolean' },
       },
@@ -564,6 +721,46 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
     },
   },
   {
+    name: 'SendVoiceNote',
+    description:
+      'Synthesize spoken audio using the configured TTS service and send an inline playable voice note (语音条 / voice memo) directly into the current chat. Keep text natural and conversational (plain speech, no markdown).',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Spoken text to synthesize into the voice note (plain conversational speech, max 4000 chars).' },
+        voice: { type: 'string', description: 'Optional TTS voice ID / reference ID override. Omit to use the bot default or global TTS voice.' },
+        speed: { type: 'number', description: 'Optional playback speed multiplier (0.5 to 2.0).' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'TranscribeAudio',
+    description:
+      'Transcribe an audio or voice-note file inside agent storage into text using the configured STT (speech-to-text) provider in Voice & Media (/admin/#/media).',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Absolute path to the audio file inside current agent storage.' },
+        language: { type: 'string', description: 'Optional BCP-47 / ISO-639-1 language hint (e.g. "zh", "en").' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'TransferVoiceCall',
+    description:
+      'Transfer the active live voice call from this bot to another teammate bot when a specialist should take over.',
+    parameters: {
+      type: 'object',
+      properties: {
+        toAgentId: { type: 'string', description: 'Target teammate bot ID.' },
+        toAgentName: { type: 'string', description: 'Target teammate bot name (used when toAgentId is omitted).' },
+        reason: { type: 'string', description: 'Short handoff reason.' },
+      },
+    },
+  },
+  {
     name: 'SendToUser',
     description: 'Send a formatted message or visual card directly to the user in the current conversation.',
     parameters: {
@@ -571,8 +768,23 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
       properties: {
         content: { type: 'string' },
         message: { type: 'string' },
+        replyTo: { type: 'string', description: 'Optional transcript entry ID to quote-reply to.' },
       },
       required: ['content'],
+    },
+  },
+  {
+    name: 'ReactToMessage',
+    description:
+      'Add, remove, or toggle an emoji reaction (e.g. "👍", "❤️", "😂", "🔥", "🎉", "👏") on a message bubble in the current conversation. Omit entryId to react to the latest user message.',
+    parameters: {
+      type: 'object',
+      properties: {
+        emoji: { type: 'string', description: 'Emoji reaction (e.g. "👍", "❤️", "😂", "🔥", "🎉").' },
+        entryId: { type: 'string', description: 'Optional target transcript entry ID. Omit to react to the latest user message.' },
+        action: { type: 'string', enum: ['add', 'remove', 'toggle'], description: 'Reaction action (default "add").' },
+      },
+      required: ['emoji'],
     },
   },
   {
@@ -718,13 +930,49 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
     parameters: { type: 'object', properties: {} },
   },
   {
+    name: 'canvas_delete',
+    description: 'Delete a Canvas artifact belonging to the current bot.',
+    parameters: {
+      type: 'object',
+      properties: {
+        canvasId: { type: 'string', description: 'Canvas ID to delete.' },
+      },
+      required: ['canvasId'],
+    },
+  },
+  {
+    name: 'ListPlugins',
+    description: 'List installed RokBot plugins (and optionally browse marketplace plugins).',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Optional search query for marketplace lookup.' },
+        includeMarketplace: { type: 'boolean', description: 'Include available marketplace plugins (default false).' },
+      },
+    },
+  },
+  {
+    name: 'ManagePlugin',
+    description:
+      'Enable, disable, reload, install, or uninstall a RokBot plugin (admin role required). Optionally updates plugin config.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['enable', 'disable', 'reload', 'install', 'uninstall'] },
+        pluginId: { type: 'string', description: 'Target plugin ID (e.g. "agy-remote").' },
+        config: { type: 'object', description: 'Optional plugin config patch to apply.' },
+      },
+      required: ['action', 'pluginId'],
+    },
+  },
+  {
     name: 'notes_list',
-    description: 'List saved Library documents/notes for the current bot.',
+    description: 'Legacy alias of ListNotes: list saved Library documents/notes for the current bot.',
     parameters: { type: 'object', properties: {} },
   },
   {
     name: 'notes_save',
-    description: 'Create or update a persistent Library document/note for the current bot.',
+    description: 'Legacy alias of WriteNote: create or update a persistent Library document/note for the current bot.',
     parameters: {
       type: 'object',
       properties: {
@@ -891,7 +1139,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'UpdateAgent',
-    description: 'Update another accessible bot profile (name, title, description, instructions, avatar shape/color/style).',
+    description: 'Update another accessible bot profile (name, title, description, instructions, avatar shape/color/style, voice).',
     parameters: {
       type: 'object',
       properties: {
@@ -903,6 +1151,9 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         avatarShape: { type: 'string' },
         avatarColor: { type: 'string' },
         avatarStyle: { type: 'string' },
+        voiceId: { type: 'string', description: 'Default TTS voice ID or reference ID for this bot.' },
+        voiceSpeed: { type: 'number', description: 'Default TTS speech speed (0.5 to 2.0).' },
+        voiceLanguage: { type: 'string', description: 'Default voice language code (e.g. "zh-CN", "en-US").' },
       },
       required: ['agentId'],
     },
@@ -921,7 +1172,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Bot self-management tools
   {
     name: 'UpdateProfile',
-    description: 'Update this bot own profile (name, title, description, instructions, avatar shape/color/style, notification/sidebar settings).',
+    description: 'Update this bot own profile (name, title, description, instructions, avatar shape/color/style, voice, notification/sidebar settings).',
     parameters: {
       type: 'object',
       properties: {
@@ -932,6 +1183,9 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         avatarShape: { type: 'string' },
         avatarColor: { type: 'string' },
         avatarStyle: { type: 'string' },
+        voiceId: { type: 'string', description: 'Default TTS voice ID or reference ID for this bot.' },
+        voiceSpeed: { type: 'number', description: 'Default TTS speech speed (0.5 to 2.0).' },
+        voiceLanguage: { type: 'string', description: 'Default voice language code (e.g. "zh-CN", "en-US").' },
         notifyOnUpdatesEnabled: { type: 'boolean' },
         isHiddenFromSidebar: { type: 'boolean' },
       },
@@ -1020,6 +1274,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
       properties: {
         groupId: { type: 'string', description: 'Group chat ID.' },
         message: { type: 'string', description: 'Message content to post.' },
+        replyTo: { type: 'string', description: 'Optional transcript entry ID in the group chat to quote-reply to.' },
         triggerReplies: { type: 'boolean', description: 'Whether to wake group member bots to respond.' },
       },
       required: ['groupId', 'message'],
@@ -1486,6 +1741,21 @@ export interface ToolExecutionResult {
     sizeBytes: number;
     caption?: string;
   };
+  voiceAttachment?: {
+    path: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    durationMs: number;
+    transcript: string;
+  };
+  videoAttachment?: {
+    path: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    caption?: string;
+  };
   handoffCard?: {
     boxId: string;
     vncUrl: string;
@@ -1523,6 +1793,7 @@ export type SendToUserFn = (params: {
   content: string;
   requestId?: string;
   author?: { id: string; name: string; kind: 'agent' };
+  replyTo?: string;
 }) => { ok: boolean; entryId?: string };
 
 export type RunSubagentFn = (params: {
@@ -1546,11 +1817,28 @@ export type SpawnBackgroundSubagentFn = (params: {
 export interface ToolRunnerHooks {
   scheduler?: AutomationScheduler;
   sendToUserFn?: SendToUserFn;
+  onTranscriptUpdated?: (agentId: string, ownerUserId: string, entry: unknown) => void;
+  isDemoLlmMode?: () => boolean;
+  transferVoiceCallFn?: (params: {
+    fromAgentId: string;
+    userId: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    reason?: string;
+  }) => {
+    ok: boolean;
+    error?: string;
+    callId?: string;
+    fromAgentId?: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    handoffGreeting?: string;
+  };
   runSubagentFn?: RunSubagentFn;
   spawnBackgroundSubagentFn?: SpawnBackgroundSubagentFn;
-  awaitSubagentFn?: (subagentId: string, timeoutMs?: number) => Promise<unknown>;
-  steerSubagentFn?: (subagentId: string, message: string) => { ok: boolean; queued: boolean; reason?: string };
-  stopSubagentFn?: (subagentId: string, reason?: string) => boolean;
+  awaitSubagentFn?: (subagentId: string, timeoutMs?: number, parentAgentId?: string) => Promise<unknown>;
+  steerSubagentFn?: (subagentId: string, message: string, parentAgentId?: string) => { ok: boolean; queued: boolean; reason?: string };
+  stopSubagentFn?: (subagentId: string, reason?: string, parentAgentId?: string) => boolean;
   listSubagentsFn?: (parentAgentId: string) => unknown[];
   onTasksChanged?: (agentId: string) => void;
   onSkillReview?: (agentId: string, reviewId: string) => void;
@@ -1584,6 +1872,9 @@ export interface ToolRunnerHooks {
     avatarShape?: string;
     avatarColor?: string;
     avatarStyle?: string;
+    voiceId?: string;
+    voiceSpeed?: number;
+    voiceLanguage?: string;
     notifyOnUpdatesEnabled?: boolean;
     isHiddenFromSidebar?: boolean;
   }) => { ok: boolean; agent?: Record<string, unknown>; error?: string };
@@ -1614,6 +1905,7 @@ export interface ToolRunnerHooks {
     userId: string;
     groupId: string;
     message: string;
+    replyTo?: string;
     triggerReplies?: boolean;
   }) => { ok: boolean; entryId?: string; error?: string };
   onSkillsChanged?: (agentId: string, ownerUserId: string) => void;
@@ -1642,8 +1934,8 @@ export function buildActionSignature(toolName: string, args: Record<string, unkn
       path: args.path,
     });
   }
-  if (toolName === 'box_exec') {
-    return `box_exec:${extractCommandBinary(String(args.command ?? ''))}`;
+  if (toolName === 'box_exec' || toolName === 'await_shell') {
+    return `${toolName}:${extractCommandBinary(String(args.command ?? ''))}`;
   }
   if (toolName === 'box_gui_action') {
     return `box_gui_action:${String(args.action ?? 'default')}`;
@@ -1689,9 +1981,12 @@ export class ToolRunner {
     this.hooks = { ...this.hooks, ...hooks };
   }
 
-  getToolsForAgent(agentId: string): ToolSpec[] {
-    const excludeDemo = process.env.ROKBOT_DEMO_LLM === '0';
-    const boxDisabled = this.boxManager.isBoxDisabledForAgent(agentId);
+  getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string }): ToolSpec[] {
+    const excludeDemo = process.env.ROKBOT_DEMO_LLM === '0' || this.hooks.isDemoLlmMode?.() === false;
+    const caps = this.boxManager.resolveExecutionCapabilitiesForAgent(
+      opts?.conversationAgentId ?? agentId,
+      opts?.userId,
+    );
     const botPerms = this.connectors?.getBotToolPermissions(agentId);
     const oasisEnabled = isOasisAvailable();
     const OASIS_TOOL_NAMES = new Set(['oasis_browse', 'oasis_act', 'oasis_print_pdf', 'oasis_render_png']);
@@ -1700,12 +1995,16 @@ export class ToolRunner {
         ? KERNEL_TOOL_SPECS.filter((s) => !DEMO_ONLY_TOOL_NAMES.has(s.name))
         : [...KERNEL_TOOL_SPECS]
     )
-      .filter((s) => !(boxDisabled && BOX_DISABLED_TOOLS.has(s.name)))
+      .filter((s) => !(caps.boxMode === 'none' && BOX_DISABLED_TOOLS.has(s.name)))
+      .filter((s) => !(!caps.hasBoxBrowser && BOX_BROWSER_TOOLS.has(s.name)))
+      .filter((s) => !(!caps.hasGui && BOX_GUI_TOOLS.has(s.name)))
+      .filter((s) => !(!caps.hasVnc && BOX_VNC_TOOLS.has(s.name)))
       .filter((s) => oasisEnabled || !OASIS_TOOL_NAMES.has(s.name))
-      .filter((s) => botPerms?.tools[s.name] !== 'deny');
+      .filter((s) => botPerms?.tools[s.name] !== 'deny')
+      .map((s) => adaptToolSpecForExecutionEnv(s, caps));
     const seen = new Set(specs.map((s) => s.name));
 
-    if (!this.cuaRelay || this.cuaRelay.isCuaPluginEnabled()) {
+    if (this.cuaRelay && this.cuaRelay.isCuaPluginEnabled()) {
       for (const spec of CUA_KERNEL_TOOL_SPECS) {
         if (botPerms?.tools[spec.name] === 'deny') continue;
         if (!seen.has(spec.name)) {
@@ -1923,7 +2222,10 @@ export class ToolRunner {
         };
       }
       const auto = settings.autoReviewInstructions;
-      const cmdStr = toolName === 'box_exec' ? String(args.command ?? '') : `${toolName} ${JSON.stringify(args)}`;
+      const cmdStr =
+        toolName === 'box_exec' || toolName === 'await_shell'
+          ? String(args.command ?? '')
+          : `${toolName} ${JSON.stringify(args)}`;
       if (auto?.isEnabled) {
         const blockList = Array.isArray(auto.blockInstructions) ? auto.blockInstructions : [];
         const allowList = Array.isArray(auto.allowInstructions) ? auto.allowInstructions : [];
@@ -2035,7 +2337,12 @@ export class ToolRunner {
   ): NonNullable<ToolExecutionResult['imageAttachment']> {
     const attDir = path.join(this.db.agentsDir, agentId, 'attachments');
     fs.mkdirSync(attDir, { recursive: true });
-    const storedName = `${Date.now()}-${uuid().slice(0, 8)}-${fileName}`;
+    const safeName =
+      path
+        .basename(fileName)
+        .replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_')
+        .slice(0, 80) || 'image.png';
+    const storedName = `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`;
     const absPath = path.join(attDir, storedName);
     fs.writeFileSync(absPath, buf);
 
@@ -2205,6 +2512,36 @@ export class ToolRunner {
       author?: { id: string; name: string; kind: 'agent' };
     },
   ): Promise<ToolExecutionResult> {
+    try {
+      return await this.executeInner(agentId, userId, toolName, args, opts);
+    } catch (err) {
+      if (
+        (err instanceof Error && err.name === 'AbortError') ||
+        err instanceof DeferredInteractionPauseError
+      ) {
+        throw err;
+      }
+      return {
+        output: {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        isError: true,
+      };
+    }
+  }
+
+  private async executeInner(
+    agentId: string,
+    userId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    opts?: {
+      conversationAgentId?: string;
+      requestId?: string;
+      author?: { id: string; name: string; kind: 'agent' };
+    },
+  ): Promise<ToolExecutionResult> {
     const convId = opts?.conversationAgentId ?? agentId;
 
     if (toolName === 'demo_calculator') {
@@ -2268,17 +2605,39 @@ export class ToolRunner {
         return { output: { error: 'tasks array or title is required' }, isError: true };
       }
       let snapshot = null;
+      let succeeded = 0;
+      const failed: Array<{ title?: string; key?: string; error: string }> = [];
       for (const item of rawList) {
-        snapshot = this.db.mutateAgentTask(agentId, {
-          op: 'create',
-          key: typeof item.key === 'string' ? item.key : undefined,
-          title: String(item.title ?? ''),
-          status: typeof item.status === 'string' ? item.status : undefined,
-          notes: typeof item.notes === 'string' ? item.notes : undefined,
-          pinned: Boolean(item.pinned),
-        });
+        try {
+          snapshot = this.db.mutateAgentTask(agentId, {
+            op: 'create',
+            key: typeof item.key === 'string' ? item.key : undefined,
+            title: String(item.title ?? ''),
+            status: typeof item.status === 'string' ? item.status : undefined,
+            notes: typeof item.notes === 'string' ? item.notes : undefined,
+            pinned: Boolean(item.pinned),
+          });
+          succeeded += 1;
+        } catch (err) {
+          failed.push({
+            ...(typeof item.title === 'string' ? { title: item.title } : {}),
+            ...(typeof item.key === 'string' ? { key: item.key } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
-      this.hooks.onTasksChanged?.(agentId);
+      if (succeeded > 0) this.hooks.onTasksChanged?.(agentId);
+      if (failed.length > 0) {
+        return {
+          output: {
+            ok: false,
+            error: failed.map((f) => f.error).join('; '),
+            failed,
+            ...(snapshot ? { snapshot } : {}),
+          },
+          isError: true,
+        };
+      }
       return { output: { ok: true, snapshot } };
     }
 
@@ -2292,19 +2651,41 @@ export class ToolRunner {
         return { output: { error: 'updates array or id/key is required' }, isError: true };
       }
       let snapshot = null;
+      let succeeded = 0;
+      const failed: Array<{ id?: string; key?: string; error: string }> = [];
       for (const item of rawUpdates) {
-        snapshot = this.db.mutateAgentTask(agentId, {
-          op: 'update',
-          id: typeof item.id === 'string' ? item.id : undefined,
-          key: typeof item.key === 'string' ? item.key : undefined,
-          title: typeof item.title === 'string' ? item.title : undefined,
-          status: typeof item.status === 'string' ? item.status : undefined,
-          notes: typeof item.notes === 'string' ? item.notes : undefined,
-          done: typeof item.done === 'boolean' ? item.done : undefined,
-          pinned: typeof item.pinned === 'boolean' ? item.pinned : undefined,
-        });
+        try {
+          snapshot = this.db.mutateAgentTask(agentId, {
+            op: 'update',
+            id: typeof item.id === 'string' ? item.id : undefined,
+            key: typeof item.key === 'string' ? item.key : undefined,
+            title: typeof item.title === 'string' ? item.title : undefined,
+            status: typeof item.status === 'string' ? item.status : undefined,
+            notes: typeof item.notes === 'string' ? item.notes : undefined,
+            done: typeof item.done === 'boolean' ? item.done : undefined,
+            pinned: typeof item.pinned === 'boolean' ? item.pinned : undefined,
+          });
+          succeeded += 1;
+        } catch (err) {
+          failed.push({
+            ...(typeof item.id === 'string' ? { id: item.id } : {}),
+            ...(typeof item.key === 'string' ? { key: item.key } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
-      this.hooks.onTasksChanged?.(agentId);
+      if (succeeded > 0) this.hooks.onTasksChanged?.(agentId);
+      if (failed.length > 0) {
+        return {
+          output: {
+            ok: false,
+            error: failed.map((f) => f.error).join('; '),
+            failed,
+            ...(snapshot ? { snapshot } : {}),
+          },
+          isError: true,
+        };
+      }
       return { output: { ok: true, snapshot } };
     }
 
@@ -2369,6 +2750,9 @@ export class ToolRunner {
         ...(typeof args.avatarShape === 'string' ? { avatarShape: args.avatarShape.trim() } : {}),
         ...(typeof args.avatarColor === 'string' ? { avatarColor: args.avatarColor.trim() } : {}),
         ...(typeof args.avatarStyle === 'string' ? { avatarStyle: args.avatarStyle.trim() } : {}),
+        ...(typeof args.voiceId === 'string' ? { voiceId: args.voiceId.trim() } : {}),
+        ...(typeof args.voiceSpeed === 'number' ? { voiceSpeed: args.voiceSpeed } : {}),
+        ...(typeof args.voiceLanguage === 'string' ? { voiceLanguage: args.voiceLanguage.trim() } : {}),
       });
       return { output: res, isError: !res.ok };
     }
@@ -2400,6 +2784,9 @@ export class ToolRunner {
         ...(typeof args.avatarShape === 'string' ? { avatarShape: args.avatarShape.trim() } : {}),
         ...(typeof args.avatarColor === 'string' ? { avatarColor: args.avatarColor.trim() } : {}),
         ...(typeof args.avatarStyle === 'string' ? { avatarStyle: args.avatarStyle.trim() } : {}),
+        ...(typeof args.voiceId === 'string' ? { voiceId: args.voiceId.trim() } : {}),
+        ...(typeof args.voiceSpeed === 'number' ? { voiceSpeed: args.voiceSpeed } : {}),
+        ...(typeof args.voiceLanguage === 'string' ? { voiceLanguage: args.voiceLanguage.trim() } : {}),
         ...(typeof args.notifyOnUpdatesEnabled === 'boolean'
           ? { notifyOnUpdatesEnabled: args.notifyOnUpdatesEnabled }
           : {}),
@@ -2420,12 +2807,15 @@ export class ToolRunner {
       let bytes: Buffer | null = null;
       const agentRoot = path.resolve(this.db.agentsDir, convId);
       const resolvedLocal = path.resolve(rawPath);
-      if (
-        fs.existsSync(resolvedLocal) &&
-        resolvedLocal.startsWith((fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot) + path.sep)
-      ) {
-        bytes = fs.readFileSync(fs.realpathSync(resolvedLocal));
-      } else {
+      if (fs.existsSync(resolvedLocal)) {
+        const lst = fs.lstatSync(resolvedLocal);
+        const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
+        const realLocal = !lst.isSymbolicLink() && lst.isFile() ? fs.realpathSync(resolvedLocal) : '';
+        if (realLocal && realLocal.startsWith(realRoot + path.sep)) {
+          bytes = fs.readFileSync(realLocal);
+        }
+      }
+      if (!bytes) {
         const readAvatar = await this.withBoxClientRetry(convId, userId, (client) =>
           client.readFileChunk(rawPath, 0, MAX_AVATAR_BYTES + 1),
         );
@@ -2483,7 +2873,7 @@ export class ToolRunner {
     }
 
     if (toolName === 'DeleteSkill') {
-      const skillId = String(args.id ?? '').trim();
+      const skillId = String(args.id ?? args.skillId ?? '').trim();
       if (!skillId) return { output: { error: 'id is required' }, isError: true };
       const info = this.db.db
         .prepare('DELETE FROM skills WHERE id = ? AND agent_id = ?')
@@ -2582,6 +2972,7 @@ export class ToolRunner {
         userId,
         groupId,
         message,
+        ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
         triggerReplies: args.triggerReplies === true,
       });
       return { output: res, isError: !res.ok };
@@ -2678,7 +3069,7 @@ export class ToolRunner {
       if (!this.hooks.scheduler) {
         return { output: { error: 'Scheduler not configured' }, isError: true };
       }
-      const deleted = this.hooks.scheduler.deleteAutomation(convId, id);
+      const deleted = this.hooks.scheduler.deleteAutomation(agentId, id);
       return { output: { ok: deleted, deleted, id }, isError: !deleted };
     }
 
@@ -2688,15 +3079,15 @@ export class ToolRunner {
       if (!this.hooks.scheduler) {
         return { output: { error: 'Scheduler not configured' }, isError: true };
       }
-      const updated = this.hooks.scheduler.updateAutomation(convId, id, { enabled: Boolean(args.enabled) });
+      const updated = this.hooks.scheduler.updateAutomation(agentId, id, { enabled: Boolean(args.enabled) });
       return { output: { ok: true, routine: updated } };
     }
 
     if (toolName === 'InspectRoutineSchedule') {
       const targetId = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : '';
       const list = this.hooks.scheduler
-        ? this.hooks.scheduler.listForAgent(convId)
-        : (this.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(convId) as Array<Record<string, unknown>>);
+        ? this.hooks.scheduler.listForAgent(agentId)
+        : (this.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(agentId) as Array<Record<string, unknown>>);
       const filtered = targetId
         ? list.filter((r) => String((r as { id?: unknown }).id ?? '') === targetId)
         : list;
@@ -2745,9 +3136,9 @@ export class ToolRunner {
 
     if (toolName === 'ListRoutines' || toolName === 'list_routines') {
       if (this.hooks.scheduler) {
-        return { output: { routines: this.hooks.scheduler.listForAgent(convId) } };
+        return { output: { routines: this.hooks.scheduler.listForAgent(agentId) } };
       }
-      const rows = this.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(convId);
+      const rows = this.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(agentId);
       return { output: { routines: rows } };
     }
 
@@ -2756,6 +3147,13 @@ export class ToolRunner {
       const triggerType = args.triggerType === 'webhook' ? 'webhook' : 'cron';
       const cron = triggerType === 'webhook' ? '' : String(args.cron ?? '').trim();
       const prompt = String(args.prompt ?? '').trim();
+      const explicitTimeZone =
+        typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone.trim() : undefined;
+      const defaultTimeZone =
+        this.db.getHostSettings(userId).userTimeZone?.trim() ||
+        Intl.DateTimeFormat().resolvedOptions().timeZone ||
+        undefined;
+      const timeZone = triggerType === 'cron' ? (explicitTimeZone ?? defaultTimeZone) : explicitTimeZone;
       if (triggerType === 'cron' && (!cron || !isValidCron(cron))) {
         return { output: { error: 'invalid cron expression' }, isError: true };
       }
@@ -2767,6 +3165,7 @@ export class ToolRunner {
           name,
           triggerType,
           cron,
+          timeZone,
           prompt,
           enabled: args.enabled !== false,
         });
@@ -2784,6 +3183,8 @@ export class ToolRunner {
       const triggerType =
         args.triggerType === 'webhook' || args.triggerType === 'cron' ? args.triggerType : undefined;
       const cron = typeof args.cron === 'string' ? args.cron : undefined;
+      const timeZone =
+        typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone.trim() : undefined;
       if (triggerType !== 'webhook' && cron && !isValidCron(cron)) {
         return { output: { error: 'invalid cron expression' }, isError: true };
       }
@@ -2791,6 +3192,7 @@ export class ToolRunner {
         name: typeof args.name === 'string' ? args.name : undefined,
         triggerType,
         cron,
+        timeZone,
         prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
         enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
       });
@@ -2815,33 +3217,65 @@ export class ToolRunner {
       const prompt = String(args.prompt ?? '').trim();
       if (!prompt) return { output: { error: 'prompt is required' }, isError: true };
       const size = typeof args.size === 'string' && args.size.trim() ? args.size.trim() : undefined;
-      const generated = await generateMediaImage(this.db.dataDir, {
+      const genRes = await generateMediaImageWithResult(this.db.dataDir, {
         prompt,
         size,
         fetchImpl: this.hooks.fetchImpl,
       });
-      const buf = generated ? generated.buffer : generateArtisticAvatarPng(prompt, 256);
-      const mimeType = generated ? generated.mimeType : 'image/png';
+      if (!genRes.ok) {
+        const allowDemoFallback = this.hooks.isDemoLlmMode?.() === true && !genRes.configured;
+        if (!allowDemoFallback) {
+          return { output: { ok: false, error: genRes.error }, isError: true };
+        }
+        const buf = generateArtisticAvatarPng(prompt, 256);
+        const rawName = String(args.fileName ?? `generated-${Date.now()}.png`).replace(/[^A-Za-z0-9._-]/g, '_');
+        const fileName = rawName.includes('.') ? rawName : `${rawName}.png`;
+        const att = this.saveImageAttachment(
+          convId,
+          userId,
+          fileName,
+          buf,
+          'image/png',
+          256,
+          256,
+          typeof args.caption === 'string' ? args.caption : prompt.slice(0, 120),
+        );
+        return {
+          output: {
+            ok: true,
+            path: att.path,
+            fileName: att.fileName,
+            mimeType: 'image/png',
+            sizeBytes: buf.length,
+            source: 'fallback-procedural',
+          },
+          imageAttachment: att,
+        };
+      }
+      const buf = genRes.buffer;
+      const mimeType = genRes.mimeType;
       const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
       const rawName = String(args.fileName ?? `generated-${Date.now()}.${ext}`).replace(/[^A-Za-z0-9._-]/g, '_');
       const fileName = rawName.includes('.') ? rawName : `${rawName}.${ext}`;
+      const dims = readImageDimensions(buf) ?? { width: 1024, height: 1024 };
       const att = this.saveImageAttachment(
         convId,
         userId,
         fileName,
         buf,
         mimeType,
-        generated ? 1024 : 256,
-        generated ? 1024 : 256,
+        dims.width,
+        dims.height,
         typeof args.caption === 'string' ? args.caption : prompt.slice(0, 120),
       );
       return {
         output: {
+          ok: true,
           path: att.path,
           fileName: att.fileName,
           mimeType,
           sizeBytes: buf.length,
-          source: generated ? `media:${generated.model}` : 'fallback-procedural',
+          source: `media:${genRes.model}`,
         },
         imageAttachment: att,
       };
@@ -2850,7 +3284,7 @@ export class ToolRunner {
     if (toolName === 'GenerateVideo') {
       const prompt = String(args.prompt ?? '').trim();
       if (!prompt) return { output: { error: 'prompt is required' }, isError: true };
-      const generated = await generateMediaVideo(this.db.dataDir, {
+      const genRes = await generateMediaVideoWithResult(this.db.dataDir, {
         prompt,
         duration: typeof args.duration === 'number' && args.duration > 0 ? Math.round(args.duration) : undefined,
         resolution: typeof args.resolution === 'string' && args.resolution.trim() ? args.resolution.trim() : undefined,
@@ -2858,13 +3292,446 @@ export class ToolRunner {
         generateAudio: typeof args.generateAudio === 'boolean' ? args.generateAudio : undefined,
         fetchImpl: this.hooks.fetchImpl,
       });
-      if (!generated) {
+      if (!genRes.ok) {
         return {
-          output: { error: 'No video generation model is configured in Voice & Media.' },
+          output: { ok: false, error: genRes.error },
           isError: true,
         };
       }
-      return { output: generated };
+      const sendToChat = args.sendToChat !== false;
+      const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined;
+      if (genRes.videoUrl && sendToChat) {
+        try {
+          const safeUrl = validateBrowserUrl(genRes.videoUrl);
+          const fetchFn = this.hooks.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+          const vidSignal = AbortSignal.timeout(90_000);
+          const vidResp = await fetchWithTransientRetry(
+            fetchFn,
+            safeUrl,
+            {
+              method: 'GET',
+              signal: vidSignal,
+            },
+            { delaysMs: [400, 1000], signal: vidSignal, retryOn5xx: true },
+          );
+          if (!vidResp.ok) {
+            return {
+              output: {
+                ...genRes,
+                sentToChat: false,
+                downloadWarning: `Failed to download video URL (HTTP ${vidResp.status})`,
+              },
+            };
+          }
+          const maxVideoBytes = 100 * 1024 * 1024;
+          const declaredLen = Number(vidResp.headers.get('content-length') ?? 0);
+          if (Number.isFinite(declaredLen) && declaredLen > maxVideoBytes) {
+            return {
+              output: {
+                ...genRes,
+                sentToChat: false,
+                downloadWarning: `Video too large (${declaredLen} bytes > 100MB)`,
+              },
+            };
+          }
+          const vidBuf = Buffer.from(await vidResp.arrayBuffer());
+          if (vidBuf.length === 0) {
+            return {
+              output: { ...genRes, sentToChat: false, downloadWarning: 'Downloaded video is empty' },
+            };
+          }
+          if (vidBuf.length > maxVideoBytes) {
+            return {
+              output: {
+                ...genRes,
+                sentToChat: false,
+                downloadWarning: `Video too large (${vidBuf.length} bytes > 100MB)`,
+              },
+            };
+          }
+          const rawCt = (vidResp.headers.get('content-type') ?? '').toLowerCase();
+          const mimeType = rawCt.includes('webm')
+            ? 'video/webm'
+            : rawCt.includes('quicktime')
+              ? 'video/quicktime'
+              : 'video/mp4';
+          const ext = mimeType === 'video/webm' ? 'webm' : mimeType === 'video/quicktime' ? 'mov' : 'mp4';
+          const rawName = String(args.fileName ?? `generated-video-${Date.now()}.${ext}`).replace(/[^A-Za-z0-9._-]/g, '_');
+          const fileName = rawName.toLowerCase().endsWith(`.${ext}`) ? rawName : `${rawName}.${ext}`;
+          const attDir = path.join(this.db.agentsDir, convId, 'attachments');
+          fs.mkdirSync(attDir, { recursive: true });
+          const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${fileName}`);
+          fs.writeFileSync(absPath, vidBuf);
+          this.db.db
+            .prepare(
+              `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(uuid(), convId, userId, fileName, absPath, mimeType, vidBuf.length, sha256Hex(vidBuf), Date.now());
+          return {
+            output: {
+              ...genRes,
+              path: absPath,
+              fileName,
+              mimeType,
+              sizeBytes: vidBuf.length,
+              sentToChat: true,
+            },
+            videoAttachment: {
+              path: absPath,
+              fileName,
+              mimeType,
+              sizeBytes: vidBuf.length,
+              ...(caption ? { caption } : {}),
+            },
+          };
+        } catch (err) {
+          return {
+            output: {
+              ...genRes,
+              sentToChat: false,
+              downloadWarning: err instanceof Error ? err.message : String(err),
+            },
+          };
+        }
+      }
+      return { output: genRes };
+    }
+
+    if (toolName === 'SendVoiceNote' || toolName === 'send_voice_note') {
+      const spokenText = stripMarkdownForSpeech(String(args.text ?? ''));
+      if (!spokenText) {
+        return { output: { ok: false, error: 'text is required' }, isError: true };
+      }
+      if (spokenText.length > 4000) {
+        return {
+          output: { ok: false, error: 'Voice note text is too long (max 4000 characters); keep it concise.' },
+          isError: true,
+        };
+      }
+      const agentRec = this.db.getAgentRecord(agentId);
+      const botVoice =
+        (typeof agentRec?.voice?.voiceId === 'string' && agentRec.voice.voiceId.trim()) ||
+        (typeof agentRec?.voice?.id === 'string' && agentRec.voice.id.trim()) ||
+        undefined;
+      const botSpeed =
+        typeof agentRec?.voice?.speed === 'number' && Number.isFinite(agentRec.voice.speed)
+          ? Math.round(Math.max(0.5, Math.min(2.0, agentRec.voice.speed)) * 100) / 100
+          : undefined;
+      const requestedVoice =
+        (typeof args.voice === 'string' && args.voice.trim()) || botVoice || undefined;
+      const speed =
+        typeof args.speed === 'number' && Number.isFinite(args.speed)
+          ? Math.round(Math.max(0.5, Math.min(2.0, args.speed)) * 100) / 100
+          : botSpeed;
+
+      const cfg = readVoiceConfig(this.db.dataDir);
+      let audioBuf: Buffer;
+      let contentType: string;
+      let resolvedVoice = requestedVoice ?? '';
+      let resolvedModel = '';
+
+      if (cfg?.tts?.endpoint?.trim() && cfg.tts.enabled !== false) {
+        const res = await synthesizeSpeechDirect(cfg, {
+          text: spokenText,
+          voice: requestedVoice,
+          speed,
+          dataDir: this.db.dataDir,
+          fetchImpl: this.hooks.fetchImpl,
+        });
+        if (!res.ok) {
+          return { output: { ok: false, error: res.error }, isError: true };
+        }
+        audioBuf = res.buffer;
+        contentType = res.contentType;
+        resolvedVoice = res.voice;
+        resolvedModel = res.model;
+      } else if (isTtsConfigured(this.db.dataDir)) {
+        const res = await synthesizeSpeechAudio({
+          text: spokenText,
+          voice: requestedVoice,
+          speed,
+          fetchImpl: this.hooks.fetchImpl,
+        });
+        if (res.isFallback || res.buffer.length === 0) {
+          return { output: { ok: false, error: 'TTS service (ROKBOT_TTS_URL) is unreachable.' }, isError: true };
+        }
+        audioBuf = res.buffer;
+        contentType = res.contentType;
+        resolvedModel = 'rokbot-tts';
+      } else {
+        return {
+          output: { ok: false, error: 'No TTS provider is configured in Voice & Media (/admin/#/media).' },
+          isError: true,
+        };
+      }
+
+      const ctLower = contentType.toLowerCase();
+      const ext = ctLower.includes('wav')
+        ? 'wav'
+        : ctLower.includes('ogg')
+          ? 'ogg'
+          : ctLower.includes('mp4') || ctLower.includes('m4a')
+            ? 'm4a'
+            : 'mp3';
+
+      let durationMs = 0;
+      if (ext === 'wav' && audioBuf.length >= 44 && audioBuf.toString('ascii', 0, 4) === 'RIFF' && audioBuf.toString('ascii', 8, 12) === 'WAVE') {
+        const byteRate = audioBuf.readUInt32LE(28);
+        if (byteRate > 0) {
+          let offset = 12;
+          let dataBytes = 0;
+          while (offset + 8 <= audioBuf.length) {
+            const chunkId = audioBuf.toString('ascii', offset, offset + 4);
+            const chunkSize = audioBuf.readUInt32LE(offset + 4);
+            if (chunkId === 'data') {
+              dataBytes = Math.min(chunkSize, Math.max(0, audioBuf.length - offset - 8));
+              break;
+            }
+            offset += 8 + chunkSize + (chunkSize % 2);
+          }
+          if (dataBytes > 0) {
+            durationMs = Math.max(250, Math.round((dataBytes / byteRate) * 1000));
+          }
+        }
+      }
+      if (durationMs <= 0) {
+        durationMs = estimateMp3DurationMs(audioBuf, spokenText, speed ?? 1.0);
+      }
+
+      const attDir = path.join(this.db.agentsDir, convId, 'attachments');
+      fs.mkdirSync(attDir, { recursive: true });
+      const fileName = `${Date.now()}-${uuid().slice(0, 8)}-voice_note.${ext}`;
+      const absPath = path.join(attDir, fileName);
+      fs.writeFileSync(absPath, audioBuf);
+
+      this.db.db
+        .prepare(
+          `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(uuid(), convId, userId, fileName, absPath, contentType, audioBuf.length, sha256Hex(audioBuf), Date.now());
+
+      return {
+        output: {
+          ok: true,
+          path: absPath,
+          fileName,
+          mimeType: contentType,
+          sizeBytes: audioBuf.length,
+          durationMs,
+          voice: resolvedVoice,
+          model: resolvedModel,
+          transcript: spokenText,
+          sentToChat: true,
+          note: 'Voice note already delivered to chat. End the turn silently without sending a redundant confirmation message or repeating the spoken text unless the user also asked for text.',
+        },
+        voiceAttachment: {
+          path: absPath,
+          fileName,
+          mimeType: contentType,
+          sizeBytes: audioBuf.length,
+          durationMs,
+          transcript: spokenText,
+        },
+      };
+    }
+
+    if (toolName === 'TranscribeAudio' || toolName === 'transcribe_audio') {
+      const rawPath = String(args.path ?? '').trim();
+      if (!rawPath) return { output: { ok: false, error: 'path is required' }, isError: true };
+      const resolved = path.resolve(rawPath);
+      const agentRoot = path.resolve(this.db.agentsDir, convId);
+      const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
+      if (!fs.existsSync(resolved)) {
+        return { output: { ok: false, error: 'file not found' }, isError: true };
+      }
+      const lst = fs.lstatSync(resolved);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        return { output: { ok: false, error: 'symlinks and non-regular files are forbidden' }, isError: true };
+      }
+      const realPath = fs.realpathSync(resolved);
+      if (!realPath.startsWith(realRoot + path.sep)) {
+        return { output: { ok: false, error: 'path outside agent storage' }, isError: true };
+      }
+      const stat = fs.statSync(realPath);
+      if (stat.size > 25 * 1024 * 1024) {
+        return { output: { ok: false, error: `audio file too large (${stat.size} bytes > 25MB)` }, isError: true };
+      }
+      const speechCfg = readSpeechConfig(this.db.dataDir);
+      if (!speechCfg || speechCfg.enabled === false || !speechCfg.endpoint?.trim()) {
+        return {
+          output: {
+            ok: false,
+            error: 'No STT (speech-to-text) provider is configured in Voice & Media (/admin/#/media).',
+          },
+          isError: true,
+        };
+      }
+      const audioBuf = fs.readFileSync(realPath);
+      const mimeType = mimeForFilename(realPath);
+      const res = await transcribeAudioDirect(speechCfg, {
+        audio: audioBuf,
+        mimeType,
+        filename: path.basename(realPath),
+        language: typeof args.language === 'string' && args.language.trim() ? args.language.trim() : undefined,
+        dataDir: this.db.dataDir,
+        fetchImpl: this.hooks.fetchImpl,
+      });
+      if (!res.ok) {
+        return { output: { ok: false, error: res.error }, isError: true };
+      }
+      return {
+        output: {
+          ok: true,
+          path: rawPath,
+          text: res.text,
+          ...(res.language ? { language: res.language } : {}),
+          provider: res.provider,
+        },
+      };
+    }
+
+    if (toolName === 'TransferVoiceCall' || toolName === 'transfer_voice_call' || toolName === 'transfer_the_call') {
+      if (!this.hooks.transferVoiceCallFn) {
+        return { output: { ok: false, error: 'Voice call transfer is unavailable' }, isError: true };
+      }
+      const out = this.hooks.transferVoiceCallFn({
+        fromAgentId: agentId,
+        userId,
+        toAgentId: typeof args.toAgentId === 'string' ? args.toAgentId.trim() : undefined,
+        toAgentName: typeof args.toAgentName === 'string' ? args.toAgentName.trim() : undefined,
+        reason: typeof args.reason === 'string' ? args.reason.trim() : undefined,
+      });
+      return { output: out, isError: !out.ok };
+    }
+
+    if (toolName === 'ListPlugins') {
+      const engine = getPluginEngine(this.db);
+      const installed = engine.listInstalled();
+      const includeMarketplace = args.includeMarketplace === true;
+      const query = typeof args.query === 'string' ? args.query.trim() : '';
+      return {
+        output: {
+          ok: true,
+          installed,
+          ...(includeMarketplace ? { marketplace: engine.listMarketplace(query) } : {}),
+        },
+      };
+    }
+
+    if (toolName === 'ManagePlugin') {
+      const user = this.db.getUserById(userId);
+      if (user?.role !== 'admin') {
+        return { output: { ok: false, error: 'Admin role required to manage plugins' }, isError: true };
+      }
+      const action = String(args.action ?? '').trim().toLowerCase();
+      const pluginId = String(args.pluginId ?? '').trim();
+      if (!pluginId) {
+        return { output: { ok: false, error: 'pluginId is required' }, isError: true };
+      }
+      const engine = getPluginEngine(this.db);
+      try {
+        if (args.config && typeof args.config === 'object' && !Array.isArray(args.config) && action !== 'install') {
+          engine.updateConfig(pluginId, args.config as Record<string, unknown>);
+        }
+        if (action === 'enable') {
+          const plugin = engine.togglePlugin(pluginId, true);
+          return { output: { ok: true, action, pluginId, plugin } };
+        }
+        if (action === 'disable') {
+          const plugin = engine.togglePlugin(pluginId, false);
+          return { output: { ok: true, action, pluginId, plugin } };
+        }
+        if (action === 'reload') {
+          const reloaded = await engine.reloadPlugin(pluginId);
+          return { output: { ...reloaded, action } };
+        }
+        if (action === 'install') {
+          const cfg = args.config && typeof args.config === 'object' && !Array.isArray(args.config)
+            ? (args.config as Record<string, unknown>)
+            : undefined;
+          const plugin = engine.installPlugin({ pluginId, config: cfg });
+          return { output: { ok: true, action, pluginId, plugin } };
+        }
+        if (action === 'uninstall') {
+          const out = engine.uninstallPlugin(pluginId);
+          return { output: { ok: true, action, pluginId, ...out } };
+        }
+        return { output: { ok: false, error: `Unsupported plugin action: ${action}` }, isError: true };
+      } catch (err) {
+        return { output: { ok: false, error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
+    if (toolName === 'ReactToMessage' || toolName === 'react_to_message' || toolName === 'add_reaction') {
+      const emoji = String(args.emoji ?? args.reaction ?? '').trim();
+      if (emoji.length < 1 || emoji.length > 32) {
+        return { output: { ok: false, error: 'emoji must be 1..32 characters' }, isError: true };
+      }
+      const actionRaw = typeof args.action === 'string' && args.action.trim() ? args.action.trim().toLowerCase() : 'add';
+      if (!['add', 'remove', 'toggle'].includes(actionRaw)) {
+        return { output: { ok: false, error: 'action must be add|remove|toggle' }, isError: true };
+      }
+      const requestedId =
+        (typeof args.entryId === 'string' && args.entryId.trim()) ||
+        (typeof args.messageId === 'string' && args.messageId.trim()) ||
+        '';
+      let entry = requestedId ? this.db.getTranscriptEntry(convId, requestedId) : null;
+      if (!entry && !requestedId) {
+        const tail = this.db.getTranscriptTail(convId, undefined, 40).entries;
+        for (let i = tail.length - 1; i >= 0; i--) {
+          const e = tail[i]!;
+          if (
+            (e.kind === 'message' && (e as { role?: string }).role === 'user') ||
+            e.kind === 'user-attachment'
+          ) {
+            entry = e;
+            break;
+          }
+        }
+        if (!entry) {
+          for (let i = tail.length - 1; i >= 0; i--) {
+            const e = tail[i]!;
+            if (e.kind === 'message' || e.kind === 'send-message') {
+              entry = e;
+              break;
+            }
+          }
+        }
+      }
+      if (!entry || !entry.id) {
+        return { output: { ok: false, error: 'Target message not found' }, isError: true };
+      }
+      const reactorId = `agent:${agentId}`;
+      const reactions: Record<string, string[]> = {};
+      const prev = (entry as { reactions?: unknown }).reactions;
+      if (prev && typeof prev === 'object') {
+        for (const [k, v] of Object.entries(prev as Record<string, unknown>)) {
+          if (Array.isArray(v)) reactions[k] = [...new Set(v.filter((x): x is string => typeof x === 'string'))];
+        }
+      }
+      const users = reactions[emoji] ?? [];
+      const has = users.includes(reactorId);
+      const reacted = actionRaw === 'toggle' ? !has : actionRaw === 'add';
+      const next = users.filter((u) => u !== reactorId);
+      if (reacted) next.push(reactorId);
+      if (next.length > 0) reactions[emoji] = next;
+      else delete reactions[emoji];
+
+      const updated = this.db.updateTranscriptEntry(convId, { ...entry, reactions });
+      const convOwnerUserId = this.db.getAgentRecord(convId)?.ownerUserId ?? userId;
+      this.hooks.onTranscriptUpdated?.(convId, convOwnerUserId, updated);
+      return {
+        output: {
+          ok: true,
+          agentId: convId,
+          entryId: entry.id,
+          emoji,
+          reacted,
+          reactions: (updated as { reactions?: Record<string, string[]> }).reactions ?? {},
+        },
+      };
     }
 
     if (toolName === 'SendToUser') {
@@ -2877,6 +3744,7 @@ export class ToolRunner {
           content,
           requestId: opts?.requestId,
           author: opts?.author,
+          ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
         });
         return { output: res, isError: !res.ok };
       }
@@ -2923,7 +3791,7 @@ export class ToolRunner {
       const allowedRoots = [
         fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot,
         fs.existsSync(userMemRoot) ? fs.realpathSync(userMemRoot) : userMemRoot,
-        path.resolve(this.db.userMemoryDir),
+        fs.existsSync(this.db.userMemoryDir) ? fs.realpathSync(this.db.userMemoryDir) : path.resolve(this.db.userMemoryDir),
       ];
       if (!fs.existsSync(resolved)) {
         return { output: { error: 'host file not found' }, isError: true };
@@ -2936,22 +3804,38 @@ export class ToolRunner {
       if (!allowedRoots.some((root) => realResolved.startsWith(root + path.sep) || realResolved === root)) {
         return { output: { error: 'hostPath outside allowed agent/memory directories' }, isError: true };
       }
-      const buf = fs.readFileSync(resolved);
+      const buf = fs.readFileSync(realResolved);
       const base = path.basename(resolved);
       const boxPath =
         typeof args.boxPath === 'string' && args.boxPath.trim()
           ? args.boxPath.trim()
           : `/workspace/${base}`;
-      const writeRes = await this.withBoxClientRetry(convId, userId, (client) =>
-        client.writeFileChunk({
-          path: boxPath,
-          offset: 0,
-          data: buf.toString('base64'),
-          truncate: true,
-          mkdirs: true,
-          final: true,
-        }),
-      );
+      const CHUNK_SIZE = 4 * 1024 * 1024;
+      const writeRes = await this.withBoxClientRetry(convId, userId, async (client) => {
+        let last: unknown = null;
+        if (buf.length === 0) {
+          return client.writeFileChunk({
+            path: boxPath,
+            offset: 0,
+            data: '',
+            truncate: true,
+            mkdirs: true,
+            final: true,
+          });
+        }
+        for (let offset = 0; offset < buf.length; offset += CHUNK_SIZE) {
+          const end = Math.min(buf.length, offset + CHUNK_SIZE);
+          last = await client.writeFileChunk({
+            path: boxPath,
+            offset,
+            data: buf.subarray(offset, end).toString('base64'),
+            truncate: offset === 0,
+            mkdirs: offset === 0,
+            final: end >= buf.length,
+          });
+        }
+        return last;
+      });
       if (writeRes.missing) {
         return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
       }
@@ -3115,8 +3999,12 @@ export class ToolRunner {
       }
       const explicitSkillId = typeof args.skillId === 'string' && args.skillId.trim() ? args.skillId.trim() : null;
       const existing = explicitSkillId
-        ? (this.db.db.prepare('SELECT id, description, content FROM skills WHERE id = ?').get(explicitSkillId) as Record<string, unknown> | undefined)
-        : (this.db.db.prepare('SELECT id, description, content FROM skills WHERE agent_id = ? AND name = ?').get(convId, skillName) as Record<string, unknown> | undefined);
+        ? (this.db.db
+            .prepare('SELECT id, description, content FROM skills WHERE id = ? AND agent_id = ?')
+            .get(explicitSkillId, agentId) as Record<string, unknown> | undefined)
+        : (this.db.db
+            .prepare('SELECT id, description, content FROM skills WHERE agent_id = ? AND name = ?')
+            .get(agentId, skillName) as Record<string, unknown> | undefined);
       const reviewId = `srev-${uuid().slice(0, 12)}`;
       const now = Date.now();
       this.db.db
@@ -3127,7 +4015,7 @@ export class ToolRunner {
         .run(
           reviewId,
           existing ? String(existing.id) : null,
-          convId,
+          agentId,
           skillName,
           typeof args.description === 'string' ? args.description : existing ? String(existing.description ?? '') : '',
           proposedContent,
@@ -3135,7 +4023,7 @@ export class ToolRunner {
           typeof args.reason === 'string' ? args.reason : '',
           now,
         );
-      this.hooks.onSkillReview?.(convId, reviewId);
+      this.hooks.onSkillReview?.(agentId, reviewId);
       return {
         output: { ok: true, queued: true, reviewId, skillName, status: 'pending' },
       };
@@ -3146,6 +4034,57 @@ export class ToolRunner {
         .prepare('SELECT name, size_bytes, content_type, updated_at_ms FROM library_files WHERE agent_id = ? ORDER BY name ASC')
         .all(agentId);
       return { output: { files: rows } };
+    }
+
+    if (toolName === 'ListAttachments' || toolName === 'list_attachments') {
+      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(50, Math.round(args.limit)))
+        : 20;
+      const kindFilter = typeof args.kind === 'string' && args.kind.trim() ? args.kind.trim().toLowerCase() : 'all';
+      const fetchLimit = kindFilter === 'all' ? limit : 200;
+      const rows = this.db.db
+        .prepare(
+          'SELECT id, file_name, file_path, mime_type, size_bytes, created_at_ms FROM attachments WHERE agent_id = ? ORDER BY created_at_ms DESC LIMIT ?',
+        )
+        .all(convId, fetchLimit) as Array<{
+        id: string;
+        file_name: string;
+        file_path: string;
+        mime_type: string;
+        size_bytes: number;
+        created_at_ms: number;
+      }>;
+      const classifyKind = (fileName: string, mimeType: string): 'audio' | 'image' | 'video' | 'document' => {
+        const m = mimeType.toLowerCase();
+        const ext = path.extname(fileName).toLowerCase();
+        if (m.startsWith('audio/') || ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.aac', '.flac'].includes(ext)) {
+          return 'audio';
+        }
+        if (m.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.avif'].includes(ext)) {
+          return 'image';
+        }
+        if (m.startsWith('video/') || ['.mp4', '.mov', '.mkv', '.avi'].includes(ext)) {
+          return 'video';
+        }
+        return 'document';
+      };
+      const items = rows
+        .map((r) => {
+          const itemKind = classifyKind(r.file_name, r.mime_type);
+          return {
+            id: r.id,
+            fileName: r.file_name,
+            path: r.file_path,
+            mimeType: r.mime_type,
+            kind: itemKind,
+            sizeBytes: r.size_bytes,
+            createdAtMs: r.created_at_ms,
+            exists: fs.existsSync(r.file_path),
+          };
+        })
+        .filter((it) => kindFilter === 'all' || it.kind === kindFilter)
+        .slice(0, limit);
+      return { output: { ok: true, attachments: items } };
     }
 
     if (toolName === 'generate_demo_image') {
@@ -3169,13 +4108,35 @@ export class ToolRunner {
     }
 
     if (toolName === 'load_skill') {
-      const skillId = typeof args.skillId === 'string' ? args.skillId.trim() : '';
+      const skillId = typeof (args.skillId ?? args.id) === 'string' ? String(args.skillId ?? args.id).trim() : '';
       const name = typeof args.name === 'string' ? args.name.trim() : '';
-      const row = (
-        skillId
-          ? this.db.db.prepare('SELECT id, name, description, content FROM skills WHERE id = ?').get(skillId)
-          : this.db.db.prepare('SELECT id, name, description, content FROM skills WHERE LOWER(name) = LOWER(?)').get(name)
-      ) as { id: string; name: string; description: string; content: string } | undefined;
+      if (!skillId && !name) return { output: { error: 'skillId or name is required' }, isError: true };
+      type SkillRow = { id: string; name: string; description: string; content: string };
+      let row: SkillRow | undefined;
+      if (skillId) {
+        row = this.db.db
+          .prepare(
+            `SELECT id, name, description, content FROM skills
+             WHERE (agent_id = ? OR (agent_id IS NULL AND published = 1))
+               AND (id = ? OR LOWER(name) = LOWER(?))
+             ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END,
+                      CASE WHEN agent_id = ? THEN 0 ELSE 1 END
+             LIMIT 1`,
+          )
+          .get(agentId, skillId, skillId, skillId, agentId) as SkillRow | undefined;
+      }
+      if (!row && name) {
+        row = this.db.db
+          .prepare(
+            `SELECT id, name, description, content FROM skills
+             WHERE (agent_id = ? OR (agent_id IS NULL AND published = 1))
+               AND (LOWER(name) = LOWER(?) OR id = ?)
+             ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END,
+                      CASE WHEN agent_id = ? THEN 0 ELSE 1 END
+             LIMIT 1`,
+          )
+          .get(agentId, name, name, name, agentId) as SkillRow | undefined;
+      }
       if (!row) return { output: { error: 'skill not found' }, isError: true };
       return { output: { ok: true, id: row.id, name: row.name, description: row.description, content: row.content } };
     }
@@ -3371,6 +4332,16 @@ export class ToolRunner {
       };
     }
 
+    if (toolName === 'canvas_delete') {
+      const canvasId = String(args.canvasId ?? '').trim();
+      if (!canvasId) return { output: { ok: false, error: 'canvasId is required' }, isError: true };
+      const res = this.db.db.prepare('DELETE FROM canvases WHERE id = ? AND agent_id = ?').run(canvasId, convId);
+      if (res.changes === 0) {
+        return { output: { ok: false, error: `canvas not found: ${canvasId}` }, isError: true };
+      }
+      return { output: { ok: true, deleted: true, canvasId } };
+    }
+
     if (toolName === 'notes_list') {
       return { output: { docs: this.db.listLibraryDocs(convId) } };
     }
@@ -3380,10 +4351,12 @@ export class ToolRunner {
       const content = String(args.content ?? '');
       const docId = typeof args.docId === 'string' && args.docId.trim() ? args.docId.trim() : undefined;
       const format = typeof args.format === 'string' ? args.format : 'markdown';
-      const saved = docId
-        ? this.db.updateLibraryDoc(docId, { title, content, format }) ??
-          this.db.createLibraryDoc({ agentId: convId, userId, title, content, format })
-        : this.db.createLibraryDoc({ agentId: convId, userId, title, content, format });
+      const existing = docId ? this.db.getLibraryDoc(docId) : null;
+      const saved =
+        existing && existing.agentId === convId
+          ? this.db.updateLibraryDoc(existing.id, { title, content, format }) ??
+            this.db.createLibraryDoc({ agentId: convId, userId, title, content, format })
+          : this.db.createLibraryDoc({ agentId: convId, userId, title, content, format });
       return { output: { ok: true, doc: saved } };
     }
 
@@ -3398,6 +4371,16 @@ export class ToolRunner {
         return { output: { error: 'path outside agent storage' }, isError: true };
       }
       if (!fs.existsSync(realPath)) return { output: { error: 'file not found' }, isError: true };
+      const extLower = path.extname(realPath).toLowerCase();
+      if (['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.aac', '.flac'].includes(extLower)) {
+        return {
+          output: {
+            ok: false,
+            error: 'Binary audio file detected; call TranscribeAudio to transcribe audio attachments.',
+          },
+          isError: true,
+        };
+      }
       const buf = fs.readFileSync(realPath);
       const extracted = extractDocumentText(buf, realPath);
       const maxChars = typeof args.maxChars === 'number' ? Math.max(200, Math.min(200_000, args.maxChars)) : 32_768;
@@ -3418,9 +4401,17 @@ export class ToolRunner {
     if (toolName === 'search_transcripts') {
       const query = String(args.query ?? '').trim();
       const targetAgentId = typeof args.agentId === 'string' && args.agentId ? args.agentId : undefined;
-      const agents = targetAgentId
-        ? [this.db.getAgentRecord(targetAgentId)].filter((a): a is NonNullable<typeof a> => Boolean(a))
-        : this.db.listAgentRecordsForUser(userId, 'member');
+      const userRole = this.db.getUserById(userId)?.role ?? 'member';
+      let agents: NonNullable<ReturnType<typeof this.db.getAgentRecord>>[];
+      if (targetAgentId) {
+        if (!this.db.canUserAccessAgent(userId, userRole, targetAgentId)) {
+          return { output: { error: 'agent not found or inaccessible' }, isError: true };
+        }
+        const rec = this.db.getAgentRecord(targetAgentId);
+        agents = rec ? [rec] : [];
+      } else {
+        agents = this.db.listAgentRecordsForUser(userId, userRole);
+      }
       const res = this.db.searchTranscriptEntries({
         agents,
         query,
@@ -3469,7 +4460,7 @@ export class ToolRunner {
       if (!subagentId) return { output: { error: 'subagentId required' }, isError: true };
       if (!this.hooks.awaitSubagentFn) return { output: { error: 'Subagent runtime unavailable' }, isError: true };
       const timeoutMs = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) ? args.timeoutMs : undefined;
-      const outcome = await this.hooks.awaitSubagentFn(subagentId, timeoutMs);
+      const outcome = await this.hooks.awaitSubagentFn(subagentId, timeoutMs, agentId);
       if (outcome === null) {
         return { output: { ok: false, subagentId, status: 'unknown_or_timeout' }, isError: false };
       }
@@ -3481,7 +4472,7 @@ export class ToolRunner {
       const message = String(args.message ?? '').trim();
       if (!subagentId || !message) return { output: { error: 'subagentId and message required' }, isError: true };
       if (!this.hooks.steerSubagentFn) return { output: { error: 'Subagent runtime unavailable' }, isError: true };
-      const res = this.hooks.steerSubagentFn(subagentId, message);
+      const res = this.hooks.steerSubagentFn(subagentId, message, agentId);
       return { output: res, isError: !res.ok };
     }
 
@@ -3490,7 +4481,7 @@ export class ToolRunner {
       if (!subagentId) return { output: { error: 'subagentId required' }, isError: true };
       if (!this.hooks.stopSubagentFn) return { output: { error: 'Subagent runtime unavailable' }, isError: true };
       const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined;
-      const stopped = this.hooks.stopSubagentFn(subagentId, reason);
+      const stopped = this.hooks.stopSubagentFn(subagentId, reason, agentId);
       return { output: { ok: stopped, subagentId, status: stopped ? 'aborted' : 'not-running' } };
     }
 
@@ -3532,11 +4523,11 @@ export class ToolRunner {
       const now = Date.now();
       this.db.db
         .prepare(
-          `INSERT INTO proactive_configs (agent_id, enabled, cooldown_minutes, prompt_hint, updated_at_ms)
+          `INSERT INTO proactive_configs (agent_id, enabled, cooldown_minutes, custom_hint, updated_at_ms)
            VALUES (?, ?, 60, ?, ?)
            ON CONFLICT(agent_id) DO UPDATE SET
              enabled = excluded.enabled,
-             prompt_hint = excluded.prompt_hint,
+             custom_hint = excluded.custom_hint,
              updated_at_ms = excluded.updated_at_ms`,
         )
         .run(convId, enabled ? 1 : 0, promptHint, now);
@@ -3760,6 +4751,12 @@ export class ToolRunner {
               return { output: { error: 'path and non-empty oldString are required' }, isError: true };
             }
             const readRes = await client.readFileChunk(filePath, 0, 4 * 1024 * 1024);
+            if (!readRes.eof) {
+              return {
+                output: { error: `File exceeds 4 MiB edit limit (${readRes.size ?? 'unknown'} bytes): ${filePath}` },
+                isError: true,
+              };
+            }
             const original = Buffer.from(readRes.data, 'base64').toString('utf8');
             const occurrences = original.split(oldString).length - 1;
             if (occurrences === 0) {
@@ -3793,7 +4790,9 @@ export class ToolRunner {
 
           if (toolName === 'box_glob') {
             const pattern = String(args.pattern ?? '').trim();
-            const basePath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const rawBasePath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const basePath =
+              client instanceof HostLocalBoxClient ? client.resolvePath(rawBasePath) : rawBasePath;
             const maxResults =
               typeof args.maxResults === 'number' ? Math.max(1, Math.min(500, Math.floor(args.maxResults))) : 100;
             if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
@@ -3818,7 +4817,9 @@ export class ToolRunner {
 
           if (toolName === 'box_grep') {
             const pattern = String(args.pattern ?? '');
-            const searchPath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const rawSearchPath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const searchPath =
+              client instanceof HostLocalBoxClient ? client.resolvePath(rawSearchPath) : rawSearchPath;
             const glob = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : '';
             const caseInsensitive = args.caseInsensitive === true;
             const maxResults =
@@ -3932,7 +4933,8 @@ export class ToolRunner {
       const action = this.normalizeCuaAction(toolName);
       const computerId = typeof args.computerId === 'string' && args.computerId ? args.computerId : 'local';
       const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 15_000;
-      const result = await this.cuaRelay.dispatchCommand(computerId, action, args, timeoutMs);
+      const userRole = this.db.getUserById(userId)?.role ?? 'member';
+      const result = await this.cuaRelay.dispatchCommand(computerId, action, args, timeoutMs, { userId, role: userRole });
 
       if (result.screenshotBase64) {
         const buf = Buffer.from(result.screenshotBase64, 'base64');
@@ -3975,12 +4977,20 @@ export class ToolRunner {
               : undefined;
         if (!md && !docJson && typeof args.canvasId === 'string' && args.canvasId.trim()) {
           const cRow = this.db.db
-            .prepare('SELECT title, content FROM canvases WHERE id = ?')
-            .get(args.canvasId.trim()) as { title?: string; content?: string } | undefined;
+            .prepare('SELECT title, html, source_tsx FROM canvases WHERE id = ? AND agent_id = ?')
+            .get(args.canvasId.trim(), convId) as { title?: string; html?: string; source_tsx?: string } | undefined;
           if (!cRow) {
             return { output: { ok: false, error: `Canvas not found: ${args.canvasId}` }, isError: true };
           }
-          md = `# ${cRow.title ?? 'Document'}\n\n${cRow.content ?? ''}`;
+          const bodyText = cRow.html
+            ? cRow.html
+                .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+            : String(cRow.source_tsx ?? '');
+          md = `# ${cRow.title ?? 'Document'}\n\n${bodyText}`;
         }
         const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
         const preset =
@@ -3997,9 +5007,10 @@ export class ToolRunner {
             : undefined;
         const rawName =
           typeof args.fileName === 'string' && args.fileName.trim()
-            ? args.fileName.trim()
+            ? path.basename(args.fileName.trim()).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 80)
             : `${(title || 'document').replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 60)}.pdf`;
-        const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+        const safeBase = rawName || 'document.pdf';
+        const safeName = safeBase.toLowerCase().endsWith('.pdf') ? safeBase : `${safeBase}.pdf`;
         const attDir = path.join(this.db.agentsDir, convId, 'attachments');
         const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`);
 
@@ -4064,12 +5075,12 @@ export class ToolRunner {
         const nextArgs: Record<string, unknown> = { ...args };
         if (typeof nextArgs.canvasId === 'string' && nextArgs.canvasId.trim() && !nextArgs.html && !nextArgs.url) {
           const cRow = this.db.db
-            .prepare('SELECT title, content, compiled_html FROM canvases WHERE id = ?')
-            .get(nextArgs.canvasId.trim()) as { title?: string; content?: string; compiled_html?: string } | undefined;
+            .prepare('SELECT title, html, source_tsx FROM canvases WHERE id = ? AND agent_id = ?')
+            .get(nextArgs.canvasId.trim(), convId) as { title?: string; html?: string; source_tsx?: string } | undefined;
           if (!cRow) {
             return { output: { ok: false, error: `Canvas not found: ${nextArgs.canvasId}` }, isError: true };
           }
-          nextArgs.html = cRow.compiled_html || cRow.content || '';
+          nextArgs.html = cRow.html || '';
           if (!nextArgs.title && cRow.title) nextArgs.title = cRow.title;
         }
         const fetchImpl = this.hooks.fetchImpl;
@@ -4089,9 +5100,10 @@ export class ToolRunner {
           const pdfBuf = Buffer.from(res.output.pdfBase64, 'base64');
           const rawName =
             typeof args.fileName === 'string' && args.fileName.trim()
-              ? args.fileName.trim()
+              ? path.basename(args.fileName.trim()).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 80)
               : `${String(res.output.title || args.title || 'oasis-page').replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 60)}.pdf`;
-          const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+          const safeBase = rawName || 'oasis-page.pdf';
+          const safeName = safeBase.toLowerCase().endsWith('.pdf') ? safeBase : `${safeBase}.pdf`;
           const attDir = path.join(this.db.agentsDir, convId, 'attachments');
           fs.mkdirSync(attDir, { recursive: true });
           const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`);
@@ -4115,9 +5127,10 @@ export class ToolRunner {
         const pngBuf = Buffer.from(res.output.pngBase64, 'base64');
         const rawName =
           typeof args.fileName === 'string' && args.fileName.trim()
-            ? args.fileName.trim()
+            ? path.basename(args.fileName.trim()).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 80)
             : `oasis-render-${Date.now()}.png`;
-        const safeName = rawName.toLowerCase().endsWith('.png') ? rawName : `${rawName}.png`;
+        const safeBase = rawName || `oasis-render-${Date.now()}.png`;
+        const safeName = safeBase.toLowerCase().endsWith('.png') ? safeBase : `${safeBase}.png`;
         const dims = readImageDimensions(pngBuf);
         const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined;
         const att = this.saveImageAttachment(convId, userId, safeName, pngBuf, 'image/png', dims?.width ?? 0, dims?.height ?? 0, caption);
@@ -4139,6 +5152,17 @@ export class ToolRunner {
       toolName === 'box_browser_tabs' ||
       toolName === 'box_browser_console'
     ) {
+      const resolvedBrowserBox = this.boxManager.resolveBoxForAgent(convId, userId);
+      if (resolvedBrowserBox.kind === 'host') {
+        return {
+          output: {
+            error:
+              'E_NO_BOX_BROWSER: box_browser_* requires a container Box with built-in Chromium CDP (unavailable in boxMode=host). Use WebSearch, WebFetch, Oasis, or paired Desktop CUA instead.',
+            code: 'E_NO_BOX_BROWSER',
+          },
+          isError: true,
+        };
+      }
       if (toolName === 'box_browser_navigate' && String(args.action ?? 'goto').toLowerCase() === 'goto') {
         try {
           validateBrowserUrl(String(args.url ?? ''));
@@ -4184,7 +5208,65 @@ export class ToolRunner {
 
     const pluginEngine = getPluginEngine(this.db);
     if (pluginEngine.findEnabledTool(toolName)) {
-      return await pluginEngine.executeTool(agentId, userId, toolName, args);
+      return await pluginEngine.executeTool(agentId, userId, toolName, args, {
+        conversationAgentId: convId,
+        readBoxFile: async (boxPath: string, maxBytes: number) => {
+          const resolvedBox = this.boxManager.resolveBoxForAgent(convId, userId);
+          if (resolvedBox.kind === 'none') {
+            return { ok: false, error: BOX_DISABLED_MSG };
+          }
+          if (resolvedBox.kind === 'unavailable') {
+            return {
+              ok: false,
+              error: resolvedBox.reason ?? 'Bound box is unavailable',
+              code: resolvedBox.errorCode,
+            };
+          }
+          try {
+            const readRes = await this.withBoxClientRetry(convId, userId, async (client) => {
+              const chunks: Buffer[] = [];
+              let offset = 0;
+              let totalRead = 0;
+              const maxPages = Math.ceil((maxBytes + 1) / 1048576) + 2;
+              for (let page = 0; page < maxPages; page++) {
+                const res = await client.readFileChunk(boxPath, offset, 1048576);
+                const chunk = Buffer.from(res.data ?? '', 'base64');
+                if (chunk.length > 0) {
+                  totalRead += chunk.length;
+                  if (totalRead > maxBytes) {
+                    return { tooLarge: true as const, totalRead };
+                  }
+                  chunks.push(chunk);
+                  offset += chunk.length;
+                }
+                if (res.eof || chunk.length === 0 || (res.size > 0 && offset >= res.size)) {
+                  break;
+                }
+              }
+              return { tooLarge: false as const, buf: Buffer.concat(chunks) };
+            });
+            if (readRes.missing) {
+              return { ok: false, error: BOX_UNCONFIGURED_MSG };
+            }
+            if (readRes.value.tooLarge) {
+              return {
+                ok: false,
+                error: `file exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit (${(readRes.value.totalRead / (1024 * 1024)).toFixed(2)} MiB)`,
+              };
+            }
+            return {
+              ok: true,
+              bytes: readRes.value.buf,
+              fileName: path.posix.basename(boxPath.replace(/\\/g, '/')) || 'image',
+            };
+          } catch (err) {
+            return {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        },
+      });
     }
 
     return { output: { error: `Unknown tool: ${toolName}` }, isError: true };

@@ -4,6 +4,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { buildCodexOAuthHeaders } from '../kernel/model-catalog.js';
 import type { FetchLike } from '../kernel/providers/types.js';
+import { fetchWithTransientRetry, retryTransientAsync } from '../util/fetch-retry.js';
 import { isBlockedIpv4, isBlockedIpv6 } from './link-preview.js';
 
 export type ExternalOAuthResolver = (accountId: string) => Promise<{
@@ -76,6 +77,7 @@ export interface VoiceFileConfig {
   version?: number;
   enabled?: boolean;
   tts?: {
+    enabled?: boolean;
     provider?: string;
     endpoint?: string;
     model?: string;
@@ -118,6 +120,70 @@ export function readVoiceConfig(dataDir: string): VoiceFileConfig | null {
 
 export function isVoiceCallsEnabled(dataDir: string): boolean {
   return readVoiceConfig(dataDir)?.enabled === true;
+}
+
+export function isTtsConfigured(dataDir: string): boolean {
+  const cfg = readVoiceConfig(dataDir);
+  if (cfg?.tts?.endpoint?.trim() && cfg.tts.enabled !== false) {
+    return true;
+  }
+  const envUrl = process.env.ROKBOT_TTS_URL?.trim();
+  if (envUrl && !['0', 'off', 'false'].includes(envUrl.toLowerCase())) {
+    return true;
+  }
+  return false;
+}
+
+export function isSttConfigured(dataDir: string): boolean {
+  const cfg = readSpeechConfig(dataDir);
+  return Boolean(cfg && cfg.enabled !== false && cfg.endpoint?.trim());
+}
+
+export function isImageGenConfigured(dataDir: string): boolean {
+  const cfg = readMediaConfig(dataDir);
+  if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
+    return false;
+  }
+  const providerIds = new Set<string>();
+  for (const p of cfg.providers) {
+    if (!p || typeof p.id !== 'string' || p.enabled === false) continue;
+    if (
+      p.adapter !== 'openai-images' &&
+      p.adapter !== 'chatgpt-codex-images' &&
+      p.adapter !== 'openrouter-images'
+    ) continue;
+    if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
+    providerIds.add(p.id);
+  }
+  return cfg.models.some((m) => m && m.enabled !== false && m.kind === 'image' && providerIds.has(m.providerId));
+}
+
+export function isVideoGenConfigured(dataDir: string): boolean {
+  const cfg = readMediaConfig(dataDir);
+  if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
+    return false;
+  }
+  const providerIds = new Set<string>();
+  for (const p of cfg.providers) {
+    if (!p || typeof p.id !== 'string' || p.enabled === false) continue;
+    if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
+    providerIds.add(p.id);
+  }
+  return cfg.models.some((m) => m && m.enabled !== false && m.kind === 'video' && providerIds.has(m.providerId));
+}
+
+export function getConfiguredMediaCapabilities(dataDir: string): {
+  tts: boolean;
+  stt: boolean;
+  image: boolean;
+  video: boolean;
+} {
+  return {
+    tts: isTtsConfigured(dataDir),
+    stt: isSttConfigured(dataDir),
+    image: isImageGenConfigured(dataDir),
+    video: isVideoGenConfigured(dataDir),
+  };
 }
 
 export function getVoiceOptions(dataDir: string): {
@@ -323,22 +389,51 @@ export async function synthesizeSpeechDirect(
     target.provider === 'fish' ||
     (/fish\.audio/i.test(endpoint) && !endpoint.includes('/v1/audio/speech')) ||
     endpoint.endsWith('/v1/tts');
+  const isElevenLabs =
+    target.provider === 'elevenlabs' ||
+    /elevenlabs\.io/i.test(endpoint) ||
+    /\/text-to-speech(\/|$)/i.test(endpoint);
   const isOpenRouterTts = target.provider === 'openrouter' || /openrouter\.ai/i.test(endpoint);
 
-  const modelName = cfg.tts?.model || (isFish ? 's3-pro-free' : isOpenRouterTts ? 'resembleai/chatterbox-multilingual' : 'tts-1');
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-    ...(isOpenRouterTts ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' } : {}),
-  };
+  const modelName =
+    cfg.tts?.model ||
+    (isFish
+      ? 's3-pro-free'
+      : isElevenLabs
+        ? 'eleven_multilingual_v2'
+        : isOpenRouterTts
+          ? 'resembleai/chatterbox-multilingual'
+          : 'tts-1');
+  const fishRefId = target.referenceId || (isFish && target.voice ? target.voice : '');
+  const elevenVoiceId =
+    (target.voice && target.voice !== 'alloy' ? target.voice : '') ||
+    target.referenceId ||
+    cfg.tts?.voice?.trim() ||
+    '21m00Tcm4TlvDq8ikWAM';
+  const resolvedVoice = isFish
+    ? (fishRefId || '')
+    : isElevenLabs
+      ? elevenVoiceId
+      : (target.voice || target.referenceId || (isOpenRouterTts ? 'default' : 'alloy'));
+  const targetEndpoint = isElevenLabs && /\/text-to-speech\/?$/i.test(endpoint)
+    ? `${endpoint.replace(/\/+$/, '')}/${encodeURIComponent(elevenVoiceId)}`
+    : endpoint;
+
+  const headers: Record<string, string> = isElevenLabs
+    ? {
+        'Content-Type': 'application/json',
+        Accept: 'audio/mpeg',
+        ...(apiKey ? { 'xi-api-key': apiKey } : {}),
+      }
+    : {
+        'Content-Type': 'application/json',
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        ...(isOpenRouterTts ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' } : {}),
+      };
   if (isFish && modelName) {
     headers.model = modelName;
   }
 
-  const fishRefId = target.referenceId || (isFish && target.voice ? target.voice : '');
-  const resolvedVoice = isFish
-    ? (fishRefId || '')
-    : (target.voice || target.referenceId || (isOpenRouterTts ? 'default' : 'alloy'));
   const body = isFish
     ? JSON.stringify({
         text: opts.text,
@@ -347,16 +442,27 @@ export async function synthesizeSpeechDirect(
         prosody: { speed },
         ...(fishRefId ? { reference_id: fishRefId } : {}),
       })
-    : JSON.stringify({
-        model: modelName,
-        input: opts.text,
-        voice: resolvedVoice || 'alloy',
-        speed,
-        response_format: 'mp3',
-      });
+    : isElevenLabs
+      ? JSON.stringify({
+          text: opts.text,
+          model_id: modelName,
+          ...(speed !== 1.0 ? { voice_settings: { stability: 0.5, similarity_boost: 0.75, speed } } : {}),
+        })
+      : JSON.stringify({
+          model: modelName,
+          input: opts.text,
+          voice: resolvedVoice || 'alloy',
+          speed,
+          response_format: 'mp3',
+        });
 
   try {
-    const resp = await fetchFn(endpoint, { method: 'POST', headers, body, signal });
+    const resp = await fetchWithTransientRetry(
+      fetchFn,
+      targetEndpoint,
+      { method: 'POST', headers, body, signal },
+      { delaysMs: [350, 1000], signal },
+    );
     if (!resp.ok) {
       const detail = await readErrorSnippet(resp);
       return {
@@ -378,7 +484,12 @@ export async function synthesizeSpeechDirect(
         (typeof json?.data?.[0]?.url === 'string' && json.data[0].url.trim()) ||
         '';
       if (dlUrl) {
-        const audioResp = await fetchFn(dlUrl, { method: 'GET', signal });
+        const audioResp = await fetchWithTransientRetry(
+          fetchFn,
+          dlUrl,
+          { method: 'GET', signal },
+          { delaysMs: [350, 1000], signal, retryOn5xx: true },
+        );
         if (!audioResp.ok) {
           return { ok: false, status: audioResp.status, error: `Failed to download TTS audio URL (HTTP ${audioResp.status})` };
         }
@@ -424,7 +535,10 @@ export async function synthesizeSpeechFromConfig(
   },
 ): Promise<{ buffer: Buffer; contentType: string; isFallback: false } | null> {
   const cfg = readVoiceConfig(dataDir);
-  if (!cfg || !cfg.tts?.endpoint?.trim() || cfg.enabled === false) {
+  if (!cfg || !cfg.tts?.endpoint?.trim()) {
+    return null;
+  }
+  if (cfg.tts.enabled === false) {
     return null;
   }
   const result = await synthesizeSpeechDirect(cfg, { ...opts, dataDir });
@@ -536,6 +650,130 @@ export async function transcribeAudioDirect(
   const timeoutSig = AbortSignal.timeout(timeoutMs);
   const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
 
+  const isDeepgram =
+    cfg.provider === 'deepgram' ||
+    /api\.deepgram\.com/i.test(endpoint) ||
+    /\/v1\/listen\/?$/i.test(endpoint);
+  const isFishAsr =
+    cfg.provider === 'fish' ||
+    (/fish\.audio/i.test(endpoint) && /\/asr\/?$/i.test(endpoint));
+
+  if (isDeepgram) {
+    let dgUrl: URL;
+    try {
+      dgUrl = new URL(endpoint);
+    } catch {
+      return { ok: false, error: `Invalid Deepgram STT endpoint: ${endpoint}` };
+    }
+    if (!dgUrl.searchParams.has('model')) {
+      dgUrl.searchParams.set('model', cfg.model?.trim() || 'nova-2');
+    }
+    if (!dgUrl.searchParams.has('smart_format')) {
+      dgUrl.searchParams.set('smart_format', 'true');
+    }
+    if (language && language.toLowerCase() !== 'auto') {
+      if (!dgUrl.searchParams.has('language')) dgUrl.searchParams.set('language', language);
+    } else if (!dgUrl.searchParams.has('language') && !dgUrl.searchParams.has('detect_language')) {
+      dgUrl.searchParams.set('detect_language', 'true');
+    }
+    try {
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        dgUrl.toString(),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': mimeType,
+            Accept: 'application/json',
+            ...(authToken ? { Authorization: `Token ${authToken}` } : {}),
+          },
+          body: new Uint8Array(opts.audio),
+          signal,
+        },
+        { delaysMs: [350, 1000], signal },
+      );
+      if (!resp.ok) {
+        const detail = await readErrorSnippet(resp);
+        return {
+          ok: false,
+          status: resp.status,
+          error: detail ? `STT HTTP ${resp.status}: ${detail}` : `STT HTTP ${resp.status}`,
+        };
+      }
+      const json = (await resp.json()) as {
+        results?: {
+          channels?: Array<{
+            detected_language?: unknown;
+            alternatives?: Array<{ transcript?: unknown }>;
+          }>;
+        };
+      };
+      const ch = json?.results?.channels?.[0];
+      const transcript = typeof ch?.alternatives?.[0]?.transcript === 'string' ? ch.alternatives[0].transcript : '';
+      const detectedLang =
+        (typeof ch?.detected_language === 'string' && ch.detected_language.trim()) ||
+        (language && language.toLowerCase() !== 'auto' ? language : undefined);
+      return {
+        ok: true,
+        text: cleanSttTranscript(transcript),
+        ...(detectedLang ? { language: detectedLang } : {}),
+        provider: 'deepgram',
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  if (isFishAsr) {
+    try {
+      const resp = await retryTransientAsync(
+        async () => {
+          const form = new FormData();
+          form.append('audio', new Blob([new Uint8Array(opts.audio)], { type: mimeType }), filename);
+          if (language && language.toLowerCase() !== 'auto') {
+            form.append('language', language);
+          }
+          return await fetchFn(endpoint, {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+            },
+            body: form as unknown as RequestInit['body'],
+            signal,
+          });
+        },
+        { delaysMs: [350, 1000], signal },
+      );
+      if (!resp.ok) {
+        const detail = await readErrorSnippet(resp);
+        return {
+          ok: false,
+          status: resp.status,
+          error: detail ? `STT HTTP ${resp.status}: ${detail}` : `STT HTTP ${resp.status}`,
+        };
+      }
+      const rawText = await resp.text();
+      let parsedText = rawText;
+      let detectedLang: string | undefined = language && language.toLowerCase() !== 'auto' ? language : undefined;
+      try {
+        const json = JSON.parse(rawText) as { text?: unknown; language?: unknown };
+        if (typeof json.text === 'string') parsedText = json.text;
+        if (typeof json.language === 'string' && json.language.trim()) detectedLang = json.language.trim();
+      } catch {
+        // plain text
+      }
+      return {
+        ok: true,
+        text: cleanSttTranscript(parsedText),
+        ...(detectedLang ? { language: detectedLang } : {}),
+        provider: 'fish',
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   if (isOpenRouterStt) {
     const targetOrUrl = endpoint.endsWith('/audio/transcriptions')
       ? endpoint
@@ -556,12 +794,17 @@ export async function transcribeAudioDirect(
       ...(language && language.toLowerCase() !== 'auto' ? { language } : {}),
     };
     try {
-      const resp = await fetchFn(targetOrUrl, {
-        method: 'POST',
-        headers: orHeaders,
-        body: JSON.stringify(orBody),
-        signal,
-      });
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        targetOrUrl,
+        {
+          method: 'POST',
+          headers: orHeaders,
+          body: JSON.stringify(orBody),
+          signal,
+        },
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return {
@@ -591,18 +834,6 @@ export async function transcribeAudioDirect(
     }
   }
 
-  const form = new FormData();
-  form.append('file', new Blob([new Uint8Array(opts.audio)], { type: mimeType }), isCodexDictation ? `audio.${ext}` : filename);
-  if (!isCodexDictation && cfg.model?.trim()) {
-    form.append('model', cfg.model.trim());
-  }
-  if (language && language.toLowerCase() !== 'auto') {
-    form.append('language', language);
-  }
-  if (!isCodexDictation) {
-    form.append('response_format', 'json');
-  }
-
   const targetEndpoint = isCodexDictation
     ? endpoint.replace(/\/codex\/?$/i, '').replace(/\/+$/, '').endsWith('/transcribe')
       ? endpoint
@@ -617,12 +848,32 @@ export async function transcribeAudioDirect(
       };
 
   try {
-    const resp = await fetchFn(targetEndpoint, {
-      method: 'POST',
-      headers,
-      body: form as unknown as RequestInit['body'],
-      signal,
-    });
+    const resp = await retryTransientAsync(
+      async () => {
+        const freshForm = new FormData();
+        freshForm.append(
+          'file',
+          new Blob([new Uint8Array(opts.audio)], { type: mimeType }),
+          isCodexDictation ? `audio.${ext}` : filename,
+        );
+        if (!isCodexDictation && cfg.model?.trim()) {
+          freshForm.append('model', cfg.model.trim());
+        }
+        if (language && language.toLowerCase() !== 'auto') {
+          freshForm.append('language', language);
+        }
+        if (!isCodexDictation) {
+          freshForm.append('response_format', 'json');
+        }
+        return await fetchFn(targetEndpoint, {
+          method: 'POST',
+          headers,
+          body: freshForm as unknown as RequestInit['body'],
+          signal,
+        });
+      },
+      { delaysMs: [350, 1000], signal },
+    );
     if (!resp.ok) {
       const detail = await readErrorSnippet(resp);
       return {
@@ -779,23 +1030,28 @@ export async function generateMediaImageDirect(opts: {
             ? '1:1'
             : undefined;
     try {
-      const resp = await fetchFn(`${cleanOrBase}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'HTTP-Referer': 'https://rokbot.dev',
-          'X-Title': 'RokBot',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        `${cleanOrBase}/chat/completions`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'HTTP-Referer': 'https://rokbot.dev',
+            'X-Title': 'RokBot',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: JSON.stringify({
+            ...(opts.parameters ?? {}),
+            model: opts.model,
+            messages: [{ role: 'user', content: opts.prompt }],
+            modalities: ['image', 'text'],
+            ...(aspectRatio ? { image_config: { aspect_ratio: aspectRatio } } : {}),
+          }),
+          signal,
         },
-        body: JSON.stringify({
-          ...(opts.parameters ?? {}),
-          model: opts.model,
-          messages: [{ role: 'user', content: opts.prompt }],
-          modalities: ['image', 'text'],
-          ...(aspectRatio ? { image_config: { aspect_ratio: aspectRatio } } : {}),
-        }),
-        signal,
-      });
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return {
@@ -838,7 +1094,12 @@ export async function generateMediaImageDirect(opts: {
         }
       }
       if (/^https?:\/\//i.test(imgUrl)) {
-        const imgRes = await fetchFn(imgUrl, { method: 'GET', signal });
+        const imgRes = await fetchWithTransientRetry(
+          fetchFn,
+          imgUrl,
+          { method: 'GET', signal },
+          { delaysMs: [350, 1000], signal, retryOn5xx: true },
+        );
         if (!imgRes.ok) {
           return { ok: false, status: imgRes.status, error: `Failed to download OpenRouter image (HTTP ${imgRes.status})` };
         }
@@ -865,22 +1126,27 @@ export async function generateMediaImageDirect(opts: {
       return { ok: false, error: 'OAuth token missing for chatgpt-codex-images' };
     }
     try {
-      const resp = await fetchFn(`${base}/responses`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...buildCodexOAuthHeaders(authToken, chatgptAccountId, { stream: true }),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        `${base}/responses`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...buildCodexOAuthHeaders(authToken, chatgptAccountId, { stream: true }),
+          },
+          body: JSON.stringify({
+            model: 'gpt-5.4',
+            store: false,
+            stream: true,
+            instructions: 'Generate the requested image using the image_generation tool.',
+            input: [{ role: 'user', content: opts.prompt }],
+            tools: [{ type: 'image_generation', ...(opts.size ? { size: opts.size } : {}) }],
+          }),
+          signal,
         },
-        body: JSON.stringify({
-          model: 'gpt-5.4',
-          store: false,
-          stream: true,
-          instructions: 'Generate the requested image using the image_generation tool.',
-          input: [{ role: 'user', content: opts.prompt }],
-          tools: [{ type: 'image_generation', ...(opts.size ? { size: opts.size } : {}) }],
-        }),
-        signal,
-      });
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return { ok: false, status: resp.status, error: detail ? `Image HTTP ${resp.status}: ${detail}` : `Image HTTP ${resp.status}` };
@@ -934,15 +1200,20 @@ export async function generateMediaImageDirect(opts: {
     ...(opts.size ? { size: opts.size } : {}),
   };
   try {
-    const resp = await fetchFn(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+    const resp = await fetchWithTransientRetry(
+      fetchFn,
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify(bodyObj),
+        signal,
       },
-      body: JSON.stringify(bodyObj),
-      signal,
-    });
+      { delaysMs: [350, 1000], signal },
+    );
     if (!resp.ok) {
       const detail = await readErrorSnippet(resp);
       return { ok: false, status: resp.status, error: detail ? `Image HTTP ${resp.status}: ${detail}` : `Image HTTP ${resp.status}` };
@@ -962,7 +1233,12 @@ export async function generateMediaImageDirect(opts: {
       }
     }
     if (typeof first.url === 'string' && first.url.trim()) {
-      const imgRes = await fetchFn(first.url.trim(), { method: 'GET', signal });
+      const imgRes = await fetchWithTransientRetry(
+        fetchFn,
+        first.url.trim(),
+        { method: 'GET', signal },
+        { delaysMs: [350, 1000], signal, retryOn5xx: true },
+      );
       if (imgRes.ok) {
         const buffer = Buffer.from(await imgRes.arrayBuffer());
         if (buffer.length > 0) {
@@ -979,7 +1255,7 @@ export async function generateMediaImageDirect(opts: {
   }
 }
 
-export async function generateMediaImage(
+export async function generateMediaImageWithResult(
   dataDir: string,
   opts: {
     prompt: string;
@@ -988,10 +1264,13 @@ export async function generateMediaImage(
     fetchImpl?: FetchLike;
     resolveOAuthToken?: ExternalOAuthResolver;
   },
-): Promise<{ buffer: Buffer; mimeType: string; model: string; providerId: string } | null> {
+): Promise<
+  | { ok: true; buffer: Buffer; mimeType: string; model: string; providerId: string }
+  | { ok: false; configured: boolean; error: string }
+> {
   const cfg = readMediaConfig(dataDir);
   if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
-    return null;
+    return { ok: false, configured: false, error: 'No image generation model is configured in Voice & Media (/admin/#/media).' };
   }
   const providersById = new Map<string, MediaProviderConfig>();
   for (const p of cfg.providers) {
@@ -1005,12 +1284,16 @@ export async function generateMediaImage(
     if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
     providersById.set(p.id, p);
   }
-  if (providersById.size === 0) return null;
+  if (providersById.size === 0) {
+    return { ok: false, configured: false, error: 'No image generation model is configured in Voice & Media (/admin/#/media).' };
+  }
 
   const eligibleModels = cfg.models.filter(
     (m) => m && m.enabled !== false && m.kind === 'image' && providersById.has(m.providerId),
   );
-  if (eligibleModels.length === 0) return null;
+  if (eligibleModels.length === 0) {
+    return { ok: false, configured: false, error: 'No image generation model is configured in Voice & Media (/admin/#/media).' };
+  }
 
   const defaultId = cfg.defaults?.image?.trim();
   const ordered = defaultId
@@ -1020,6 +1303,7 @@ export async function generateMediaImage(
       ]
     : eligibleModels;
 
+  let lastError = 'Image generation failed';
   for (const model of ordered) {
     const provider = providersById.get(model.providerId);
     if (!provider) continue;
@@ -1036,10 +1320,26 @@ export async function generateMediaImage(
       dataDir,
     });
     if (res.ok) {
-      return { buffer: res.buffer, mimeType: res.mimeType, model: res.model, providerId: res.providerId };
+      return { ok: true, buffer: res.buffer, mimeType: res.mimeType, model: res.model, providerId: res.providerId };
     }
+    lastError = res.error;
   }
-  return null;
+  return { ok: false, configured: true, error: lastError };
+}
+
+export async function generateMediaImage(
+  dataDir: string,
+  opts: {
+    prompt: string;
+    size?: string;
+    signal?: AbortSignal;
+    fetchImpl?: FetchLike;
+    resolveOAuthToken?: ExternalOAuthResolver;
+  },
+): Promise<{ buffer: Buffer; mimeType: string; model: string; providerId: string } | null> {
+  const res = await generateMediaImageWithResult(dataDir, opts);
+  if (!res.ok) return null;
+  return { buffer: res.buffer, mimeType: res.mimeType, model: res.model, providerId: res.providerId };
 }
 
 function detectImageMime(buf: Buffer): string {
@@ -1142,12 +1442,17 @@ export async function generateMediaVideoDirect(opts: {
   };
 
   try {
-    const resp = await fetchFn(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      signal,
-    });
+    const resp = await fetchWithTransientRetry(
+      fetchFn,
+      endpoint,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal,
+      },
+      { delaysMs: [350], signal },
+    );
     if (!resp.ok) {
       const detail = await readErrorSnippet(resp);
       return {
@@ -1198,15 +1503,20 @@ export async function generateMediaVideoDirect(opts: {
     while (Date.now() < deadline && !signal.aborted) {
       await new Promise((r) => setTimeout(r, pollIntervalMs));
       if (signal.aborted) break;
-      const pollResp = await fetchFn(pollingUrl, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-          ...(isOpenRouter ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' } : {}),
+      const pollResp = await fetchWithTransientRetry(
+        fetchFn,
+        pollingUrl,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+            ...(isOpenRouter ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' } : {}),
+          },
+          signal,
         },
-        signal,
-      });
+        { delaysMs: [350, 1000], signal, retryOn5xx: true },
+      );
       if (!pollResp.ok) {
         const detail = await readErrorSnippet(pollResp);
         return {
@@ -1250,6 +1560,75 @@ export async function generateMediaVideoDirect(opts: {
   }
 }
 
+export async function generateMediaVideoWithResult(
+  dataDir: string,
+  opts: {
+    prompt: string;
+    duration?: number;
+    resolution?: string;
+    aspectRatio?: string;
+    generateAudio?: boolean;
+    waitForCompletion?: boolean;
+    signal?: AbortSignal;
+    fetchImpl?: FetchLike;
+    resolveOAuthToken?: ExternalOAuthResolver;
+  },
+): Promise<
+  | {
+      ok: true;
+      jobId?: string;
+      status: string;
+      videoUrl?: string;
+      pollingUrl?: string;
+      model: string;
+      providerId: string;
+    }
+  | { ok: false; configured: boolean; error: string }
+> {
+  const cfg = readMediaConfig(dataDir);
+  if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
+    return { ok: false, configured: false, error: 'No video generation model is configured in Voice & Media (/admin/#/media).' };
+  }
+  const providersById = new Map<string, MediaProviderConfig>();
+  for (const p of cfg.providers) {
+    if (!p || typeof p.id !== 'string' || p.enabled === false) continue;
+    if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
+    providersById.set(p.id, p);
+  }
+  const eligibleModels = cfg.models.filter(
+    (m) => m && m.enabled !== false && m.kind === 'video' && providersById.has(m.providerId),
+  );
+  if (eligibleModels.length === 0) {
+    return { ok: false, configured: false, error: 'No video generation model is configured in Voice & Media (/admin/#/media).' };
+  }
+  const defaultId = cfg.defaults?.video?.trim();
+  const ordered = defaultId
+    ? [...eligibleModels.filter((m) => m.id === defaultId), ...eligibleModels.filter((m) => m.id !== defaultId)]
+    : eligibleModels;
+  let lastError = 'Video generation failed';
+  for (const model of ordered) {
+    const provider = providersById.get(model.providerId);
+    if (!provider) continue;
+    const res = await generateMediaVideoDirect({
+      provider,
+      model: model.model,
+      prompt: opts.prompt,
+      duration: opts.duration,
+      resolution: opts.resolution,
+      aspectRatio: opts.aspectRatio,
+      generateAudio: opts.generateAudio,
+      waitForCompletion: opts.waitForCompletion,
+      signal: opts.signal,
+      fetchImpl: opts.fetchImpl,
+      resolveOAuthToken: opts.resolveOAuthToken,
+      dataDir,
+    });
+    if (res.ok) return res;
+    lastError = res.error;
+  }
+  return { ok: false, configured: true, error: lastError };
+}
+
 export async function generateMediaVideo(
   dataDir: string,
   opts: {
@@ -1272,44 +1651,8 @@ export async function generateMediaVideo(
   model: string;
   providerId: string;
 } | null> {
-  const cfg = readMediaConfig(dataDir);
-  if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
-    return null;
-  }
-  const providersById = new Map<string, MediaProviderConfig>();
-  for (const p of cfg.providers) {
-    if (!p || typeof p.id !== 'string' || p.enabled === false) continue;
-    if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
-    providersById.set(p.id, p);
-  }
-  const eligibleModels = cfg.models.filter(
-    (m) => m && m.enabled !== false && m.kind === 'video' && providersById.has(m.providerId),
-  );
-  if (eligibleModels.length === 0) return null;
-  const defaultId = cfg.defaults?.video?.trim();
-  const ordered = defaultId
-    ? [...eligibleModels.filter((m) => m.id === defaultId), ...eligibleModels.filter((m) => m.id !== defaultId)]
-    : eligibleModels;
-  for (const model of ordered) {
-    const provider = providersById.get(model.providerId);
-    if (!provider) continue;
-    const res = await generateMediaVideoDirect({
-      provider,
-      model: model.model,
-      prompt: opts.prompt,
-      duration: opts.duration,
-      resolution: opts.resolution,
-      aspectRatio: opts.aspectRatio,
-      generateAudio: opts.generateAudio,
-      waitForCompletion: opts.waitForCompletion,
-      signal: opts.signal,
-      fetchImpl: opts.fetchImpl,
-      resolveOAuthToken: opts.resolveOAuthToken,
-      dataDir,
-    });
-    if (res.ok) return res;
-  }
-  return null;
+  const res = await generateMediaVideoWithResult(dataDir, opts);
+  return res.ok ? res : null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1380,17 +1723,22 @@ export async function runWebSearchDirect(
   try {
     if (adapter === 'tavily') {
       const targetUrl = base ? `${base.replace(/\/search$/i, '')}/search` : 'https://api.tavily.com/search';
-      const resp = await fetchFn(targetUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          api_key: provider.apiKey?.trim() || '',
-          query: cleanQuery,
-          max_results: maxResults,
-          include_answer: true,
-        }),
-        signal,
-      });
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        targetUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            api_key: provider.apiKey?.trim() || '',
+            query: cleanQuery,
+            max_results: maxResults,
+            include_answer: true,
+          }),
+          signal,
+        },
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return { ok: false, results: [], error: detail ? `Tavily HTTP ${resp.status}: ${detail}` : `Tavily HTTP ${resp.status}` };
@@ -1414,14 +1762,19 @@ export async function runWebSearchDirect(
       const u = new URL(base || 'https://api.search.brave.com/res/v1/web/search');
       u.searchParams.set('q', cleanQuery);
       u.searchParams.set('count', String(maxResults));
-      const resp = await fetchFn(u.toString(), {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          ...(provider.apiKey?.trim() ? { 'X-Subscription-Token': provider.apiKey.trim() } : {}),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        u.toString(),
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(provider.apiKey?.trim() ? { 'X-Subscription-Token': provider.apiKey.trim() } : {}),
+          },
+          signal,
         },
-        signal,
-      });
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return { ok: false, results: [], error: detail ? `Brave HTTP ${resp.status}: ${detail}` : `Brave HTTP ${resp.status}` };
@@ -1441,15 +1794,20 @@ export async function runWebSearchDirect(
 
     if (adapter === 'serper') {
       const targetUrl = base || 'https://google.serper.dev/search';
-      const resp = await fetchFn(targetUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(provider.apiKey?.trim() ? { 'X-API-KEY': provider.apiKey.trim() } : {}),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        targetUrl,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(provider.apiKey?.trim() ? { 'X-API-KEY': provider.apiKey.trim() } : {}),
+          },
+          body: JSON.stringify({ q: cleanQuery, num: maxResults }),
+          signal,
         },
-        body: JSON.stringify({ q: cleanQuery, num: maxResults }),
-        signal,
-      });
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return { ok: false, results: [], error: detail ? `Serper HTTP ${resp.status}: ${detail}` : `Serper HTTP ${resp.status}` };
@@ -1475,7 +1833,12 @@ export async function runWebSearchDirect(
       u.searchParams.set('q', cleanQuery);
       u.searchParams.set('format', 'json');
       u.searchParams.set('no_html', '1');
-      const resp = await fetchFn(u.toString(), { method: 'GET', signal });
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        u.toString(),
+        { method: 'GET', signal },
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         return { ok: false, results: [], error: `DuckDuckGo HTTP ${resp.status}` };
       }
@@ -1511,19 +1874,24 @@ export async function runWebSearchDirect(
 
     if (adapter === 'exa') {
       const targetUrl = base ? `${base.replace(/\/search$/i, '')}/search` : 'https://api.exa.ai/search';
-      const resp = await fetchFn(targetUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(provider.apiKey?.trim() ? { 'x-api-key': provider.apiKey.trim() } : {}),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        targetUrl,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(provider.apiKey?.trim() ? { 'x-api-key': provider.apiKey.trim() } : {}),
+          },
+          body: JSON.stringify({
+            query: cleanQuery,
+            numResults: maxResults,
+            contents: { text: { maxCharacters: 1500 } },
+          }),
+          signal,
         },
-        body: JSON.stringify({
-          query: cleanQuery,
-          numResults: maxResults,
-          contents: { text: { maxCharacters: 1500 } },
-        }),
-        signal,
-      });
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return { ok: false, results: [], error: detail ? `Exa HTTP ${resp.status}: ${detail}` : `Exa HTTP ${resp.status}` };
@@ -1546,21 +1914,26 @@ export async function runWebSearchDirect(
     }
 
     if (adapter === 'responses-search') {
-      const resp = await fetchFn(`${base}/responses`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(provider.apiKey?.trim() ? { Authorization: `Bearer ${provider.apiKey.trim()}` } : {}),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        `${base}/responses`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(provider.apiKey?.trim() ? { Authorization: `Bearer ${provider.apiKey.trim()}` } : {}),
+          },
+          body: JSON.stringify({
+            model: provider.model || 'gpt-4o-mini',
+            tools: [{ type: 'web_search' }],
+            tool_choice: 'required',
+            store: false,
+            input: `Search the web for the following query. Return a concise factual answer with source citations.\n${cleanQuery}`,
+          }),
+          signal,
         },
-        body: JSON.stringify({
-          model: provider.model || 'gpt-4o-mini',
-          tools: [{ type: 'web_search' }],
-          tool_choice: 'required',
-          store: false,
-          input: `Search the web for the following query. Return a concise factual answer with source citations.\n${cleanQuery}`,
-        }),
-        signal,
-      });
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return { ok: false, results: [], error: detail ? `Web search HTTP ${resp.status}: ${detail}` : `Web search HTTP ${resp.status}` };
@@ -1594,22 +1967,27 @@ export async function runWebSearchDirect(
     }
 
     if (adapter === 'anthropic-tools') {
-      const resp = await fetchFn(`${base}/messages`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'anthropic-version': '2023-06-01',
-          ...(provider.apiKey?.trim() ? { 'x-api-key': provider.apiKey.trim() } : {}),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        `${base}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'anthropic-version': '2023-06-01',
+            ...(provider.apiKey?.trim() ? { 'x-api-key': provider.apiKey.trim() } : {}),
+          },
+          body: JSON.stringify({
+            model: provider.model || 'claude-sonnet-4-20250514',
+            max_tokens: 4096,
+            tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }],
+            tool_choice: { type: 'auto' },
+            messages: [{ role: 'user', content: `Use web_search to search and summarize: ${cleanQuery}` }],
+          }),
+          signal,
         },
-        body: JSON.stringify({
-          model: provider.model || 'claude-sonnet-4-20250514',
-          max_tokens: 4096,
-          tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }],
-          tool_choice: { type: 'auto' },
-          messages: [{ role: 'user', content: `Use web_search to search and summarize: ${cleanQuery}` }],
-        }),
-        signal,
-      });
+        { delaysMs: [350, 1000], signal },
+      );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return { ok: false, results: [], error: detail ? `Web search HTTP ${resp.status}: ${detail}` : `Web search HTTP ${resp.status}` };
@@ -1634,15 +2012,20 @@ export async function runWebSearchDirect(
     }
 
     const endpointPath = adapter === 'deepseek-tools' ? '/v1/tools/search' : '/search';
-    const resp = await fetchFn(`${base}${endpointPath}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(provider.apiKey?.trim() ? { Authorization: `Bearer ${provider.apiKey.trim()}` } : {}),
+    const resp = await fetchWithTransientRetry(
+      fetchFn,
+      `${base}${endpointPath}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(provider.apiKey?.trim() ? { Authorization: `Bearer ${provider.apiKey.trim()}` } : {}),
+        },
+        body: JSON.stringify({ query: cleanQuery, count: maxResults, need_content: true }),
+        signal,
       },
-      body: JSON.stringify({ query: cleanQuery, count: maxResults, need_content: true }),
-      signal,
-    });
+      { delaysMs: [350, 1000], signal },
+    );
     if (!resp.ok) {
       const detail = await readErrorSnippet(resp);
       return { ok: false, results: [], error: detail ? `Web search HTTP ${resp.status}: ${detail}` : `Web search HTTP ${resp.status}` };
@@ -1775,15 +2158,20 @@ export async function runWebFetch(
     try {
       const base = provider.baseUrl.replace(/\/+$/, '');
       const endpointPath = provider.adapter === 'deepseek-tools' ? '/v1/tools/fetch' : '/fetch';
-      const resp = await fetchFn(`${base}${endpointPath}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(provider.apiKey?.trim() ? { Authorization: `Bearer ${provider.apiKey.trim()}` } : {}),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        `${base}${endpointPath}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(provider.apiKey?.trim() ? { Authorization: `Bearer ${provider.apiKey.trim()}` } : {}),
+          },
+          body: JSON.stringify({ url: targetUrl.toString() }),
+          signal,
         },
-        body: JSON.stringify({ url: targetUrl.toString() }),
-        signal,
-      });
+        { delaysMs: [350], signal },
+      );
       if (resp.ok) {
         const json = (await resp.json()) as { content?: string; title?: string };
         if (typeof json.content === 'string') {
@@ -1806,15 +2194,20 @@ export async function runWebFetch(
     let current = targetUrl;
     let resp: Response | null = null;
     for (let hops = 0; hops < 4; hops++) {
-      resp = await fetchFn(current.toString(), {
-        method: 'GET',
-        headers: {
-          'User-Agent': 'RokBot-Host/1.0',
-          Accept: 'text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8',
+      resp = await fetchWithTransientRetry(
+        fetchFn,
+        current.toString(),
+        {
+          method: 'GET',
+          headers: {
+            'User-Agent': 'RokBot-Host/1.0',
+            Accept: 'text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8',
+          },
+          redirect: 'manual',
+          signal,
         },
-        redirect: 'manual',
-        signal,
-      });
+        { delaysMs: [350, 1000], signal },
+      );
       if (resp.status >= 300 && resp.status < 400) {
         const loc = resp.headers.get('location');
         if (!loc) break;

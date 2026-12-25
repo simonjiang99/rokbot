@@ -6,6 +6,7 @@ import type { BoxMode } from './box/client.js';
 import { runAdminCli, runConfigCli, runDoctorCli } from './cli-commands.js';
 import { installModelRejectionGuard } from './kernel/engine/model-rejection-guard.js';
 import { createHostServer } from './server/app.js';
+import { compileCanvasTsx } from './server/canvas-compiler.js';
 import {
   buildLegacyMigrationPreview,
   importLegacyHostBundle,
@@ -32,6 +33,8 @@ function parseArgs(argv: string[]) {
     hostBoxFullFs?: boolean;
     hostBoxGuiEnabled?: boolean;
     hostBoxVncUrl?: string;
+    hostBoxVncUsername?: string;
+    hostBoxVncPassword?: string;
   } = {
     port: Number(process.env.PORT ?? '18990'),
     host: process.env.HOST ?? '127.0.0.1',
@@ -68,6 +71,10 @@ function parseArgs(argv: string[]) {
       opts.hostBoxGuiEnabled = g !== 'off' && g !== 'false' && g !== '0';
     } else if (a === '--host-box-vnc-url' && argv[i + 1]) {
       opts.hostBoxVncUrl = argv[++i]!;
+    } else if (a === '--host-box-vnc-username' && argv[i + 1]) {
+      opts.hostBoxVncUsername = argv[++i]!;
+    } else if (a === '--host-box-vnc-password' && argv[i + 1]) {
+      opts.hostBoxVncPassword = argv[++i]!;
     } else if (a === '--auto-init') opts.autoInit = true;
     else if (a === '--no-auto-init') opts.autoInit = false;
     else if (a === '--demo') opts.demo = true;
@@ -109,6 +116,9 @@ async function runMigrateLegacyCli(argv: string[]) {
   let includeAttachments = true;
   let includeUsage = false;
   let pauseImportedAutomations = true;
+  let preservePrimaryPassword = false;
+  let includeDevices = false;
+  let rewriteDockerInternalHost = false;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -125,9 +135,41 @@ async function runMigrateLegacyCli(argv: string[]) {
     else if (a === '--no-attachments') includeAttachments = false;
     else if (a === '--include-usage') includeUsage = true;
     else if (a === '--activate-automations') pauseImportedAutomations = false;
+    else if (a === '--preserve-primary-password') preservePrimaryPassword = true;
+    else if (a === '--include-devices') includeDevices = true;
+    else if (a === '--rewrite-docker-host') rewriteDockerInternalHost = true;
     else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: rokbot-host migrate-legacy (--from <path> | --from-url <url> --password <pw> [--username <user>]) [--data ./.data] [--conflict merge|overwrite|skip] [--dry-run] [--no-transcripts] [--no-attachments] [--include-usage] [--activate-automations]',
+        [
+          'Usage: rokbot-host migrate-legacy (--from <path> | --from-url <url> --password <pw> [--username <user>]) [options]',
+          '',
+          'Source options:',
+          '  --from <path>                Legacy data directory, backup.py directory, .tgz/.tar.gz/.zip archive, or bundle JSON',
+          '  --from-url <url>             Pull online from a running legacy Host (full export or compat fallback)',
+          '  --username <user>            Admin username for --from-url (default: auto)',
+          '  --password <pw>              Admin password for --from-url',
+          '',
+          'Target & conflict options:',
+          '  --data <dir>                 Target Host data directory (default: ROKBOT_DATA_DIR or ./.data)',
+          '  --conflict merge|overwrite|skip  Conflict resolution strategy (default: merge)',
+          '  --dry-run                    Parse and print preview summary without writing to target DB',
+          '',
+          'Data scope & compatibility flags:',
+          '  --no-transcripts             Skip importing chat transcript entries',
+          '  --no-attachments             Skip copying attachments and assets',
+          '  --include-usage              Import historical usage/*.jsonl records (preserves original IDs & timestamps)',
+          '  --preserve-primary-password  Copy legacy primary admin scrypt password hash to target primary admin',
+          '  --include-devices            Import active non-revoked paired device token hashes',
+          '  --rewrite-docker-host        Rewrite http(s)://host.docker.internal:* URLs to 127.0.0.1:* (recommended for host mode)',
+          '  --activate-automations       Keep imported automation enabled states (default pauses all imported automations)',
+          '',
+          'Recommended zero-downtime migration (legacy Docker -> native Host):',
+          '  rokbot-host migrate-legacy --from ./legacy-snapshot/data --data /path/to/data \\',
+          '    --conflict overwrite --include-usage --preserve-primary-password \\',
+          '    --include-devices --rewrite-docker-host',
+          '',
+          'Full guide: docs/MIGRATION.md',
+        ].join('\n'),
       );
       process.exit(0);
     }
@@ -190,7 +232,11 @@ async function runMigrateLegacyCli(argv: string[]) {
       server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: pw });
       console.log(`[rokbot-host] Initialized admin account: username=admin`);
     }
-    const adminUser = server.db.getFirstAdminUser();
+    const primaryUsername = bundle.users.find((u) => u.isPrimary || u.id === 'default')?.username ?? 'admin';
+    const adminUser =
+      server.db.getUserByUsername(primaryUsername) ??
+      server.db.getUserByUsername('admin') ??
+      server.db.getFirstAdminUser();
     if (!adminUser) {
       throw new Error('No admin user found in target database');
     }
@@ -211,9 +257,51 @@ async function runMigrateLegacyCli(argv: string[]) {
       },
       adminUser.id,
       bundle,
-      { conflictStrategy, pauseImportedAutomations },
+      {
+        conflictStrategy,
+        pauseImportedAutomations,
+        preservePrimaryPassword,
+        includeDevices,
+        rewriteDockerInternalHost,
+      },
     );
-    console.log(JSON.stringify({ ok: true, preview: { sourceKind: preview.sourceKind, counts: preview.counts }, result }, null, 2));
+
+    // Compile imported canvases that have source_tsx but empty html
+    const pendingCanvases = server.db.db
+      .prepare(
+        "SELECT id, title, source_tsx, html FROM canvases WHERE source_tsx IS NOT NULL AND TRIM(source_tsx) != '' AND (html IS NULL OR TRIM(html) = '')",
+      )
+      .all() as Array<{ id: string; title: string; source_tsx: string; html: string | null }>;
+    let canvasesCompiled = 0;
+    const canvasCompileErrors: string[] = [];
+    const updateCanvasHtml = server.db.db.prepare('UPDATE canvases SET html = ? WHERE id = ?');
+    for (const c of pendingCanvases) {
+      try {
+        const compiled = await compileCanvasTsx(c.source_tsx, c.title || 'Canvas');
+        if (compiled?.html) {
+          updateCanvasHtml.run(compiled.html, c.id);
+          canvasesCompiled += 1;
+        }
+      } catch (err) {
+        const msg = `Canvas ${c.id} (${c.title}) 编译失败: ${err instanceof Error ? err.message : String(err)}`;
+        canvasCompileErrors.push(msg);
+        result.warnings.push(msg);
+      }
+    }
+
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          preview: { sourceKind: preview.sourceKind, counts: preview.counts },
+          result,
+          canvasesCompiled,
+          ...(canvasCompileErrors.length > 0 ? { canvasCompileErrors } : {}),
+        },
+        null,
+        2,
+      ),
+    );
     await server.stop().catch(() => {});
   } finally {
     for (const d of tempDirs) fs.rmSync(d, { recursive: true, force: true });
@@ -270,6 +358,8 @@ async function main() {
     hostBoxFullFs: opts.hostBoxFullFs,
     hostBoxGuiEnabled: opts.hostBoxGuiEnabled,
     hostBoxVncUrl: opts.hostBoxVncUrl,
+    hostBoxVncUsername: opts.hostBoxVncUsername,
+    hostBoxVncPassword: opts.hostBoxVncPassword,
     forceDemoLlm: opts.demo && !process.env.ROKBOT_DEMO_LLM ? undefined : opts.demo,
     onHostUpdatedRestart: (info) => {
       if (restartingForUpdate) return;
@@ -327,7 +417,7 @@ async function main() {
   } else if (boxMode === 'host') {
     const cfg = server.boxManager.getConfig();
     console.log(
-      `[rokbot-host] Box Mode: host (deployment machine) workspace=${cfg.hostWorkspaceDir} fullFs=${cfg.hostFullFs} gui=${cfg.hostGuiEnabled} vnc=${cfg.hostVncUrl || 'disabled'}`,
+      `[rokbot-host] Box Mode: host (deployment machine) workspace=${cfg.hostWorkspaceDir} fullFs=${cfg.hostFullFs} gui=${cfg.hostGuiEnabled} vnc=${cfg.hostVncUrl || 'disabled'}${cfg.hostVncUrl && cfg.hostVncPassword ? ' (auto-auth)' : ''}`,
     );
   } else if (boxMode === 'local') {
     const boxEndpoint = server.boxManager.getDefaultEndpoint();
@@ -365,7 +455,10 @@ async function main() {
     console.log('');
   }
 
+  let stopping = false;
   const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
     await server.stop();
     process.exit(0);
   };
