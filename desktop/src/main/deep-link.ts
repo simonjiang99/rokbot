@@ -15,7 +15,9 @@ const LEGACY_ANCHOR_ALIASES: Record<string, string> = {
   'local-execution': 'computers',
   egress: 'computers',
   'coding-agents': 'plugins',
-  'cua-driver': 'plugins',
+  'cua-driver': 'computers',
+  cua: 'computers',
+  'desktop-control': 'computers',
 };
 
 const VALID_AGENT_ID = /^[A-Za-z0-9._-]{1,256}$/;
@@ -155,8 +157,9 @@ export function parseDeepLink(raw: string): DesktopDeepLink | null {
         parsed.searchParams.get('connectorId')?.trim() ||
         parsed.searchParams.get('connector')?.trim() ||
         undefined;
+      const accountId = parsed.searchParams.get('accountId')?.trim() || undefined;
       const status = parsed.searchParams.get('status')?.trim() || undefined;
-      if (!state && !code && !error && !status) return null;
+      if (!state && !code && !error && !status && !accountId) return null;
       return {
         kind: 'oauth-callback',
         state,
@@ -164,6 +167,7 @@ export function parseDeepLink(raw: string): DesktopDeepLink | null {
         ...(error ? { error } : {}),
         ...(provider ? { provider } : {}),
         ...(connectorId ? { connectorId } : {}),
+        ...(accountId ? { accountId } : {}),
         ...(status ? { status } : {}),
       };
     }

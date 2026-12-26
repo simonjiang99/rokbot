@@ -33,7 +33,7 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('pre-seeds cua-driver plugin as enabled=1 with CUA capabilities and registers desktop computer', async () => {
+  it('exposes native computer control via /local/computers (not plugins) and registers desktop computer', async () => {
     const plugRes = await fetch(`${server.url}/local/plugins`, {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -42,11 +42,7 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
       ok: boolean;
       machines: { plugins: { id: string; name: string; enabled: boolean; capabilities: string[] }[] }[];
     };
-    const cua = plugJson.machines[0]!.plugins.find((p) => p.id === 'cua-driver');
-    expect(cua).toBeTruthy();
-    expect(cua!.enabled).toBe(true);
-    expect(cua!.name).toBe('CUA 图形驱动 / CUA GUI Driver');
-    expect(cua!.capabilities).toEqual(['cua', 'screen', 'input', 'accessibility']);
+    expect(plugJson.machines[0]!.plugins.some((p) => p.id === 'cua-driver')).toBe(false);
 
     const regRes = await fetch(`${server.url}/local/computers/register`, {
       method: 'POST',
@@ -68,13 +64,17 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
       headers: { Authorization: `Bearer ${token}` },
     });
     const listJson = (await listRes.json()) as {
+      computerControlEnabled: boolean;
+      cuaPluginEnabled: boolean;
       computers: { id: string; cuaEnabled: boolean; tools: { name: string }[]; permissions: { screenRecording: string } }[];
     };
+    expect(listJson.computerControlEnabled).toBe(true);
+    expect(listJson.cuaPluginEnabled).toBe(true);
     const mac = listJson.computers.find((c) => c.id === 'macbook-pro-1');
     expect(mac).toBeTruthy();
     expect(mac!.cuaEnabled).toBe(true);
     expect(mac!.permissions.screenRecording).toBe('granted');
-    expect(mac!.tools.length).toBe(15);
+    expect(mac!.tools.length).toBe(16);
   });
 
   it('relays CUA commands to polling desktop via promise-backed queue and handles timeout', async () => {
@@ -279,7 +279,7 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     const norm = normaliseTranscript((await client.getAgentTranscriptTail({ id: 'main' })).entries);
     const apr = norm.find((e) => e.kind === 'approval' && (e as { status: string }).status === 'pending') as { id: string; toolName?: string };
     expect(apr).toBeTruthy();
-    expect(apr.toolName).toBe('plg_cua_driver_cua_screenshot');
+    expect(apr.toolName).toBe('computer_observe');
 
     // Start desktop poll responder in background while approving
     const pngB64 = makeDemoPng(160, 100).toString('base64');
@@ -319,5 +319,108 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     expect(imgCard).toBeTruthy();
     const imgData = await client.readAttachmentImage(imgCard.message.attachments[0]!.path);
     expect(imgData.dataUrl).toBe(`data:image/png;base64,${pngB64}`);
+  });
+
+  it('exposes optional computerId in all CUA_DRIVER_TOOLS and CUA_KERNEL_TOOL_SPECS schemas', () => {
+    expect(CUA_DRIVER_TOOLS).toHaveLength(16);
+    expect(CUA_KERNEL_TOOL_SPECS).toHaveLength(16);
+    for (const tool of CUA_DRIVER_TOOLS) {
+      const props = (tool.inputSchema?.properties ?? {}) as Record<string, { type?: string }>;
+      expect(props.computerId, tool.name).toBeTruthy();
+      expect(props.computerId?.type, tool.name).toBe('string');
+    }
+    for (const spec of CUA_KERNEL_TOOL_SPECS) {
+      const params = (spec.parameters ?? {}) as { properties?: Record<string, { type?: string }> };
+      expect(params.properties?.computerId, spec.name).toBeTruthy();
+      expect(params.properties?.computerId?.type, spec.name).toBe('string');
+    }
+  });
+
+  it('rejects ambiguous implicit default target when multiple CUA-enabled computers are online and routes explicit computerId', async () => {
+    const admin = server.db.getUserByUsername('admin')!;
+    await fetch(`${server.url}/local/computers/register`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'desk-win', label: 'Win Box', hostname: 'win-host', platform: 'win32', cuaEnabled: true }),
+    });
+    await fetch(`${server.url}/local/computers/register`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'desk-linux', label: 'Linux Box', hostname: 'linux-host', platform: 'linux', cuaEnabled: true }),
+    });
+
+    // Omitting computerId (or passing whitespace) fails deterministically instead of racing by last_seen_at_ms.
+    const ambiguous = await server.cuaRelay.dispatchCommand('local', 'displays', {}, 5000, {
+      userId: admin.id,
+      role: 'admin',
+    });
+    expect(ambiguous.ok).toBe(false);
+    expect(ambiguous.error).toContain('desk-linux');
+    expect(ambiguous.error).toContain('desk-win');
+    expect(ambiguous.metadata).toMatchObject({
+      ambiguousTarget: true,
+      computers: [
+        { id: 'desk-linux', label: 'Linux Box', platform: 'linux', hostname: 'linux-host' },
+        { id: 'desk-win', label: 'Win Box', platform: 'win32', hostname: 'win-host' },
+      ],
+    });
+
+    const toolAmbiguous = await server.kernel.tools.execute('main', admin.id, 'plg_cua_driver_cua_displays', {
+      computerId: '   ',
+    });
+    expect(toolAmbiguous.isError).toBe(true);
+    expect(toolAmbiguous.output).toMatchObject({
+      ok: false,
+      metadata: { ambiguousTarget: true },
+    });
+
+    // Explicit computerId routes strictly to the chosen desktop.
+    const explicitPromise = server.cuaRelay.dispatchCommand('desk-win', 'displays', {}, 5000, {
+      userId: admin.id,
+      role: 'admin',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const winPendRes = await fetch(`${server.url}/local/computers/desk-win/cua/pending`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const winPend = (await winPendRes.json()) as { commands: { requestId: string; action: string }[] };
+    expect(winPend.commands).toHaveLength(1);
+    const linuxPendRes = await fetch(`${server.url}/local/computers/desk-linux/cua/pending`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const linuxPend = (await linuxPendRes.json()) as { commands: { requestId: string }[] };
+    expect(linuxPend.commands).toHaveLength(0);
+
+    await fetch(`${server.url}/local/computers/desk-win/cua/result`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: winPend.commands[0]!.requestId, result: { ok: true, action: 'displays' } }),
+    });
+    const explicitRes = await explicitPromise;
+    expect(explicitRes.ok).toBe(true);
+
+    // Once only one online computer has CUA enabled, omitted computerId resolves cleanly to it.
+    await fetch(`${server.url}/local/computers/register`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'desk-linux', label: 'Linux Box', hostname: 'linux-host', platform: 'linux', cuaEnabled: false }),
+    });
+    const singlePromise = server.cuaRelay.dispatchCommand('local', 'displays', {}, 5000, {
+      userId: admin.id,
+      role: 'admin',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const winPendRes2 = await fetch(`${server.url}/local/computers/desk-win/cua/pending`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const winPend2 = (await winPendRes2.json()) as { commands: { requestId: string }[] };
+    expect(winPend2.commands).toHaveLength(1);
+    await fetch(`${server.url}/local/computers/desk-win/cua/result`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: winPend2.commands[0]!.requestId, result: { ok: true, action: 'displays' } }),
+    });
+    const singleRes = await singlePromise;
+    expect(singleRes.ok).toBe(true);
   });
 });

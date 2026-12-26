@@ -236,6 +236,7 @@ private struct ChatContentView: View {
     @State private var holdOverlayEndedNonce: Int = 0
     @State private var composerTextFieldWidth: CGFloat = 240
     @State private var composerCaretOffset: Int = 0
+    @State private var composerHasMarkedText: Bool = false
     @State private var composerMeasuredHeight: CGFloat = 36
     @State private var isComposerExpanded: Bool = false
     @State private var activeApprovalDetail: NormalisedApproval? = nil
@@ -332,7 +333,8 @@ private struct ChatContentView: View {
     }
 
     private var effectiveGhostCompletion: String {
-        vm.ghostCompletion ?? ""
+        guard !composerHasMarkedText else { return "" }
+        return vm.ghostCompletion ?? ""
     }
 
     private enum TranscriptRenderItem: Identifiable {
@@ -485,6 +487,7 @@ private struct ChatContentView: View {
     // MARK: Body
 
     var body: some View {
+        let _ = session.language
         withSecondaryPresentations(withLifecycleAndPickers(chatCoreColumn))
     }
 
@@ -503,7 +506,7 @@ private struct ChatContentView: View {
                         ScrollView {
                             LazyVStack(spacing: 0) {
                                 if !vm.isMultiSelectMode {
-                                    Color.clear.frame(height: 68)
+                                    Color.clear.frame(height: 74)
                                 }
                                 if !vm.windowReachesBoundary, vm.nextBeforeSeq != nil {
                                     HStack {
@@ -585,9 +588,16 @@ private struct ChatContentView: View {
                                     .id("in-transcript-activity")
                                 }
 
-                                // Tail anchor with dynamic clearance measured from the floating bottom dock
+                                // Tail anchor with invariant Desktop-parity clearance for floating suggestions strip
                                 Color.clear
-                                    .frame(height: vm.isMultiSelectMode ? 16 : max(78, measuredBottomDockHeight + 12))
+                                    .frame(
+                                        height: ChatTranscriptLayoutRules.computeTranscriptTailHeight(
+                                            measuredDockHeight: measuredBottomDockHeight,
+                                            isMultiSelect: vm.isMultiSelectMode,
+                                            hasFloatingOverlay: hasFloatingComposerOverlay,
+                                            showActivityIndicator: showInTranscriptActivity
+                                        )
+                                    )
                                     .id("transcript-tail")
                             }
                             .padding(.horizontal, 14)
@@ -725,6 +735,11 @@ private struct ChatContentView: View {
                                 proxy.scrollTo("transcript-tail", anchor: .bottom)
                             }
                         }
+                        .onChange(of: measuredBottomDockHeight) { _, _ in
+                            if isPinnedToBottom && !showFindBar && highlightedEntryId == nil {
+                                proxy.scrollTo("transcript-tail", anchor: .bottom)
+                            }
+                        }
                         .onChange(of: composerFocused) { _, focused in
                             if focused && isPinnedToBottom {
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
@@ -742,13 +757,9 @@ private struct ChatContentView: View {
                         }
                     }
 
-                // Floating Composer Dock: transparent overlays on top, soft fade strictly behind composerBar
+                // Floating Composer Dock: soft fade strictly behind composerBar & docked banners
+                // (floating overlays sit in a sibling ZStack layer so dock height stays invariant)
                 VStack(spacing: 0) {
-                    if !vm.isMultiSelectMode {
-                        floatingComposerOverlays(palette: p)
-                            .padding(.bottom, 4)
-                    }
-
                     // Read Aloud Mini Bar (visible with Pause/Stop while loading/playing/paused)
                     if !vm.isMultiSelectMode && (vm.isLoadingTTS || vm.audioHelper.isPlayingTTS || vm.audioHelper.isTTSPaused) {
                         ReadAloudMiniBar(
@@ -843,6 +854,15 @@ private struct ChatContentView: View {
                 }
                 .zIndex(12)
 
+                // Floating Overlays (suggestions strip / mention / slash / ghost pill) decoupled
+                // from BottomDockHeightKey so toggling them never shifts transcript clearance
+                if !vm.isMultiSelectMode {
+                    floatingComposerOverlays(palette: p)
+                        .padding(.bottom, measuredBottomDockHeight + 4)
+                        .allowsHitTesting(hasFloatingComposerOverlay)
+                        .zIndex(13)
+                }
+
                 // Floating Jump-to-Bottom & New Arrivals Pill — ALWAYS above composer dock & transparent suggestions strip
                 if !vm.isMultiSelectMode && (vm.unreadBelowCount > 0 || showJumpToBottom) {
                     HStack(spacing: 8) {
@@ -888,7 +908,14 @@ private struct ChatContentView: View {
                         }
                         .buttonStyle(RokBotTactileButtonStyle())
                     }
-                    .padding(.bottom, measuredBottomDockHeight + 8)
+                    .padding(
+                        .bottom,
+                        ChatTranscriptLayoutRules.computeJumpFabBottomPadding(
+                            measuredDockHeight: measuredBottomDockHeight,
+                            hasFloatingOverlay: hasFloatingComposerOverlay
+                        )
+                    )
+                    .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: hasFloatingComposerOverlay)
                     .transition(.scale(scale: 0.9).combined(with: .opacity))
                     .zIndex(14)
                 }
@@ -913,23 +940,22 @@ private struct ChatContentView: View {
 
                 if !vm.isMultiSelectMode {
                     VStack(spacing: 0) {
-                        ZStack(alignment: .top) {
-                            LinearGradient(
-                                gradient: Gradient(stops: [
-                                    .init(color: p.bgPaper.opacity(0.88), location: 0.0),
-                                    .init(color: p.bgPaper.opacity(0.52), location: 0.42),
-                                    .init(color: p.bgPaper.opacity(0.14), location: 0.78),
-                                    .init(color: p.bgPaper.opacity(0.0), location: 1.0)
-                                ]),
-                                startPoint: .top,
-                                endPoint: .bottom
+                        chatHeader(palette: p)
+                            .padding(.bottom, 12)
+                            .background(
+                                LinearGradient(
+                                    gradient: Gradient(stops: [
+                                        .init(color: p.bgPaper.opacity(0.98), location: 0.0),
+                                        .init(color: p.bgPaper.opacity(0.92), location: 0.56),
+                                        .init(color: p.bgPaper.opacity(0.56), location: 0.80),
+                                        .init(color: p.bgPaper.opacity(0.0), location: 1.0)
+                                    ]),
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .ignoresSafeArea(edges: .top)
+                                .allowsHitTesting(false)
                             )
-                            .frame(height: 88)
-                            .ignoresSafeArea(edges: .top)
-                            .allowsHitTesting(false)
-
-                            chatHeader(palette: p)
-                        }
 
                         if let nudge = session.activeVoiceCallNudge,
                            !(session.voiceCall.isCallActive && (session.voiceCallAgentId == nudge.agentId || session.voiceCall.activeAgentId == nudge.agentId || (nudge.callId != nil && session.voiceCall.activeCallId == nudge.callId))) {
@@ -2076,7 +2102,7 @@ private struct ChatContentView: View {
 
     private func chatHeader(palette p: RokBotPalette) -> some View {
         let controlH: CGFloat = 46
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             // Back pill with unread badge count (46pt frosted glass matching Android ChatTopBar)
             Button {
                 RokBotHaptics.lightClick()
@@ -2103,48 +2129,52 @@ private struct ChatContentView: View {
             .buttonStyle(RokBotTactileButtonStyle())
             .accessibilityLabel(L10n.t("返回", "Back"))
 
-            Button {
-                onOpenDetail(agentId)
-            } label: {
-                HStack(spacing: 8) {
-                    if let agent {
-                        AgentAvatarView(
-                            agent: agent,
-                            members: session.home.memberAvatars(for: agent),
-                            size: 32,
-                            showRunningDot: isAgentActiveRunning,
-                            globalStyle: session.globalAvatarStyle,
-                            http: session.http,
-                            livingState: headerBotLivingState
-                        )
-                    }
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(agent?.name ?? agentId)
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(p.textPrimary)
-                            .lineLimit(1)
-                        if let agent, agent.isGroup {
-                            let count = max(agent.memberIds.count, session.home.groupMembers(for: agent).count)
-                            Text(L10n.t("\(count) 位成员", "\(count) members"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(p.textSecondary)
+            Spacer(minLength: 4)
+
+            HStack(spacing: 8) {
+                Button {
+                    onOpenDetail(agentId)
+                } label: {
+                    HStack(spacing: 8) {
+                        if let agent {
+                            AgentAvatarView(
+                                agent: agent,
+                                members: session.home.memberAvatars(for: agent),
+                                size: 32,
+                                showRunningDot: isAgentActiveRunning,
+                                globalStyle: session.globalAvatarStyle,
+                                http: session.http,
+                                livingState: headerBotLivingState
+                            )
+                        }
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(agent?.name ?? agentId)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(p.textPrimary)
                                 .lineLimit(1)
+                            if let agent, agent.isGroup {
+                                let count = max(agent.memberIds.count, session.home.groupMembers(for: agent).count)
+                                Text(L10n.t("\(count) 位成员", "\(count) members"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(p.textSecondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
+                    .padding(.leading, 7)
+                    .padding(.trailing, 16)
+                    .frame(height: controlH)
+                    .rokBotGlassPill(in: Capsule(), palette: p, scheme: scheme)
                 }
-                .padding(.leading, 7)
-                .padding(.trailing, 16)
-                .frame(height: controlH)
-                .rokBotGlassPill(in: Capsule(), palette: p, scheme: scheme)
-            }
-            .buttonStyle(RokBotTactileButtonStyle())
+                .buttonStyle(RokBotTactileButtonStyle())
 
-            if shouldShowTaskCapsule {
-                taskProgressCapsuleButton(palette: p)
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                if shouldShowTaskCapsule {
+                    taskProgressCapsuleButton(palette: p)
+                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                }
             }
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 4)
 
             PluginSlotRenderer(
                 slot: PluginSlotLocation.chatHeaderActions,
@@ -2828,6 +2858,12 @@ private struct ChatContentView: View {
         }
     }
 
+    private var hasFloatingComposerOverlay: Bool {
+        let showGhost = !effectiveGhostCompletion.isEmpty && editingEntry == nil
+        let showStrip = editingEntry == nil && shouldShowSuggestionsStrip
+        return activeMentionTrigger != nil || activeSlashQuery != nil || showGhost || showStrip
+    }
+
     private var shouldShowSuggestionsStrip: Bool {
         guard composerFocused, !suppressSuggestionsUntilRefocus, activeMentionTrigger == nil else { return false }
         if vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2881,7 +2917,6 @@ private struct ChatContentView: View {
                 .padding(.trailing, 12)
             }
             .frame(height: 36)
-            .padding(.bottom, 4)
         }
     }
 
@@ -3298,7 +3333,7 @@ private struct ChatContentView: View {
                     let showExpandToggle = isComposerExpanded || composerMeasuredHeight >= 76 || vm.composerText.filter({ $0 == "\n" }).count >= 3
                     ZStack(alignment: .topTrailing) {
                         ZStack(alignment: .leading) {
-                            if vm.composerText.isEmpty {
+                            if vm.composerText.isEmpty && !composerHasMarkedText {
                                 Text(placeholderText)
                                     .font(.system(size: 17))
                                     .foregroundStyle(p.textMuted.opacity(0.75))
@@ -3311,6 +3346,7 @@ private struct ChatContentView: View {
                             MentionAwareComposerTextView(
                                 text: $vm.composerText,
                                 caretUTF16Offset: $composerCaretOffset,
+                                hasMarkedText: $composerHasMarkedText,
                                 isFocused: $composerFocused,
                                 measuredHeight: $composerMeasuredHeight,
                                 maxVisibleLines: isComposerExpanded ? 10 : 4,
@@ -4259,6 +4295,7 @@ private struct DictationPillBar: View {
 private struct MentionAwareComposerTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var caretUTF16Offset: Int
+    @Binding var hasMarkedText: Bool
     @Binding var isFocused: Bool
     @Binding var measuredHeight: CGFloat
     let maxVisibleLines: Int
@@ -4292,6 +4329,13 @@ private struct MentionAwareComposerTextView: UIViewRepresentable {
         uiView.onTabAcceptGhost = onTabAcceptGhost
         uiView.tintColor = accentColor
 
+        if uiView.markedTextRange == nil && hasMarkedText {
+            DispatchQueue.main.async {
+                if uiView.markedTextRange == nil && hasMarkedText {
+                    hasMarkedText = false
+                }
+            }
+        }
         if uiView.markedTextRange == nil && (uiView.text != text || context.coordinator.lastMaxVisibleLines != maxVisibleLines) {
             let desiredLoc = max(0, min(caretUTF16Offset, text.utf16.count))
             if uiView.text != text {
@@ -4418,13 +4462,20 @@ private struct MentionAwareComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
+            if parent.hasMarkedText {
+                parent.hasMarkedText = false
+            }
             if parent.isFocused {
                 parent.isFocused = false
             }
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            guard textView.markedTextRange == nil else {
+            let composing = textView.markedTextRange != nil
+            if parent.hasMarkedText != composing {
+                parent.hasMarkedText = composing
+            }
+            guard !composing else {
                 parent.caretUTF16Offset = textView.selectedRange.location
                 parent.recomputeHeight(textView)
                 return
@@ -4439,6 +4490,12 @@ private struct MentionAwareComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
+            let composing = textView.markedTextRange != nil
+            if parent.hasMarkedText != composing {
+                DispatchQueue.main.async {
+                    self.parent.hasMarkedText = composing
+                }
+            }
             let loc = textView.selectedRange.location
             if parent.caretUTF16Offset != loc {
                 DispatchQueue.main.async {
@@ -4635,13 +4692,16 @@ private struct ActiveThinkingStatusRow: View {
             if raw.contains("python") || raw.contains("node") || raw.contains("code_eval") || raw.contains("sandbox") {
                 return L10n.t("正在执行代码…", "Executing code…")
             }
-            if raw.contains("cua_screenshot") || raw.contains("screenshot") {
+            if raw.contains("computer_observe") || raw.contains("cua_screenshot") || raw.contains("screenshot") {
                 return L10n.t("正在查看屏幕…", "Capturing screen…")
+            }
+            if raw.contains("computer_zoom") || raw.contains("cua_zoom") {
+                return L10n.t("正在放大查看细节…", "Zooming screen region…")
             }
             if raw.contains("cua_ui_tree") || raw.contains("accessibility") {
                 return L10n.t("正在读取界面结构…", "Inspecting UI tree…")
             }
-            if raw.contains("cua_click") || raw.contains("cua_type") || raw.contains("cua_hotkey") || raw.contains("cua_scroll") || raw.contains("cua_") {
+            if raw.contains("computer_act") || raw.contains("computer_window") || raw.contains("computer_displays") || raw.contains("computer_permissions") || raw.contains("cua_click") || raw.contains("cua_type") || raw.contains("cua_hotkey") || raw.contains("cua_scroll") || raw.contains("cua_") {
                 return L10n.t("正在操控桌面…", "Controlling desktop…")
             }
             if raw.contains("image") || raw.contains("dall") || raw.contains("avatar") {
@@ -10477,6 +10537,10 @@ private struct FullscreenVideoPlayerView: View {
     @State private var player: AVPlayer?
     @State private var dismissDragY: CGFloat = 0
     @State private var isDragging = false
+    @State private var videoZoom: CGFloat = 1.0
+    @State private var pinchBaseZoom: CGFloat? = nil
+    @State private var videoOffset: CGSize = .zero
+    @State private var lastVideoOffset: CGSize = .zero
     @State private var localShareURL: URL?
     @State private var isSaving = false
     @State private var statusMessage: String?
@@ -10497,47 +10561,102 @@ private struct FullscreenVideoPlayerView: View {
         ZStack {
             Color.black.opacity(backdropOpacity).ignoresSafeArea()
 
-            Group {
-                if let player {
-                    PlayerLayerView(player: player)
-                        .clipShape(RoundedRectangle(cornerRadius: isDragging ? 18 : 0, style: .continuous))
-                        .scaleEffect(dismissScale)
-                        .offset(y: dismissDragY)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                showControls.toggle()
+            GeometryReader { geo in
+                let maxPanX = max(0, geo.size.width * (videoZoom - 1) * 0.5)
+                let maxPanY = max(0, geo.size.height * (videoZoom - 1) * 0.5)
+                ZStack {
+                    if let player {
+                        PlayerLayerView(player: player)
+                            .clipShape(RoundedRectangle(cornerRadius: isDragging && videoZoom <= 1.05 ? 18 : 0, style: .continuous))
+                            .scaleEffect(videoZoom * dismissScale)
+                            .offset(x: videoOffset.width, y: videoOffset.height + dismissDragY)
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) {
+                                RokBotHaptics.tick()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                    if videoZoom > 1.05 {
+                                        videoZoom = 1.0
+                                        videoOffset = .zero
+                                        lastVideoOffset = .zero
+                                    } else {
+                                        videoZoom = 2.0
+                                    }
+                                }
                             }
-                        }
-                } else {
-                    ProgressView()
-                        .tint(.white)
+                            .onTapGesture(count: 1) {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showControls.toggle()
+                                }
+                            }
+                    } else {
+                        ProgressView()
+                            .tint(.white)
+                    }
                 }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 14)
-                    .onChanged { val in
-                        guard abs(val.translation.height) > abs(val.translation.width) * 1.15 else { return }
-                        isDragging = true
-                        dismissDragY = val.translation.height
-                    }
-                    .onEnded { val in
-                        if abs(val.translation.height) > 130 || abs(val.predictedEndTranslation.height) > 260 {
-                            RokBotHaptics.lightClick()
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                dismissDragY = val.translation.height >= 0 ? 540 : -540
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                                onDismiss()
-                            }
-                        } else {
-                            withAnimation(RokBotMotion.sheet) {
-                                dismissDragY = 0
-                                isDragging = false
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .simultaneousGesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            if pinchBaseZoom == nil { pinchBaseZoom = videoZoom }
+                            let base = pinchBaseZoom ?? videoZoom
+                            videoZoom = min(max(base * value.magnification, 0.8), 5.0)
+                        }
+                        .onEnded { _ in
+                            pinchBaseZoom = nil
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                                videoZoom = min(max(videoZoom, 1.0), 5.0)
+                                if videoZoom <= 1.02 {
+                                    videoZoom = 1.0
+                                    videoOffset = .zero
+                                    lastVideoOffset = .zero
+                                } else {
+                                    let clampedX = min(max(videoOffset.width, -geo.size.width * (videoZoom - 1) * 0.5), geo.size.width * (videoZoom - 1) * 0.5)
+                                    let clampedY = min(max(videoOffset.height, -geo.size.height * (videoZoom - 1) * 0.5), geo.size.height * (videoZoom - 1) * 0.5)
+                                    videoOffset = CGSize(width: clampedX, height: clampedY)
+                                    lastVideoOffset = videoOffset
+                                }
                             }
                         }
-                    }
-            )
+                )
+                .gesture(
+                    DragGesture(minimumDistance: 10)
+                        .onChanged { val in
+                            if videoZoom > 1.05 {
+                                let rawX = lastVideoOffset.width + val.translation.width
+                                let rawY = lastVideoOffset.height + val.translation.height
+                                videoOffset = CGSize(
+                                    width: min(max(rawX, -maxPanX), maxPanX),
+                                    height: min(max(rawY, -maxPanY), maxPanY)
+                                )
+                                return
+                            }
+                            guard abs(val.translation.height) > abs(val.translation.width) * 1.15 else { return }
+                            isDragging = true
+                            dismissDragY = val.translation.height
+                        }
+                        .onEnded { val in
+                            if videoZoom > 1.05 {
+                                lastVideoOffset = videoOffset
+                                return
+                            }
+                            if abs(val.translation.height) > 130 || abs(val.predictedEndTranslation.height) > 260 {
+                                RokBotHaptics.lightClick()
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    dismissDragY = val.translation.height >= 0 ? 540 : -540
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                                    onDismiss()
+                                }
+                            } else {
+                                withAnimation(RokBotMotion.sheet) {
+                                    dismissDragY = 0
+                                    isDragging = false
+                                }
+                            }
+                        }
+                )
+            }
+            .ignoresSafeArea()
 
             if showControls && !isDragging {
                 VStack {
@@ -10732,6 +10851,12 @@ private struct FullscreenVideoPlayerView: View {
         return nil
     }
 
+    nonisolated private static func performSaveVideoToPhotos(fileURL: URL) async throws {
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+        }
+    }
+
     private func saveVideoToPhotos() async {
         isSaving = true
         defer { isSaving = false }
@@ -10757,9 +10882,7 @@ private struct FullscreenVideoPlayerView: View {
             return
         }
         do {
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
-            }
+            try await Self.performSaveVideoToPhotos(fileURL: url)
             RokBotHaptics.confirm()
             statusMessage = L10n.t("已保存到相册", "Saved to Photos")
         } catch {

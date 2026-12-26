@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import {
   type BoxManager,
   type ResolvedExecutionCapabilities,
 } from '../box/client.js';
+import { HOST_LOCAL_COMPUTER_ID } from '../box/host-cua-driver.js';
 import { HostLocalBoxClient } from '../box/host-local-box.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
@@ -34,12 +35,21 @@ import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { scrubSecrets } from '../util/vault-crypto.js';
 import { generateArtisticAvatarPng, makeDemoPng } from '../util/png.js';
 import type { CuaRelay } from './cua-relay.js';
+import {
+  hasSafetyConfirmationRequest,
+  isAnyComputerControlToolName,
+  mapComputerWindowOperation,
+  NATIVE_COMPUTER_TOOLS,
+  resolveNormalizedCoordinates,
+  translateNativeStepToLegacyCua,
+} from './computer-tools.js';
 import { runBoxBrowserAction, validateBrowserUrl, validateUploadPaths } from './box-browser.js';
 import { DeferredInteractionPauseError } from './engine/tool-framework.js';
 import { isOasisAvailable, runOasisAction } from './oasis-browser.js';
 import { compileVmprintPdf, type VmprintMargins, type VmprintPageSize, type VmprintPreset } from './vmprint-doc.js';
 import { registerToolHints } from './engine/tool-hints.js';
 import type { PromptRole } from './prompt-assembler.js';
+import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import type { FetchLike, ToolSpec } from './providers/types.js';
 import { isValidCron, type AutomationScheduler } from './scheduler.js';
 
@@ -82,6 +92,57 @@ const BOX_DISABLED_TOOLS = new Set([
   'CopyToBox',
   'CopyFromBox',
 ]);
+
+const EXTERNAL_VISION_EXCLUDE_RE =
+  /(?:generate|create|make|draw|paint|render|edit|modify|inpaint|outpaint|upscale|resize|crop|compress|convert|download|upload|save|delete|remove_bg|remove_background|search|find|list|fetch|capture|take_screenshot|box_screenshot|computer_observe|avatar|video|pdf|canvas)/i;
+
+const EXTERNAL_VISION_SCREENSHOT_ALLOW_RE =
+  /(?:analyze|analyse|understand|describe|inspect|read|ocr|diagnose|extract_text).*(?:screenshot|screen|image)/i;
+
+const EXTERNAL_VISION_NAME_PATTERNS = [
+  /(?:^|[_-])(?:understand|analy[sz]e|describe|inspect|recogni[sz]e|read|view|see|parse|explain|interpret|caption|query|ask|vision|vqa|ocr)[_-]?(?:image|img|photo|pic|picture|screenshot|visual)s?(?:$|[_-])/i,
+  /(?:^|[_-])(?:image|img|photo|pic|picture|screenshot|visual)[_-]?(?:understand(?:ing)?|analy[sz](?:e|is)|describ(?:e|ption)|inspect(?:ion)?|recogni[sz](?:e|tion)|read(?:er)?|view(?:er)?|parse|caption|vision|vqa|ocr|to[_-]?text)(?:$|[_-])/i,
+  /^(?:magpie[_-]?)?(?:vision|识图|看图|image[_-]?vision|vision[_-]?chat|vision[_-]?understand|extract_text_from_screenshot|diagnose_error_screenshot|understand_technical_diagram|analyze_data_visualization)$/i,
+];
+
+const EXTERNAL_VISION_ZH_RE = /(?:识图|看图|图片理解|图像识别|图像理解|图片分析|图像分析)/;
+
+const EXTERNAL_VISION_SOURCE_RE =
+  /(?:识图|看图|图像识别|图片理解|图像理解|图片分析|\bvision\b|\bimage[-_ ]?(?:understand(?:ing)?|analy[sz](?:e|is)|recogni(?:tion|ze)|reader|mcp)\b|magpie[-_ ]?vision)/i;
+
+const EXTERNAL_VISION_NON_INFERENCE_RE = /(?:list_models|status|health|config|settings|auth|login)/i;
+
+export function isRedundantExternalVisionTool(
+  tool: { name: string; description?: string },
+  source?: { id?: string; name?: string; description?: string },
+): boolean {
+  const toolName = String(tool?.name ?? '').trim();
+  if (!toolName) return false;
+
+  if (
+    EXTERNAL_VISION_EXCLUDE_RE.test(toolName) &&
+    !EXTERNAL_VISION_SCREENSHOT_ALLOW_RE.test(toolName)
+  ) {
+    return false;
+  }
+
+  if (EXTERNAL_VISION_ZH_RE.test(toolName)) {
+    return true;
+  }
+  for (const re of EXTERNAL_VISION_NAME_PATTERNS) {
+    if (re.test(toolName)) return true;
+  }
+
+  const srcHay = `${source?.id ?? ''} ${source?.name ?? ''}`;
+  if (srcHay.trim() && EXTERNAL_VISION_SOURCE_RE.test(srcHay)) {
+    const metaHay = `${toolName} ${tool?.description ?? ''}`;
+    if (!EXTERNAL_VISION_NON_INFERENCE_RE.test(metaHay)) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 function adaptToolSpecForExecutionEnv(spec: ToolSpec, caps: ResolvedExecutionCapabilities): ToolSpec {
   if (caps.hasContainerBox) return spec;
@@ -175,12 +236,13 @@ function adaptToolSpecForExecutionEnv(spec: ToolSpec, caps: ResolvedExecutionCap
       return {
         ...spec,
         description:
-          'Capture a screenshot from the deployment Host machine display for internal inspection. Set shareToChat=true ONLY if the user explicitly asked to see the desktop screenshot.',
+          'Capture a screenshot from the deployment Host machine display and automatically attach it to your multimodal visual context (even when shareToChat=false). Inspect directly with vision instead of running OCR. Set shareToChat=true ONLY if the user explicitly asked to see the desktop screenshot.',
       };
     case 'box_gui_action':
       return {
         ...spec,
-        description: 'Perform GUI/window/mouse/keyboard/browser actions directly on the deployment Host machine display.',
+        description:
+          'Perform native cross-platform GUI/window/mouse/drag/scroll/keyboard/hotkey/UI-tree/app-launch/open_url/clipboard actions directly on the deployment Host machine display (macOS CGEventPost without cliclick, Windows SendInput, Linux X11/Wayland).',
       };
     case 'box_request_takeover':
       return {
@@ -200,6 +262,20 @@ const BOX_READ_ONLY_TOOLS = new Set([
   'box_screenshot',
   'send_file',
   'box_send_file',
+]);
+const BOX_POLICY_EXTRA_TOOLS = new Set([
+  'CopyToBox',
+  'CopyFromBox',
+  'box_browser_navigate',
+  'box_browser_snapshot',
+  'box_browser_act',
+  'box_browser_eval',
+  'box_browser_tabs',
+  'box_browser_console',
+  'oasis_browse',
+  'oasis_act',
+  'oasis_print_pdf',
+  'oasis_render_png',
 ]);
 
 export const KERNEL_TOOL_SPECS: ToolSpec[] = [
@@ -280,7 +356,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'box_screenshot',
     description:
-      'Capture a screenshot from the cloud computer display for internal inspection. Set shareToChat=true ONLY if the user explicitly asked to see the desktop screenshot.',
+      'Capture a screenshot from the cloud computer display and automatically attach it to your multimodal visual context (even when shareToChat=false). Inspect directly with vision instead of running OCR. Set shareToChat=true ONLY if the user explicitly asked to see the desktop screenshot.',
     parameters: {
       type: 'object',
       properties: {
@@ -321,7 +397,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'box_gui_action',
     description:
-      'Perform GUI/window/mouse/keyboard/browser actions inside the cloud computer display.',
+      'Perform GUI/window/mouse/drag/scroll/keyboard/hotkey/UI-tree/app-launch/clipboard/browser actions inside the computer display.',
     parameters: {
       type: 'object',
       properties: {
@@ -330,7 +406,10 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
           enum: [
             'screen',
             'windows',
+            'active_window',
             'focus_window',
+            'ui_tree',
+            'launch_app',
             'move',
             'click',
             'double_click',
@@ -338,10 +417,15 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
             'scroll',
             'type',
             'key',
+            'hotkey',
+            'clipboard_read',
+            'clipboard_write',
             'open_url',
           ],
         },
         windowId: { type: 'string' },
+        appName: { type: 'string' },
+        title: { type: 'string' },
         x: { type: 'number' },
         y: { type: 'number' },
         fromX: { type: 'number' },
@@ -356,6 +440,9 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         text: { type: 'string' },
         delayMs: { type: 'number' },
         keys: { type: 'array', items: { type: 'string' } },
+        allowDangerous: { type: 'boolean' },
+        maxDepth: { type: 'number' },
+        maxNodes: { type: 'number' },
         url: { type: 'string' },
       },
       required: ['action'],
@@ -524,7 +611,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'message_agent',
     description:
-      'Send a message to another Bot/agent (recording toAgent on sender and fromAgent on recipient) and optionally trigger a turn on the recipient.',
+      'Send a message to another Bot/agent (recording toAgent on sender and fromAgent on recipient) and optionally trigger a turn on the recipient. During a group turn, a message to another member is posted in the group as an @mention.',
     parameters: {
       type: 'object',
       properties: {
@@ -769,6 +856,10 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         content: { type: 'string' },
         message: { type: 'string' },
         replyTo: { type: 'string', description: 'Optional transcript entry ID to quote-reply to.' },
+        end_turn: {
+          type: 'boolean',
+          description: 'Set true when this message finishes your turn so no extra follow-up step runs.',
+        },
       },
       required: ['content'],
     },
@@ -830,7 +921,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'render_card',
     description:
-      'Render a structured interactive domain card (weather, calendar-event, finance-quote, finance-holdings, x-post, order-receipt, shipment, event-ticket, reservation, places, flights, hotels, draft-message, mcp-app) without pasting raw JSON in chat.',
+      'Render a structured interactive domain card (weather, calendar-event, finance-quote, finance-holdings, x-post, order-receipt, shipment, event-ticket, reservation, places, flights, hotels, draft-message, mcp-app, connector-auth) without pasting raw JSON in chat.',
     parameters: {
       type: 'object',
       properties: {
@@ -841,6 +932,20 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         data: { type: 'object' },
       },
       required: ['cardType', 'data'],
+    },
+  },
+  {
+    name: 'request_connector_auth',
+    description:
+      'Show an interactive in-chat authorization card asking the user to connect a third-party app (e.g. gmail, google-calendar, notion, slack, feishu, github, linear, jira, figma, telegram, stripe, hubspot, salesforce). Use whenever the user asks to connect an app or a tool needs account authorization.',
+    parameters: {
+      type: 'object',
+      properties: {
+        connectorId: { type: 'string', description: 'Catalog id or name of the app to connect (e.g. "notion", "google-calendar", "feishu").' },
+        reason: { type: 'string', description: 'Brief explanation shown on the card for why authorization is requested.' },
+        scopes: { type: 'array', items: { type: 'string' }, description: 'Optional requested scopes.' },
+      },
+      required: ['connectorId'],
     },
   },
   {
@@ -1626,7 +1731,7 @@ export function registerBuiltinToolHints(): void {
   if (builtinToolHintsRegistered) return;
   builtinToolHintsRegistered = true;
 
-  for (const name of ['box_screenshot', 'box_gui_action']) {
+  for (const name of ['box_screenshot', 'box_gui_action', 'computer_observe', 'computer_zoom', 'computer_act']) {
     registerToolHints(name, { pruningPolicy: 'ephemeral-snapshot', imagePolicy: 'high-res-ui' });
   }
   for (const name of [
@@ -1722,9 +1827,20 @@ export interface ApprovalCheck {
   reason?: string;
 }
 
+export interface VisionImageRef {
+  path: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  sizeBytes?: number;
+  observationNote?: string;
+}
+
 export interface ToolExecutionResult {
   output: unknown;
   isError?: boolean;
+  /** Images attached strictly to the model's multimodal visual context (never auto-posted to user chat). */
+  visionAttachments?: VisionImageRef[];
   imageAttachment?: {
     path: string;
     fileName: string;
@@ -1777,6 +1893,7 @@ export type AgentMessageDispatchFn = (params: {
   toAgentName?: string;
   message: string;
   dispatchTurn?: boolean;
+  conversationAgentId?: string;
 }) => {
   ok: boolean;
   error?: string;
@@ -1907,6 +2024,7 @@ export interface ToolRunnerHooks {
     message: string;
     replyTo?: string;
     triggerReplies?: boolean;
+    conversationAgentId?: string;
   }) => { ok: boolean; entryId?: string; error?: string };
   onSkillsChanged?: (agentId: string, ownerUserId: string) => void;
   getModelSummaryLabel?: (agentId: string) => string;
@@ -1981,7 +2099,10 @@ export class ToolRunner {
     this.hooks = { ...this.hooks, ...hooks };
   }
 
-  getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string }): ToolSpec[] {
+  getToolsForAgent(
+    agentId: string,
+    opts?: { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean },
+  ): ToolSpec[] {
     const excludeDemo = process.env.ROKBOT_DEMO_LLM === '0' || this.hooks.isDemoLlmMode?.() === false;
     const caps = this.boxManager.resolveExecutionCapabilitiesForAgent(
       opts?.conversationAgentId ?? agentId,
@@ -2004,18 +2125,39 @@ export class ToolRunner {
       .map((s) => adaptToolSpecForExecutionEnv(s, caps));
     const seen = new Set(specs.map((s) => s.name));
 
-    if (this.cuaRelay && this.cuaRelay.isCuaPluginEnabled()) {
-      for (const spec of CUA_KERNEL_TOOL_SPECS) {
-        if (botPerms?.tools[spec.name] === 'deny') continue;
-        if (!seen.has(spec.name)) {
-          specs.push(spec);
-          seen.add(spec.name);
+    if (this.cuaRelay && this.cuaRelay.isComputerControlEnabled()) {
+      const computerPermDenied =
+        botPerms?.connectors['computer'] === 'deny' ||
+        botPerms?.connectors['cua-driver'] === 'deny';
+      if (!computerPermDenied) {
+        for (const spec of NATIVE_COMPUTER_TOOLS) {
+          if (botPerms?.tools[spec.name] === 'deny') continue;
+          if (!seen.has(spec.name)) {
+            specs.push(spec);
+            seen.add(spec.name);
+          }
         }
       }
     }
 
     if (this.connectors) {
-      for (const { connector, tool, qualifiedName } of this.connectors.listEnabledConnectorTools()) {
+      const targetUserId = opts?.userId ?? this.db.getAgentRecord(agentId)?.ownerUserId;
+      const targetRole: 'admin' | 'member' =
+        targetUserId && this.db.getUserById(targetUserId)?.role === 'admin' ? 'admin' : 'member';
+      const connList = targetUserId
+        ? this.connectors.listEnabledConnectorTools({ userId: targetUserId, role: targetRole })
+        : this.connectors.listEnabledConnectorTools();
+      for (const { connector, tool, qualifiedName } of connList) {
+        if (
+          opts?.modelSupportsVision === true &&
+          isRedundantExternalVisionTool(tool, {
+            id: connector.id,
+            name: connector.name,
+            description: typeof connector.description === 'string' ? connector.description : undefined,
+          })
+        ) {
+          continue;
+        }
         const explicitToolPerm =
           botPerms?.tools[qualifiedName] ??
           botPerms?.tools[`${connector.id}__${tool.name}`] ??
@@ -2039,6 +2181,12 @@ export class ToolRunner {
 
     const pluginEngine = getPluginEngine(this.db);
     for (const { pluginId, tool } of pluginEngine.listEnabledTools()) {
+      if (
+        opts?.modelSupportsVision === true &&
+        isRedundantExternalVisionTool(tool, { id: pluginId, name: pluginId })
+      ) {
+        continue;
+      }
       if (botPerms?.tools[tool.name] === 'deny') {
         continue;
       }
@@ -2056,8 +2204,7 @@ export class ToolRunner {
   }
 
   private isCuaToolName(toolName: string): boolean {
-    if (toolName.startsWith(CUA_TOOL_PREFIX)) return true;
-    return CUA_DRIVER_TOOLS.some((t) => t.name === toolName);
+    return isAnyComputerControlToolName(toolName);
   }
 
   private normalizeCuaAction(toolName: string): string {
@@ -2108,12 +2255,34 @@ export class ToolRunner {
     }
 
     if (this.isCuaToolName(toolName)) {
+      if (hasSafetyConfirmationRequest(args)) {
+        return {
+          required: true,
+          approvalType: 'local-tool-permission',
+          actionSignature: sig,
+          reason: 'Action requires explicit user confirmation (safetyDecision: require_confirmation)',
+        };
+      }
       if (this.connectors) {
+        const rawComputerId = typeof args.computerId === 'string' ? args.computerId.trim() : '';
+        const isImplicitDefault = !rawComputerId || rawComputerId === 'local' || rawComputerId === 'local-virtual';
+        let resolvedComputerId = isImplicitDefault ? undefined : rawComputerId;
+        if (!resolvedComputerId && this.cuaRelay) {
+          const callerRole: 'admin' | 'member' = this.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
+          const onlineCua = this.cuaRelay.listComputers(userId, callerRole).filter((c) => c.online && c.cuaEnabled);
+          if (onlineCua.length <= 1) {
+            resolvedComputerId = this.cuaRelay.resolveTargetComputer(undefined, userId, callerRole)?.id;
+          }
+          if (!resolvedComputerId && onlineCua.length === 0 && callerRole === 'admin' && this.cuaRelay.isHostCuaAvailable()) {
+            resolvedComputerId = HOST_LOCAL_COMPUTER_ID;
+          }
+        }
         const res = this.connectors.resolveToolPermission({
           agentId,
           userId,
           toolName,
-          connectorId: 'cua-driver',
+          connectorId: 'computer',
+          computerId: resolvedComputerId,
           args,
           requestId,
         });
@@ -2140,7 +2309,8 @@ export class ToolRunner {
     }
 
     if (this.connectors) {
-      const owner = this.connectors.findToolOwner(toolName);
+      const callerRole: 'admin' | 'member' = this.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
+      const owner = this.connectors.findToolOwner(toolName, { userId, role: callerRole });
       if (owner) {
         const res = this.connectors.resolveToolPermission({
           agentId,
@@ -2175,8 +2345,14 @@ export class ToolRunner {
     const guiAction = isBoxGui ? String(args.action ?? '') : '';
     const isReadOnlyBoxGui = isBoxGui && (guiAction === 'screen' || guiAction === 'windows');
 
-    if (BOX_MUTATING_TOOLS.has(toolName) || BOX_READ_ONLY_TOOLS.has(toolName) || isBoxGui) {
-      const isReadOnly = BOX_READ_ONLY_TOOLS.has(toolName) || isReadOnlyBoxGui;
+    if (
+      BOX_MUTATING_TOOLS.has(toolName) ||
+      BOX_READ_ONLY_TOOLS.has(toolName) ||
+      BOX_POLICY_EXTRA_TOOLS.has(toolName) ||
+      isBoxGui
+    ) {
+      const isReadOnly =
+        BOX_READ_ONLY_TOOLS.has(toolName) || BOX_POLICY_EXTRA_TOOLS.has(toolName) || isReadOnlyBoxGui;
       if (this.connectors) {
         const res = this.connectors.resolveToolPermission({
           agentId,
@@ -2406,11 +2582,31 @@ export class ToolRunner {
         return { output: await client.screenInfo() };
       case 'windows':
         return { output: await client.listWindows() };
+      case 'active_window':
+        return { output: await client.windowAction('/v1/windows/active', {}) };
       case 'focus_window': {
         const windowId = String(args.windowId ?? '').trim();
-        if (!windowId) return { output: { error: 'windowId is required for focus_window' }, isError: true };
-        return { output: await client.focusWindow(windowId) };
+        const appName = String(args.appName ?? '').trim();
+        const title = String(args.title ?? '').trim();
+        const target = appName || title || windowId;
+        if (!target) return { output: { error: 'windowId, appName, or title is required for focus_window' }, isError: true };
+        return { output: await client.focusWindow(target) };
       }
+      case 'ui_tree':
+        return {
+          output: await client.windowAction('/v1/ui_tree', {
+            ...(typeof args.maxDepth === 'number' ? { maxDepth: args.maxDepth } : {}),
+            ...(typeof args.maxNodes === 'number' ? { maxNodes: args.maxNodes } : {}),
+          }),
+        };
+      case 'launch_app':
+        return {
+          output: await client.windowAction('/v1/app/launch', {
+            ...(typeof args.appName === 'string' ? { appName: args.appName } : {}),
+            ...(typeof args.path === 'string' ? { path: args.path } : {}),
+            ...(Array.isArray(args.args) ? { args: args.args.map(String) } : {}),
+          }),
+        };
       case 'move':
         return { output: await client.windowAction('/v1/mouse/move', { x: Number(args.x ?? 0), y: Number(args.y ?? 0) }) };
       case 'click':
@@ -2454,6 +2650,21 @@ export class ToolRunner {
             ...(typeof args.delayMs === 'number' ? { delayMs: args.delayMs } : {}),
           }),
         };
+      case 'hotkey': {
+        const keys =
+          typeof args.keys === 'string'
+            ? [args.keys]
+            : Array.isArray(args.keys)
+              ? args.keys.map(String)
+              : [];
+        if (keys.length === 0) return { output: { error: 'keys is required for hotkey action' }, isError: true };
+        return {
+          output: await client.windowAction('/v1/keyboard/hotkey', {
+            keys,
+            ...(args.allowDangerous === true ? { allowDangerous: true } : {}),
+          }),
+        };
+      }
       case 'key': {
         const keys =
           typeof args.keys === 'string'
@@ -2464,6 +2675,10 @@ export class ToolRunner {
         if (keys.length === 0) return { output: { error: 'keys is required for key action' }, isError: true };
         return { output: await client.windowAction('/v1/keyboard/key', { keys }) };
       }
+      case 'clipboard_read':
+        return { output: await client.clipboardGet() };
+      case 'clipboard_write':
+        return { output: await client.clipboardSet(String(args.text ?? '')) };
       case 'open_url': {
         const rawUrl = String(args.url ?? '').trim();
         let parsed: URL;
@@ -2474,6 +2689,9 @@ export class ToolRunner {
         }
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
           return { output: { error: 'open_url requires an http:// or https:// URL' }, isError: true };
+        }
+        if (client instanceof HostLocalBoxClient) {
+          return { output: await client.windowAction('/v1/open_url', { url: parsed.toString() }) };
         }
         let targetDisplay = ':1';
         try {
@@ -2510,6 +2728,7 @@ export class ToolRunner {
       conversationAgentId?: string;
       requestId?: string;
       author?: { id: string; name: string; kind: 'agent' };
+      hostApproved?: boolean;
     },
   ): Promise<ToolExecutionResult> {
     try {
@@ -2540,6 +2759,7 @@ export class ToolRunner {
       conversationAgentId?: string;
       requestId?: string;
       author?: { id: string; name: string; kind: 'agent' };
+      hostApproved?: boolean;
     },
   ): Promise<ToolExecutionResult> {
     const convId = opts?.conversationAgentId ?? agentId;
@@ -2690,8 +2910,7 @@ export class ToolRunner {
     }
 
     if (toolName === 'ListAgents') {
-      const userRole = this.db.getUserById(userId)?.role ?? 'member';
-      const agents = this.db.listAgentRecordsForUser(userId, userRole);
+      const agents = this.db.listOwnedAgentRecords(userId);
       return {
         output: {
           agents: agents.map((a) => ({
@@ -2908,8 +3127,7 @@ export class ToolRunner {
     }
 
     if (toolName === 'ListGroupBots') {
-      const userRole = this.db.getUserById(userId)?.role ?? 'member';
-      const groups = this.db.listAgentRecordsForUser(userId, userRole).filter((a) => a.isGroup);
+      const groups = this.db.listOwnedAgentRecords(userId).filter((a) => a.isGroup);
       return {
         output: {
           groups: groups.map((g) => {
@@ -2927,8 +3145,7 @@ export class ToolRunner {
     if (toolName === 'ReadGroupChat') {
       const groupId = String(args.groupId ?? '').trim();
       if (!groupId) return { output: { error: 'groupId is required' }, isError: true };
-      const userRole = this.db.getUserById(userId)?.role ?? 'member';
-      const groupRec = this.db.canUserAccessAgent(userId, userRole, groupId);
+      const groupRec = this.db.canUserAccessAgent(userId, 'member', groupId);
       if (!groupRec || !groupRec.isGroup) {
         return { output: { error: `Group not found or inaccessible: ${groupId}` }, isError: true };
       }
@@ -2974,6 +3191,7 @@ export class ToolRunner {
         message,
         ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
         triggerReplies: args.triggerReplies === true,
+        conversationAgentId: convId,
       });
       return { output: res, isError: !res.ok };
     }
@@ -3735,7 +3953,7 @@ export class ToolRunner {
     }
 
     if (toolName === 'SendToUser') {
-      const content = String(args.content ?? args.message ?? '').trim();
+      const content = stripThinkTagBlocks(String(args.content ?? args.message ?? '')).trim();
       if (!content) return { output: { error: 'content is required' }, isError: true };
       if (this.hooks.sendToUserFn) {
         const res = this.hooks.sendToUserFn({
@@ -3746,9 +3964,18 @@ export class ToolRunner {
           author: opts?.author,
           ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
         });
-        return { output: res, isError: !res.ok };
+        return {
+          output: args.end_turn === true ? { ...res, endTurn: true } : res,
+          isError: !res.ok,
+        };
       }
-      return { output: { ok: true, content } };
+      return {
+        output: {
+          ok: true,
+          content,
+          ...(args.end_turn === true ? { endTurn: true } : {}),
+        },
+      };
     }
 
     if (BOX_DISABLED_TOOLS.has(toolName)) {
@@ -3788,10 +4015,11 @@ export class ToolRunner {
       const resolved = path.resolve(hostPathRaw);
       const agentRoot = path.resolve(this.db.agentsDir, convId);
       const userMemRoot = path.resolve(this.db.userMemoryDir, userId);
+      const userMemFile = path.resolve(this.db.getUserMemoryPath(userId));
       const allowedRoots = [
         fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot,
         fs.existsSync(userMemRoot) ? fs.realpathSync(userMemRoot) : userMemRoot,
-        fs.existsSync(this.db.userMemoryDir) ? fs.realpathSync(this.db.userMemoryDir) : path.resolve(this.db.userMemoryDir),
+        fs.existsSync(userMemFile) ? fs.realpathSync(userMemFile) : userMemFile,
       ];
       if (!fs.existsSync(resolved)) {
         return { output: { error: 'host file not found' }, isError: true };
@@ -3949,6 +4177,7 @@ export class ToolRunner {
         toAgentName,
         message,
         dispatchTurn,
+        conversationAgentId: convId,
       });
       return { output: res, isError: !res.ok };
     }
@@ -3997,14 +4226,26 @@ export class ToolRunner {
       if (!skillName) {
         return { output: { error: 'skillName is required' }, isError: true };
       }
+      const callerUser = this.db.getUserById(userId);
+      const isAdmin = callerUser?.role === 'admin';
       const explicitSkillId = typeof args.skillId === 'string' && args.skillId.trim() ? args.skillId.trim() : null;
       const existing = explicitSkillId
         ? (this.db.db
-            .prepare('SELECT id, description, content FROM skills WHERE id = ? AND agent_id = ?')
-            .get(explicitSkillId, agentId) as Record<string, unknown> | undefined)
+            .prepare(
+              `SELECT id, agent_id, name, description, content, published
+               FROM skills
+               WHERE id = ? AND (agent_id = ? OR (agent_id IS NULL AND (published = 1 OR ? = 1)))`,
+            )
+            .get(explicitSkillId, agentId, isAdmin ? 1 : 0) as Record<string, unknown> | undefined)
         : (this.db.db
-            .prepare('SELECT id, description, content FROM skills WHERE agent_id = ? AND name = ?')
-            .get(agentId, skillName) as Record<string, unknown> | undefined);
+            .prepare(
+              `SELECT id, agent_id, name, description, content, published
+               FROM skills
+               WHERE name = ? AND (agent_id = ? OR (agent_id IS NULL AND (published = 1 OR ? = 1)))
+               ORDER BY CASE WHEN agent_id = ? THEN 0 ELSE 1 END, published DESC, updated_at_ms DESC
+               LIMIT 1`,
+            )
+            .get(skillName, agentId, isAdmin ? 1 : 0, agentId) as Record<string, unknown> | undefined);
       const reviewId = `srev-${uuid().slice(0, 12)}`;
       const now = Date.now();
       this.db.db
@@ -4024,8 +4265,18 @@ export class ToolRunner {
           now,
         );
       this.hooks.onSkillReview?.(agentId, reviewId);
+      const isGlobal = Boolean(existing && existing.agent_id == null);
       return {
-        output: { ok: true, queued: true, reviewId, skillName, status: 'pending' },
+        output: {
+          ok: true,
+          queued: true,
+          reviewId,
+          skillId: existing ? String(existing.id) : null,
+          skillName,
+          scope: isGlobal ? 'global' : 'agent',
+          requiresAdminApproval: isGlobal,
+          status: 'pending',
+        },
       };
     }
 
@@ -4401,16 +4652,15 @@ export class ToolRunner {
     if (toolName === 'search_transcripts') {
       const query = String(args.query ?? '').trim();
       const targetAgentId = typeof args.agentId === 'string' && args.agentId ? args.agentId : undefined;
-      const userRole = this.db.getUserById(userId)?.role ?? 'member';
       let agents: NonNullable<ReturnType<typeof this.db.getAgentRecord>>[];
       if (targetAgentId) {
-        if (!this.db.canUserAccessAgent(userId, userRole, targetAgentId)) {
+        const rec = this.db.canUserAccessAgent(userId, 'member', targetAgentId);
+        if (!rec) {
           return { output: { error: 'agent not found or inaccessible' }, isError: true };
         }
-        const rec = this.db.getAgentRecord(targetAgentId);
-        agents = rec ? [rec] : [];
+        agents = [rec];
       } else {
-        agents = this.db.listAgentRecordsForUser(userId, userRole);
+        agents = this.db.listOwnedAgentRecords(userId);
       }
       const res = this.db.searchTranscriptEntries({
         agents,
@@ -4572,8 +4822,13 @@ export class ToolRunner {
           ? path.basename(args.fileName.trim())
           : path.basename(rawPath) || 'attachment.bin';
       const safeName = requestedName.replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]/g, '_') || 'attachment.bin';
-      const maxBytes = 25 * 1024 * 1024;
-      let fileBuf: Buffer | null = null;
+      const mime = mimeForFilename(safeName);
+      const inlineImagePreviewLimit = 32 * 1024 * 1024;
+      const attDir = path.join(this.db.agentsDir, convId, 'attachments');
+      fs.mkdirSync(attDir, { recursive: true });
+      const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`);
+      let sizeBytes = 0;
+      let fileSha256 = '';
 
       try {
         const agentStorageRoot = path.resolve(this.db.agentsDir, convId);
@@ -4589,10 +4844,21 @@ export class ToolRunner {
             return { output: { error: 'resolved path escapes current agent storage' }, isError: true };
           }
           const stat = fs.statSync(resolvedLocal);
-          if (stat.size > maxBytes) {
-            return { output: { error: `file too large (${stat.size} bytes > 25MB)` }, isError: true };
+          sizeBytes = stat.size;
+          fs.copyFileSync(resolvedLocal, absPath);
+          const hash = createHash('sha256');
+          const buf = Buffer.allocUnsafe(1024 * 1024);
+          const fd = fs.openSync(absPath, 'r');
+          try {
+            while (true) {
+              const n = fs.readSync(fd, buf, 0, buf.length, null);
+              if (n <= 0) break;
+              hash.update(n === buf.length ? buf : buf.subarray(0, n));
+            }
+          } finally {
+            fs.closeSync(fd);
           }
-          fileBuf = fs.readFileSync(resolvedLocal);
+          fileSha256 = hash.digest('hex');
         } else if (resolvedLocal.startsWith(path.resolve(this.db.agentsDir) + path.sep)) {
           return { output: { error: 'access denied to other agent storage' }, isError: true };
         } else {
@@ -4604,37 +4870,43 @@ export class ToolRunner {
             return { output: { error: `${resolvedForSend.errorCode}: ${resolvedForSend.reason ?? 'Bound box is unavailable'}`, code: resolvedForSend.errorCode }, isError: true };
           }
           const readForSend = await this.withBoxClientRetry(convId, userId, async (client) => {
-            const chunks: Buffer[] = [];
+            const hash = createHash('sha256');
+            const fd = fs.openSync(absPath, 'w');
             let offset = 0;
             let totalRead = 0;
-            for (let page = 0; page < 32; page++) {
-              const res = await client.readFileChunk(rawPath, offset, 1048576);
-              const chunk = Buffer.from(res.data ?? '', 'base64');
-              if (chunk.length > 0) {
-                totalRead += chunk.length;
-                if (totalRead > maxBytes) {
-                  return { tooLarge: true as const, totalRead };
+            try {
+              while (true) {
+                const res = await client.readFileChunk(rawPath, offset, 1048576);
+                const chunk = Buffer.from(res.data ?? '', 'base64');
+                if (chunk.length > 0) {
+                  fs.writeSync(fd, chunk, 0, chunk.length, offset);
+                  hash.update(chunk);
+                  totalRead += chunk.length;
+                  offset += chunk.length;
                 }
-                chunks.push(chunk);
-                offset += chunk.length;
+                if (res.eof || chunk.length === 0 || (res.size > 0 && offset >= res.size)) {
+                  break;
+                }
               }
-              if (res.eof || chunk.length === 0 || (res.size > 0 && offset >= res.size)) {
-                break;
-              }
+            } catch (err) {
+              fs.closeSync(fd);
+              fs.rmSync(absPath, { force: true });
+              throw err;
             }
-            return { tooLarge: false as const, buf: Buffer.concat(chunks) };
+            fs.closeSync(fd);
+            return { sizeBytes: totalRead, sha256: hash.digest('hex') };
           });
           if (readForSend.missing) {
+            fs.rmSync(absPath, { force: true });
             return { output: { error: BOX_UNCONFIGURED_MSG }, isError: true };
           }
-          if (readForSend.value.tooLarge) {
-            return { output: { error: `file exceeds 25MB limit (${readForSend.value.totalRead} bytes)` }, isError: true };
-          }
-          fileBuf = readForSend.value.buf;
+          sizeBytes = readForSend.value.sizeBytes;
+          fileSha256 = readForSend.value.sha256;
         }
 
-        const mime = mimeForFilename(safeName);
-        if (mime.startsWith('image/')) {
+        if (mime.startsWith('image/') && sizeBytes <= inlineImagePreviewLimit) {
+          const fileBuf = fs.readFileSync(absPath);
+          fs.rmSync(absPath, { force: true });
           const dims = readImageDimensions(fileBuf);
           const width = dims?.width ?? 0;
           const height = dims?.height ?? 0;
@@ -4654,34 +4926,31 @@ export class ToolRunner {
           };
         }
 
-        const attDir = path.join(this.db.agentsDir, convId, 'attachments');
-        fs.mkdirSync(attDir, { recursive: true });
-        const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`);
-        fs.writeFileSync(absPath, fileBuf);
         this.db.db
           .prepare(
             `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(uuid(), convId, userId, safeName, absPath, mime, fileBuf.length, sha256Hex(fileBuf), Date.now());
+          .run(uuid(), convId, userId, safeName, absPath, mime, sizeBytes, fileSha256, Date.now());
         return {
           output: {
             ok: true,
             path: absPath,
             fileName: safeName,
             mimeType: mime,
-            sizeBytes: fileBuf.length,
+            sizeBytes,
             sentToChat: true,
           },
           fileAttachment: {
             path: absPath,
             fileName: safeName,
             mimeType: mime,
-            sizeBytes: fileBuf.length,
+            sizeBytes,
             ...(caption ? { caption } : {}),
           },
         };
       } catch (err) {
+        fs.rmSync(absPath, { force: true });
         return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
       }
     }
@@ -4713,6 +4982,63 @@ export class ToolRunner {
             const offset = typeof args.offset === 'number' ? Math.max(0, Math.floor(args.offset)) : 0;
             const length = typeof args.length === 'number' ? Math.max(1, Math.floor(args.length)) : 1048576;
             const res = await client.readFileChunk(filePath, offset, length);
+            const ext = path.extname(filePath).toLowerCase();
+            const isImageExt = ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.gif';
+            if (isImageExt && offset === 0 && res.size > 0 && res.size <= 20 * 1024 * 1024) {
+              const chunks: Buffer[] = [Buffer.from(res.data, 'base64')];
+              let curOffset = res.offset + chunks[0]!.length;
+              let eof = res.eof;
+              while (!eof && curOffset < res.size && curOffset < 20 * 1024 * 1024) {
+                const next = await client.readFileChunk(filePath, curOffset, 1024 * 1024);
+                const nb = Buffer.from(next.data, 'base64');
+                if (nb.length === 0) break;
+                chunks.push(nb);
+                curOffset += nb.length;
+                eof = next.eof;
+              }
+              const fullBuf = Buffer.concat(chunks);
+              const dims = readImageDimensions(fullBuf);
+              if (dims) {
+                const mimeType =
+                  ext === '.jpg' || ext === '.jpeg'
+                    ? 'image/jpeg'
+                    : ext === '.webp'
+                      ? 'image/webp'
+                      : ext === '.gif'
+                        ? 'image/gif'
+                        : 'image/png';
+                const att = this.saveImageAttachment(
+                  convId,
+                  userId,
+                  path.basename(filePath) || 'image.png',
+                  fullBuf,
+                  mimeType,
+                  dims.width,
+                  dims.height,
+                );
+                return {
+                  output: {
+                    path: res.path,
+                    mimeType,
+                    width: dims.width,
+                    height: dims.height,
+                    size: fullBuf.length,
+                    attachedToVision: true,
+                    note: 'Image attached directly to visual context; inspect visually without running OCR.',
+                  },
+                  visionAttachments: [
+                    {
+                      path: att.path,
+                      mimeType: att.mimeType,
+                      width: dims.width,
+                      height: dims.height,
+                      sizeBytes: fullBuf.length,
+                      observationNote: `Image read from ${res.path} (${dims.width}x${dims.height}px)`,
+                    },
+                  ],
+                };
+              }
+            }
             const content = Buffer.from(res.data, 'base64').toString('utf8');
             return {
               output: {
@@ -4791,14 +5117,24 @@ export class ToolRunner {
           if (toolName === 'box_glob') {
             const pattern = String(args.pattern ?? '').trim();
             const rawBasePath = String(args.path ?? '/workspace').trim() || '/workspace';
+            if (pattern.split(/[\\/]+/).includes('..') || rawBasePath.split(/[\\/]+/).includes('..')) {
+              return { output: { error: 'path traversal forbidden in box_glob' }, isError: true };
+            }
             const basePath =
               client instanceof HostLocalBoxClient ? client.resolvePath(rawBasePath) : rawBasePath;
             const maxResults =
               typeof args.maxResults === 'number' ? Math.max(1, Math.min(500, Math.floor(args.maxResults))) : 100;
             if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
             const py =
-              'import sys, pathlib, json; r = pathlib.Path(sys.argv[1]); pat = sys.argv[2]; lim = int(sys.argv[3]); ' +
-              'print(json.dumps(sorted(str(p) for p in r.glob(pat))[:lim]))';
+              'import sys, pathlib, json; r = pathlib.Path(sys.argv[1]).resolve(); pat = sys.argv[2]; lim = int(sys.argv[3]); ' +
+              'out = [];\n' +
+              'for p in sorted(r.glob(pat)):\n' +
+              '    rp = p.resolve()\n' +
+              '    if rp == r or str(rp).startswith(str(r) + "/"):\n' +
+              '        out.append(str(p))\n' +
+              '    if len(out) >= lim:\n' +
+              '        break\n' +
+              'print(json.dumps(out))';
             const res = await client.exec({
               cmd: ['python3', '-c', py, basePath, pattern, String(maxResults)],
               timeoutMs: 15_000,
@@ -4871,6 +5207,15 @@ export class ToolRunner {
               shot.height,
               shareToChat ? 'Cloud computer screenshot' : undefined,
             );
+            const hasLogical =
+              typeof shot.logicalWidth === 'number' &&
+              typeof shot.logicalHeight === 'number' &&
+              shot.logicalWidth > 0 &&
+              shot.logicalHeight > 0;
+            const observationNote =
+              hasLogical && (shot.logicalWidth !== shot.width || shot.logicalHeight !== shot.height)
+                ? `Desktop screenshot (${shot.width}x${shot.height}px, logical coordinate space ${shot.logicalWidth}x${shot.logicalHeight}) — inspect directly with vision.`
+                : `Desktop screenshot (${shot.width}x${shot.height}px) — inspect directly with vision; coordinates map to this image.`;
             return {
               output: {
                 path: att.path,
@@ -4878,9 +5223,22 @@ export class ToolRunner {
                 mimeType: att.mimeType,
                 width: shot.width,
                 height: shot.height,
+                ...(hasLogical ? { logicalWidth: shot.logicalWidth, logicalHeight: shot.logicalHeight } : {}),
+                ...(typeof shot.scaleFactor === 'number' ? { scaleFactor: shot.scaleFactor } : {}),
                 sizeBytes: shot.bytes.length,
+                attachedToVision: true,
                 sharedToChat: shareToChat,
               },
+              visionAttachments: [
+                {
+                  path: att.path,
+                  mimeType: att.mimeType,
+                  width: shot.width,
+                  height: shot.height,
+                  sizeBytes: shot.bytes.length,
+                  observationNote,
+                },
+              ],
               ...(shareToChat ? { imageAttachment: att } : {}),
             };
           }
@@ -4928,40 +5286,158 @@ export class ToolRunner {
 
     if (this.isCuaToolName(toolName)) {
       if (!this.cuaRelay) {
-        return { output: { error: 'CUA relay not configured' }, isError: true };
+        return { output: { error: 'Computer control relay not configured' }, isError: true };
       }
-      const action = this.normalizeCuaAction(toolName);
-      const computerId = typeof args.computerId === 'string' && args.computerId ? args.computerId : 'local';
+      const rawAction = this.normalizeCuaAction(toolName);
+      const computerId = typeof args.computerId === 'string' && args.computerId.trim() ? args.computerId.trim() : 'local';
       const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 15_000;
       const userRole = this.db.getUserById(userId)?.role ?? 'member';
-      const result = await this.cuaRelay.dispatchCommand(computerId, action, args, timeoutMs, { userId, role: userRole });
+      const callerMeta = { userId, role: userRole, hostApproved: opts?.hostApproved === true };
+
+      // Resolve target capability to translate native v2 tools cleanly for legacy desktops.
+      const resolvedTarget =
+        computerId === HOST_LOCAL_COMPUTER_ID
+          ? this.cuaRelay.getHostComputer()
+          : this.cuaRelay.resolveTargetComputer(computerId, userId, userRole);
+      const supportsV2 =
+        !resolvedTarget ||
+        resolvedTarget.id === HOST_LOCAL_COMPUTER_ID ||
+        resolvedTarget.capabilities.includes('cua-v2');
+      const primaryDisplay =
+        resolvedTarget?.displays?.find((d) => d.isPrimary) ?? resolvedTarget?.displays?.[0];
+
+      let action = rawAction;
+      let dispatchArgs: Record<string, unknown> = args;
+      let extraUiTree: unknown;
+
+      if (rawAction === 'computer_window') {
+        const op = String(args.operation ?? 'list').trim().toLowerCase();
+        action = mapComputerWindowOperation(op);
+        dispatchArgs = { ...args };
+      } else if (rawAction === 'computer_displays') {
+        action = 'cua_displays';
+      } else if (rawAction === 'computer_permissions') {
+        action = 'cua_permissions';
+      } else if (rawAction === 'computer_observe') {
+        if (supportsV2) {
+          action = 'cua_observe';
+        } else {
+          action = 'cua_screenshot';
+          if (args.includeUiTree === true) {
+            const treeRes = await this.cuaRelay.dispatchCommand(
+              computerId,
+              'cua_ui_tree',
+              { maxDepth: args.maxDepth ?? 4, maxNodes: args.maxNodes ?? 120 },
+              timeoutMs,
+              callerMeta,
+            );
+            extraUiTree = treeRes;
+          }
+        }
+      } else if (rawAction === 'computer_zoom') {
+        action = supportsV2 ? 'cua_zoom' : 'cua_screenshot';
+      } else if (rawAction === 'computer_act') {
+        if (supportsV2) {
+          action = 'cua_act';
+        } else {
+          const rawList = Array.isArray(args.actions)
+            ? (args.actions as Record<string, unknown>[])
+            : args.action
+              ? [args]
+              : [];
+          if (rawList.length === 1) {
+            const translated = translateNativeStepToLegacyCua(
+              { ...rawList[0]!, coordinateSpace: rawList[0]!.coordinateSpace ?? args.coordinateSpace },
+              primaryDisplay,
+            );
+            action = translated.tool;
+            dispatchArgs = { ...translated.args, computerId };
+          } else {
+            action = 'cua_batch';
+            dispatchArgs = {
+              steps: rawList.map((st) =>
+                translateNativeStepToLegacyCua(
+                  { ...st, coordinateSpace: st.coordinateSpace ?? args.coordinateSpace },
+                  primaryDisplay,
+                ),
+              ),
+              displayId: args.displayId,
+              format: args.format,
+              quality: args.quality,
+              stepSummary: args.stepSummary,
+            };
+          }
+        }
+      } else if (!supportsV2 && args.coordinateSpace === 'normalized' && primaryDisplay && typeof args.x === 'number' && typeof args.y === 'number') {
+        const pt = resolveNormalizedCoordinates(args.x, args.y, 'normalized', primaryDisplay);
+        dispatchArgs = { ...args, x: pt.x, y: pt.y, coordinateSpace: 'logical' };
+      }
+
+      const result = await this.cuaRelay.dispatchCommand(computerId, action, dispatchArgs, timeoutMs, callerMeta);
 
       if (result.screenshotBase64) {
         const buf = Buffer.from(result.screenshotBase64, 'base64');
         const mime = result.mimeType ?? 'image/png';
         const ext = mime.includes('jpeg') ? 'jpg' : 'png';
+        const shotWidth = result.width ?? 1280;
+        const shotHeight = result.height ?? 800;
         const att = this.saveImageAttachment(
           convId,
           userId,
-          `cua-screenshot.${ext}`,
+          `${action === 'cua_zoom' ? 'computer-zoom' : 'computer-screenshot'}.${ext}`,
           buf,
           mime,
-          result.width ?? 1280,
-          result.height ?? 800,
-          `Desktop CUA ${action} capture`,
+          shotWidth,
+          shotHeight,
+          `Computer control ${action} capture`,
         );
         const { screenshotBase64: _omit, ...rest } = result;
-        const isExplicitShot = action === 'screenshot' || action === 'cua_screenshot';
+        const isExplicitShot =
+          action === 'screenshot' ||
+          action === 'cua_screenshot' ||
+          action === 'cua_observe' ||
+          rawAction === 'computer_observe';
         const shareToChat = isExplicitShot ? args.shareToChat !== false : args.shareToChat === true;
+        const logicalW = typeof (rest as Record<string, unknown>).logicalWidth === 'number'
+          ? ((rest as Record<string, unknown>).logicalWidth as number)
+          : undefined;
+        const logicalH = typeof (rest as Record<string, unknown>).logicalHeight === 'number'
+          ? ((rest as Record<string, unknown>).logicalHeight as number)
+          : undefined;
+        const cropBounds = (rest as Record<string, unknown>).cropBounds as
+          | { x: number; y: number; width: number; height: number }
+          | undefined;
+        const observationNote =
+          action === 'cua_zoom' && cropBounds
+            ? `Zoomed region (${cropBounds.x},${cropBounds.y} ${cropBounds.width}x${cropBounds.height}) upscaled to ${shotWidth}x${shotHeight}px. IMPORTANT: click coordinates still use FULL-SCREEN coordinates (${logicalW ?? shotWidth}x${logicalH ?? shotHeight} logical or 0–999 normalized).`
+            : logicalW && logicalH && (logicalW !== shotWidth || logicalH !== shotHeight)
+              ? `Computer ${action} screenshot (${shotWidth}x${shotHeight}px, logical space ${logicalW}x${logicalH} or normalized 0–999) — inspect directly with vision.`
+              : `Computer ${action} screenshot (${shotWidth}x${shotHeight}px, logical or normalized 0–999 coordinates) — inspect directly with vision.`;
         return {
-          output: { ...rest, attachmentPath: att.path, sharedToChat: shareToChat },
+          output: {
+            ...rest,
+            ...(extraUiTree !== undefined ? { uiTree: extraUiTree } : {}),
+            attachmentPath: att.path,
+            attachedToVision: true,
+            sharedToChat: shareToChat,
+          },
           isError: !result.ok,
+          visionAttachments: [
+            {
+              path: att.path,
+              mimeType: att.mimeType,
+              width: shotWidth,
+              height: shotHeight,
+              sizeBytes: att.sizeBytes,
+              observationNote,
+            },
+          ],
           ...(shareToChat ? { imageAttachment: att } : {}),
         };
       }
 
       return {
-        output: result,
+        output: extraUiTree !== undefined ? { ...result, uiTree: extraUiTree } : result,
         isError: !result.ok,
       };
     }
@@ -5136,7 +5612,27 @@ export class ToolRunner {
         const att = this.saveImageAttachment(convId, userId, safeName, pngBuf, 'image/png', dims?.width ?? 0, dims?.height ?? 0, caption);
         const sendToChat = args.sendToChat !== false;
         return {
-          output: { ok: true, engine: 'oasis', path: att.path, fileName: att.fileName, width: att.width, height: att.height, sizeBytes: att.sizeBytes, sentToChat: sendToChat },
+          output: {
+            ok: true,
+            engine: 'oasis',
+            path: att.path,
+            fileName: att.fileName,
+            width: att.width,
+            height: att.height,
+            sizeBytes: att.sizeBytes,
+            attachedToVision: true,
+            sentToChat: sendToChat,
+          },
+          visionAttachments: [
+            {
+              path: att.path,
+              mimeType: att.mimeType,
+              width: att.width,
+              height: att.height,
+              sizeBytes: att.sizeBytes,
+              observationNote: `Oasis rendered PNG (${att.width}x${att.height}px)`,
+            },
+          ],
           ...(sendToChat ? { imageAttachment: att } : {}),
         };
       } catch (err) {
@@ -5187,7 +5683,7 @@ export class ToolRunner {
       const op = toolName.replace('box_browser_', '') as 'navigate' | 'snapshot' | 'act' | 'eval' | 'tabs' | 'console';
       try {
         const outcome = await this.withBoxClientRetry(convId, userId, (boxClient) =>
-          runBoxBrowserAction(boxClient, op, args),
+          runBoxBrowserAction(boxClient, op, args, { ownerUserId: userId }),
         );
         if (outcome.missing) return { output: { error: BOX_UNCONFIGURED_MSG }, isError: true };
         return outcome.value;
@@ -5199,10 +5695,97 @@ export class ToolRunner {
       }
     }
 
+    if (toolName === 'request_connector_auth') {
+      const rawQuery = String(args.connectorId ?? args.app ?? args.name ?? '').trim();
+      if (!rawQuery) {
+        return { output: { error: 'connectorId is required' }, isError: true };
+      }
+      const qLower = rawQuery.toLowerCase();
+      const catalog = this.connectors?.listCatalog() ?? [];
+      const catEntry =
+        this.connectors?.findCatalogEntry(rawQuery) ??
+        catalog.find(
+          (c) =>
+            c.id.toLowerCase() === qLower ||
+            c.name.toLowerCase() === qLower ||
+            c.name.toLowerCase().includes(qLower) ||
+            c.id.toLowerCase().includes(qLower),
+        );
+      if (!catEntry) {
+        return {
+          output: { error: `Unknown connector: ${rawQuery}. Open rokbot://app/v1/connectors?tab=catalog to browse available apps.` },
+          isError: true,
+        };
+      }
+      const callerRole: 'admin' | 'member' = this.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
+      const installed = this.connectors?.getConnectorForUser(catEntry.id, userId, callerRole) ?? null;
+      const alreadyConnected = Boolean(installed && installed.accounts.some((a) => a.status === 'active'));
+      if (alreadyConnected) {
+        return {
+          output: {
+            ok: true,
+            alreadyConnected: true,
+            connectorId: catEntry.id,
+            name: catEntry.name,
+            message: `${catEntry.name} is already connected.`,
+          },
+        };
+      }
+      const reason =
+        typeof args.reason === 'string' && args.reason.trim()
+          ? args.reason.trim()
+          : `Authorize ${catEntry.name} so the bot can access it on your behalf.`;
+      return {
+        output: {
+          ok: true,
+          status: 'auth_requested',
+          connectorId: catEntry.id,
+          name: catEntry.name,
+          reason,
+        },
+        renderedCard: {
+          cardType: 'connector-auth',
+          title: catEntry.name,
+          subtitle: reason,
+          data: {
+            connectorId: catEntry.id,
+            name: catEntry.name,
+            description: catEntry.description,
+            connectionMode: catEntry.connectionMode ?? (catEntry.mcpEndpointUrl ? 'remote-mcp-oauth' : 'oauth'),
+            composioToolkit: catEntry.composioToolkit,
+            status: 'auth-required',
+            reason,
+          },
+        },
+      };
+    }
+
     if (this.connectors) {
-      const owner = this.connectors.findToolOwner(toolName);
+      const callerRole: 'admin' | 'member' = this.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
+      const owner = this.connectors.findToolOwner(toolName, { userId, role: callerRole });
       if (owner) {
-        return await this.connectors.executeTool(owner.connector.id, owner.tool.name, args);
+        const execOut = await this.connectors.executeTool(owner.connector.id, owner.tool.name, args, {
+          userId,
+          role: callerRole,
+        });
+        if (execOut.authRequired) {
+          return {
+            output: execOut.output,
+            isError: true,
+            renderedCard: {
+              cardType: 'connector-auth',
+              title: execOut.authRequired.connectorName,
+              subtitle: execOut.authRequired.reason,
+              data: {
+                connectorId: execOut.authRequired.connectorId,
+                name: execOut.authRequired.connectorName,
+                status: 'auth-required',
+                reason: execOut.authRequired.reason,
+              },
+            },
+          };
+        }
+        return execOut;
       }
     }
 

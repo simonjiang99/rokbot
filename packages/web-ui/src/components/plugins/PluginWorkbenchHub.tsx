@@ -5,6 +5,7 @@ import {
   Globe,
   Loader2,
   Monitor,
+  PictureInPicture2,
   RefreshCw,
   Terminal,
   X,
@@ -14,7 +15,7 @@ import { CodingWorkbenchView } from '@/components/coding-workbench';
 import { bi, type Lang } from '@/lib/i18n';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
-import { isMacDesktopFrameless, isWindowsDesktopOverlay } from '@/transport/desktop-bridge';
+import { getDesktopBridge, isMacDesktopFrameless, isWindowsDesktopOverlay } from '@/transport/desktop-bridge';
 import {
   api,
   type AgyLanPortItem,
@@ -47,6 +48,9 @@ function mergeWorkbenchUiUrl(
   opts: {
     pluginId: string;
     conversationId?: string;
+    projectId?: string;
+    subPath?: string;
+    query?: Record<string, string>;
     theme: 'light' | 'dark';
     lang: 'en' | 'zh';
     machineId?: string;
@@ -57,9 +61,18 @@ function mergeWorkbenchUiUrl(
   const qIndex = withoutHash.indexOf('?');
   let pathname = qIndex >= 0 ? withoutHash.slice(0, qIndex) : withoutHash;
   const params = new URLSearchParams(qIndex >= 0 ? withoutHash.slice(qIndex + 1) : '');
-  if (opts.pluginId === 'agy-remote' && opts.conversationId && !/\/c\//.test(pathname)) {
+  if (opts.subPath && opts.subPath.startsWith('/') && !opts.subPath.startsWith('//')) {
+    pathname = opts.subPath;
+  } else if (opts.conversationId && !/\/c\//.test(pathname)) {
     pathname = `${pathname.replace(/\/+$/, '')}/c/${encodeURIComponent(opts.conversationId)}`;
   }
+  if (opts.query) {
+    for (const [k, v] of Object.entries(opts.query)) {
+      if (k === 'theme' || k === 'lang' || k === 'ticket' || k === 'machine') continue;
+      params.set(k, v);
+    }
+  }
+  if (opts.projectId) params.set('project', opts.projectId);
   params.set('theme', opts.theme);
   params.set('lang', opts.lang);
   if (opts.machineId) params.set('machine', opts.machineId);
@@ -82,8 +95,13 @@ function renderTabIcon(icon?: string): React.ReactNode {
 interface IframeTabPaneProps {
   tab: PluginWorkbenchTabItem;
   active: boolean;
+  waitForReady?: boolean;
   machineId?: string;
   conversationId?: string;
+  projectId?: string;
+  subPath?: string;
+  query?: Record<string, string>;
+  navNonce?: number;
   appearance: 'light' | 'dark' | 'system' | 'auto';
   lang: Lang;
   reloadNonce: number;
@@ -92,14 +110,20 @@ interface IframeTabPaneProps {
 const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   tab,
   active,
+  waitForReady = false,
   machineId,
   conversationId,
+  projectId,
+  subPath,
+  query,
+  navNonce,
   appearance,
   lang,
   reloadNonce,
 }) => {
   const openConnectors = useUiStore((s) => s.openConnectors);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const lastLoadedTargetRef = useRef<string>('');
   const [resolvedUrl, setResolvedUrl] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -109,48 +133,65 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   themeRef.current = effectiveTheme;
   langRef.current = lang;
 
-  const loadUrl = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    const basePath = getTabBasePath(tab);
-    try {
-      const ticketRes = await api.issuePluginUiTicket(tab.pluginId);
-      const rawTarget = mergeWorkbenchUiUrl(ticketRes.uiUrl || basePath, {
-        pluginId: tab.pluginId,
-        conversationId,
-        theme: themeRef.current,
-        lang: langRef.current === 'en' ? 'en' : 'zh',
-        machineId,
-        ticket: ticketRes.ticket || undefined,
-      });
-      setResolvedUrl(await resolvePluginPanelUrl(rawTarget));
-    } catch (err) {
-      if (isUnavailableWorkbenchError(err)) {
-        setResolvedUrl('');
-        setLoading(false);
-        setErrorMsg(
-          bi(
-            '当前 Host 未安装或未启用该插件工作台，无法加载远程页面。',
-            'This workbench plugin is not installed or enabled on the current Host.',
-            langRef.current,
-          ),
-        );
-        return;
+  const pluginId = tab.pluginId;
+  const basePath = getTabBasePath(tab);
+  const queryKey = useMemo(() => JSON.stringify(query ?? null), [query]);
+  const targetKey = `${pluginId}|${basePath}|${machineId ?? ''}|${conversationId ?? ''}|${projectId ?? ''}|${subPath ?? ''}|${queryKey}|${navNonce ?? 0}|${reloadNonce}`;
+
+  const loadUrl = useCallback(
+    async (force = false) => {
+      if (waitForReady) return;
+      if (!force && lastLoadedTargetRef.current === targetKey) return;
+      lastLoadedTargetRef.current = targetKey;
+      setLoading(true);
+      setErrorMsg(null);
+      const parsedQuery = queryKey !== 'null' ? (JSON.parse(queryKey) as Record<string, string>) : undefined;
+      try {
+        const ticketRes = await api.issuePluginUiTicket(pluginId);
+        const rawTarget = mergeWorkbenchUiUrl(ticketRes.uiUrl || basePath, {
+          pluginId,
+          conversationId,
+          projectId,
+          subPath,
+          query: parsedQuery,
+          theme: themeRef.current,
+          lang: langRef.current === 'en' ? 'en' : 'zh',
+          machineId,
+          ticket: ticketRes.ticket || undefined,
+        });
+        setResolvedUrl(await resolvePluginPanelUrl(rawTarget));
+      } catch (err) {
+        if (isUnavailableWorkbenchError(err)) {
+          setResolvedUrl('');
+          setLoading(false);
+          setErrorMsg(
+            bi(
+              '当前 Host 未安装或未启用该插件工作台，无法加载远程页面。',
+              'This workbench plugin is not installed or enabled on the current Host.',
+              langRef.current,
+            ),
+          );
+          return;
+        }
+        const rawUrl = mergeWorkbenchUiUrl(basePath, {
+          pluginId,
+          conversationId,
+          projectId,
+          subPath,
+          query: parsedQuery,
+          theme: themeRef.current,
+          lang: langRef.current === 'en' ? 'en' : 'zh',
+          machineId,
+        });
+        setResolvedUrl(await resolvePluginPanelUrl(rawUrl));
       }
-      const rawUrl = mergeWorkbenchUiUrl(basePath, {
-        pluginId: tab.pluginId,
-        conversationId,
-        theme: themeRef.current,
-        lang: langRef.current === 'en' ? 'en' : 'zh',
-        machineId,
-      });
-      setResolvedUrl(await resolvePluginPanelUrl(rawUrl));
-    }
-  }, [conversationId, machineId, tab]);
+    },
+    [basePath, conversationId, machineId, pluginId, projectId, queryKey, subPath, targetKey, waitForReady],
+  );
 
   useEffect(() => {
-    void loadUrl();
-  }, [loadUrl, reloadNonce]);
+    void loadUrl(false);
+  }, [loadUrl]);
 
   // Live theme + language sync without reloading the iframe
   useEffect(() => {
@@ -193,7 +234,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => void loadUrl()}
+                onClick={() => void loadUrl(true)}
                 className="h-8 px-3.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-paper)] text-[var(--rok-text-secondary)] text-[12px] font-medium cursor-pointer transition hover:bg-[var(--rok-bg-surface-2)]"
               >
                 {bi('重试', 'Retry', lang)}
@@ -216,6 +257,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
               ref={iframeRef}
               src={resolvedUrl}
               title={tI18n(tab.title, lang)}
+              allow="clipboard-read; clipboard-write; microphone; camera; fullscreen"
               onLoad={() => {
                 setLoading(false);
                 try {
@@ -232,7 +274,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
                 }
               }}
               className="w-full h-full border-0 bg-[var(--rok-bg-paper)]"
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals"
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-storage-access-by-user-activation"
             />
           )}
         </>
@@ -331,7 +373,16 @@ const WorkbenchPortsGridPane: React.FC<PortsGridPaneProps> = ({
   );
 };
 
-export const PluginWorkbenchHub: React.FC = () => {
+export interface PluginWorkbenchHubProps {
+  standaloneTabId?: string;
+  initialMachineId?: string;
+}
+
+export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
+  standaloneTabId,
+  initialMachineId,
+}) => {
+  const isStandalone = Boolean(standaloneTabId);
   const lang = useSessionStore((s) => s.lang);
   const appearance = useSessionStore((s) => s.appearance);
   const workspaceMode = useUiStore((s) => s.workspaceMode);
@@ -346,6 +397,7 @@ export const PluginWorkbenchHub: React.FC = () => {
 
   const { runtime, loading: runtimeLoading } = usePluginRuntime();
   const [machines, setMachines] = useState<AgyMachineInfo[]>([]);
+  const [machinesLoaded, setMachinesLoaded] = useState(false);
   const [selectedMachineId, setSelectedMachineId] = useState<string>('');
   const lastParamMachineRef = useRef<string | undefined>(undefined);
   const [reloadCounter, setReloadCounter] = useState<Record<string, number>>({});
@@ -358,9 +410,10 @@ export const PluginWorkbenchHub: React.FC = () => {
   }, [runtime?.workbenchTabs]);
 
   const effectiveActiveTabId = useMemo(() => {
+    if (standaloneTabId) return standaloneTabId;
     if (activeTabId && tabs.some((t) => t.id === activeTabId)) return activeTabId;
     return tabs[0]?.id ?? '';
-  }, [activeTabId, tabs]);
+  }, [standaloneTabId, activeTabId, tabs]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === effectiveActiveTabId) ?? tabs[0],
@@ -369,31 +422,47 @@ export const PluginWorkbenchHub: React.FC = () => {
 
   // Snap activeTabId to first available tab if the current tab was disabled/uninstalled
   useEffect(() => {
-    if (workspaceMode !== 'workbench') return;
+    if (isStandalone || workspaceMode !== 'workbench') return;
     if (tabs.length === 0) return;
     if (!activeTabId || !tabs.some((t) => t.id === activeTabId)) {
       openWorkbenchTab(tabs[0]!.id);
     }
-  }, [activeTabId, openWorkbenchTab, tabs, workspaceMode]);
+  }, [isStandalone, activeTabId, openWorkbenchTab, tabs, workspaceMode]);
 
-  const hasAgyTab = useMemo(() => tabs.some((t) => t.pluginId === 'agy-remote'), [tabs]);
+  const hasAgyTab = useMemo(
+    () => standaloneTabId === 'agy-remote' || tabs.some((t) => t.pluginId === 'agy-remote'),
+    [standaloneTabId, tabs],
+  );
 
   useEffect(() => {
-    if (workspaceMode !== 'workbench' || !hasAgyTab) {
-      if (!hasAgyTab) setMachines([]);
+    if ((!isStandalone && workspaceMode !== 'workbench') || !hasAgyTab) {
+      if (!hasAgyTab) {
+        setMachines([]);
+        setMachinesLoaded(false);
+      }
       return;
     }
-    void api.listAgyMachines().then((list) => {
-      setMachines(list);
-      const paramMachine = workbenchParams[effectiveActiveTabId]?.machineId;
-      if (paramMachine && paramMachine !== lastParamMachineRef.current) {
-        lastParamMachineRef.current = paramMachine;
-        setSelectedMachineId(paramMachine);
-      } else {
-        setSelectedMachineId((prev) => prev || paramMachine || list[0]?.machineId || '');
-      }
-    });
-  }, [effectiveActiveTabId, hasAgyTab, workbenchParams, workspaceMode]);
+    let cancelled = false;
+    void api
+      .listAgyMachines()
+      .then((list) => {
+        if (cancelled) return;
+        setMachines(list);
+        const paramMachine = initialMachineId || workbenchParams[effectiveActiveTabId]?.machineId;
+        if (paramMachine && paramMachine !== lastParamMachineRef.current) {
+          lastParamMachineRef.current = paramMachine;
+          setSelectedMachineId(paramMachine);
+        } else {
+          setSelectedMachineId((prev) => prev || paramMachine || list[0]?.machineId || '');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setMachinesLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isStandalone, initialMachineId, effectiveActiveTabId, hasAgyTab, workbenchParams, workspaceMode]);
 
   const activeMachine = useMemo(
     () => machines.find((m) => m.machineId === selectedMachineId) ?? machines[0] ?? null,
@@ -452,36 +521,48 @@ export const PluginWorkbenchHub: React.FC = () => {
   const handleOpenExternal = async () => {
     if (!activeTab || activeTab.renderMode !== 'iframe') return;
     const basePath = getTabBasePath(activeTab);
+    const activeParams = workbenchParams[activeTab.id];
+    const effectiveMachineId = selectedMachineId || activeParams?.machineId;
+    const mergeOpts = {
+      pluginId: activeTab.pluginId,
+      conversationId: activeParams?.conversationId,
+      projectId: activeParams?.projectId,
+      subPath: activeParams?.subPath,
+      query: activeParams?.query,
+      theme: (appearance === 'dark' ? 'dark' : 'light') as 'light' | 'dark',
+      lang: (lang === 'en' ? 'en' : 'zh') as 'en' | 'zh',
+      machineId: effectiveMachineId,
+    };
     try {
       const ticketRes = await api.issuePluginUiTicket(activeTab.pluginId);
-      const rawUrl = ticketRes.uiUrl
-        ? mergeWorkbenchUiUrl(ticketRes.uiUrl, {
-            pluginId: activeTab.pluginId,
-            theme: appearance === 'dark' ? 'dark' : 'light',
-            lang: lang === 'en' ? 'en' : 'zh',
-            ticket: ticketRes.ticket || undefined,
-          })
-        : ticketRes.ticket
-          ? `${basePath}${basePath.includes('?') ? '&' : '?'}ticket=${encodeURIComponent(ticketRes.ticket)}`
-          : basePath;
+      const rawUrl = mergeWorkbenchUiUrl(ticketRes.uiUrl || basePath, {
+        ...mergeOpts,
+        ticket: ticketRes.ticket || undefined,
+      });
       const url = await resolvePluginPanelUrl(rawUrl);
       if (url) window.open(url, '_blank', 'noopener,noreferrer');
     } catch {
-      const url = await resolvePluginPanelUrl(basePath);
+      const rawUrl = mergeWorkbenchUiUrl(basePath, mergeOpts);
+      const url = await resolvePluginPanelUrl(rawUrl);
       if (url) window.open(url, '_blank', 'noopener,noreferrer');
     }
   };
 
-  const isVisible = workspaceMode === 'workbench';
-  const hasAnyMounted = (mountedTabs.length > 0 && tabs.length > 0) || isVisible;
+  const isVisible = isStandalone || workspaceMode === 'workbench';
+  const hasAnyMounted = isStandalone || (mountedTabs.length > 0 && tabs.length > 0) || isVisible;
   if (!hasAnyMounted) return null;
 
   const mountedSet = new Set(mountedTabs.filter((id) => tabs.some((t) => t.id === id)));
   if (isVisible && effectiveActiveTabId) mountedSet.add(effectiveActiveTabId);
 
-  const showAgyControls = activeTab?.pluginId === 'agy-remote';
-  const headerPaddingClass = `${sidebarCollapsed && isMacDesktopFrameless() ? 'pl-[78px]' : 'pl-3'} ${
-    isWindowsDesktopOverlay() ? 'pr-[152px]' : 'pr-3'
+  const showAgyControls = activeTab?.pluginId === 'agy-remote' || standaloneTabId === 'agy-remote';
+  const fallbackCodingStandalone =
+    standaloneTabId === 'coding-workbench' && !tabs.some((t) => t.id === 'coding-workbench');
+  const fallbackAgyStandalone =
+    standaloneTabId === 'agy-remote' && !tabs.some((t) => t.id === 'agy-remote');
+  const desktopPopoutFn = getDesktopBridge()?.window?.openWorkbenchPopout;
+  const headerPaddingClass = `${!isStandalone && sidebarCollapsed && isMacDesktopFrameless() ? 'pl-[78px]' : 'pl-3'} ${
+    !isStandalone && isWindowsDesktopOverlay() ? 'pr-[152px]' : 'pr-3'
   }`;
 
   return (
@@ -493,6 +574,7 @@ export const PluginWorkbenchHub: React.FC = () => {
       }`}
     >
       {/* Persistent workbench header */}
+      {!isStandalone && (
       <header
         data-testid="workbench-header"
         className={`rok-titlebar-drag h-12 ${headerPaddingClass} border-b border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)]/90 flex items-center justify-between gap-2 shrink-0`}
@@ -573,6 +655,27 @@ export const PluginWorkbenchHub: React.FC = () => {
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
           )}
+          {activeTab && desktopPopoutFn && (
+            <button
+              type="button"
+              data-testid="workbench-popout-btn"
+              onClick={() => {
+                void desktopPopoutFn(activeTab.id, {
+                  title: tI18n(activeTab.title, lang),
+                  alwaysOnTop: true,
+                  machineId: selectedMachineId || undefined,
+                }).then((ok) => {
+                  if (ok) closeWorkbench();
+                });
+              }}
+              aria-label={bi('弹出为桌面悬浮窗', 'Detach as floating window', lang)}
+              title={bi('弹出为桌面悬浮窗（脱离 RokBot 置顶使用）', 'Detach as floating window', lang)}
+              className="h-8 px-2.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-paper)] hover:bg-[var(--rok-bg-surface-2)] text-[12px] font-medium inline-flex items-center gap-1 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] cursor-pointer transition"
+            >
+              <PictureInPicture2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{bi('悬浮窗', 'Float', lang)}</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="workbench-close-btn"
@@ -586,10 +689,34 @@ export const PluginWorkbenchHub: React.FC = () => {
           </button>
         </div>
       </header>
+      )}
 
       {/* Keep-alive tab content */}
       <div className="flex-1 min-h-0 relative overflow-hidden">
-        {tabs.length === 0 && isVisible && (
+        {fallbackCodingStandalone && (
+          <div data-testid="workbench-pane-coding-standalone" className="w-full h-full overflow-hidden p-3 sm:p-4 bg-[var(--rok-bg-paper)]">
+            <CodingWorkbenchView />
+          </div>
+        )}
+        {fallbackAgyStandalone && (
+          <WorkbenchIframePane
+            tab={{
+              id: 'agy-remote',
+              pluginId: 'agy-remote',
+              title: { zh: 'Antigravity 远程', en: 'Antigravity Remote' },
+              icon: 'globe',
+              renderMode: 'iframe',
+              uiPath: '/plugins/agy-remote/',
+              order: 10,
+            }}
+            active={true}
+            machineId={selectedMachineId || initialMachineId}
+            appearance={appearance}
+            lang={lang}
+            reloadNonce={reloadCounter['agy-remote'] ?? 0}
+          />
+        )}
+        {tabs.length === 0 && isVisible && !fallbackCodingStandalone && !fallbackAgyStandalone && (
           <div
             data-testid="workbench-empty-state"
             className="w-full h-full flex items-center justify-center p-6 bg-[var(--rok-bg-paper)]"
@@ -664,22 +791,43 @@ export const PluginWorkbenchHub: React.FC = () => {
                 lang={lang}
                 reloadNonce={nonce}
                 onOpenPort={(p) => {
-                  const targetUrl = `/plugins/agy-remote/__lan/${p.port}/`;
-                  void resolvePluginPanelUrl(targetUrl).then((url) => {
+                  const lanPath = p.url?.startsWith('/__lan/') ? p.url : `/__lan/127.0.0.1:${p.port}/`;
+                  const targetMachine = selectedMachineId || params?.machineId;
+                  const openWithTicket = async () => {
+                    let ticket: string | undefined;
+                    try {
+                      const ticketRes = await api.issuePluginUiTicket('agy-remote');
+                      ticket = ticketRes.ticket || undefined;
+                    } catch {
+                      ticket = undefined;
+                    }
+                    const qs = new URLSearchParams();
+                    if (targetMachine) qs.set('machine', targetMachine);
+                    if (ticket) qs.set('ticket', ticket);
+                    const suffix = qs.toString();
+                    const targetUrl = `/plugins/agy-remote${lanPath}${suffix ? `${lanPath.includes('?') ? '&' : '?'}${suffix}` : ''}`;
+                    const url = await resolvePluginPanelUrl(targetUrl);
                     if (url) window.open(url, '_blank', 'noopener,noreferrer');
-                  });
+                  };
+                  void openWithTicket();
                 }}
               />
             );
           }
 
+          const effectiveMachine = selectedMachineId || params?.machineId;
           return (
             <WorkbenchIframePane
               key={tab.id}
               tab={tab}
               active={active}
-              machineId={selectedMachineId || params?.machineId}
+              waitForReady={tab.pluginId === 'agy-remote' && !machinesLoaded && !effectiveMachine}
+              machineId={effectiveMachine}
               conversationId={params?.conversationId}
+              projectId={params?.projectId}
+              subPath={params?.subPath}
+              query={params?.query}
+              navNonce={params?.navNonce}
               appearance={appearance}
               lang={lang}
               reloadNonce={nonce}

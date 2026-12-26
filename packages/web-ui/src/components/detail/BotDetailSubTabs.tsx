@@ -26,18 +26,29 @@ import {
   Trash2,
   Undo2,
   Upload,
+  Zap,
 } from 'lucide-react';
-import type {
-  AutomationSummary,
-  BotToolPermissions,
-  CanvasMetadata,
-  ForeverBoxStatusResponse,
-  InstalledConnector,
-  LibraryFile,
-  LibraryLink,
-  LibraryPage,
-  LibraryUnifiedItem,
-  ToolPermissionLevel,
+import {
+  buildCronFromVisual,
+  formatCronSchedule,
+  formatNextRunFullTime,
+  formatNextRunTime,
+  formatRoutineTriggerSummary,
+  isValidCronExpression,
+  normalizeCronMacro,
+  parseCronToVisual,
+  type AutomationSummary,
+  type BotToolPermissions,
+  type CanvasMetadata,
+  type ForeverBoxStatusResponse,
+  type InstalledConnector,
+  type LibraryFile,
+  type LibraryLink,
+  type LibraryPage,
+  type LibraryUnifiedItem,
+  type ToolPermissionLevel,
+  type VisualCronFrequency,
+  type VisualCronState,
 } from '@rokbot/protocol';
 import { bi, formatBytes, formatListTime } from '@/lib/i18n';
 import { useRosterStore } from '@/stores/roster-store';
@@ -114,6 +125,71 @@ function resolveRoutineCron(r: RoutineItem): string {
   return (r.schedule?.cron || r.cron || '').trim();
 }
 
+function resolveRoutineTimeZone(r: RoutineItem): string {
+  return (r.timeZone || r.schedule?.timeZone || '').trim();
+}
+
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch {
+    return '';
+  }
+}
+
+function pad2(n: number): string {
+  return String(Math.max(0, Math.trunc(n))).padStart(2, '0');
+}
+
+function visualTimeValue(hour: number, minute: number): string {
+  return `${pad2(hour)}:${pad2(minute)}`;
+}
+
+function parseVisualTimeValue(value: string): { hour: number; minute: number } | null {
+  const match = /^(\d{1,2}):(\d{2})/.exec(value.trim());
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return null;
+  }
+  return { hour, minute };
+}
+
+const ROUTINE_VISUAL_FREQUENCIES: ReadonlyArray<{
+  key: VisualCronFrequency;
+  zh: string;
+  en: string;
+}> = [
+  { key: 'hourly', zh: '每小时', en: 'Hourly' },
+  { key: 'daily', zh: '每天', en: 'Daily' },
+  { key: 'weekdays', zh: '工作日', en: 'Weekdays' },
+  { key: 'weekly', zh: '每周', en: 'Weekly' },
+  { key: 'monthly', zh: '每月', en: 'Monthly' },
+  { key: 'interval', zh: '间隔', en: 'Interval' },
+  { key: 'custom', zh: '自定义', en: 'Custom' },
+];
+
+const ROUTINE_WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
+const ROUTINE_WEEKDAY_ZH: Record<number, string> = {
+  0: '日',
+  1: '一',
+  2: '二',
+  3: '三',
+  4: '四',
+  5: '五',
+  6: '六',
+};
+const ROUTINE_WEEKDAY_EN: Record<number, string> = {
+  0: 'Sun',
+  1: 'Mon',
+  2: 'Tue',
+  3: 'Wed',
+  4: 'Thu',
+  5: 'Fri',
+  6: 'Sat',
+};
+
 export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const lang = useSessionStore((s) => s.lang);
   const activeAccount = useSessionStore((s) => s.activeAccount);
@@ -129,6 +205,8 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const [name, setName] = useState('');
   const [triggerType, setTriggerType] = useState<RoutineTriggerKind>('cron');
   const [cron, setCron] = useState('0 9 * * *');
+  const [visualCron, setVisualCron] = useState<VisualCronState>(() => parseCronToVisual('0 9 * * *'));
+  const [cronError, setCronError] = useState<string | null>(null);
   const [timeZone, setTimeZone] = useState<string>(() => {
     try {
       return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
@@ -140,10 +218,16 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const [prompt, setPrompt] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const [webhookCred, setWebhookCred] = useState<AutomationWebhookCredentialResponse | null>(null);
+  const [webhookCred, setWebhookCred] = useState<(AutomationWebhookCredentialResponse & { targetUrl?: string; headers?: Record<string, string> }) | null>(null);
   const [credLoading, setCredLoading] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
   const [showHeader, setShowHeader] = useState(false);
+  const [webhookTargetUrl, setWebhookTargetUrl] = useState('');
+  const [webhookHeaderRows, setWebhookHeaderRows] = useState<Array<{ id: string; key: string; value: string }>>([]);
+  const [webhookSaving, setWebhookSaving] = useState(false);
+  const [webhookRotating, setWebhookRotating] = useState(false);
+  const [needsReconnectConnectors, setNeedsReconnectConnectors] = useState<Array<{ id: string; name: string; status: string }>>([]);
+  const openConnectors = useUiStore((s) => s.openConnectors);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -197,6 +281,25 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     setTestStatus(null);
     setDeleteConfirmOpen(false);
     load();
+    if (typeof api.listConnectors === 'function') {
+      void api
+        .listConnectors()
+        .then((list) => {
+          const items = Array.isArray(list) ? (list as Array<Record<string, unknown>>) : [];
+          const bad = items
+            .filter((c) => {
+              const st = String(c.status ?? '').toLowerCase();
+              return st === 'needs_reconnect' || st === 'expired' || st === 'error';
+            })
+            .map((c) => ({
+              id: String(c.id ?? ''),
+              name: String(c.name ?? c.catalogId ?? c.id ?? ''),
+              status: String(c.status ?? ''),
+            }));
+          setNeedsReconnectConnectors(bad);
+        })
+        .catch(() => setNeedsReconnectConnectors([]));
+    }
   }, [agentId, load]);
 
   useEffect(() => {
@@ -262,6 +365,8 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     setShowSecret(false);
     setShowHeader(false);
     setWebhookCred(null);
+    setWebhookTargetUrl('');
+    setWebhookHeaderRows([]);
     setWebhookTestDelivery(null);
     setWebhookTestStatus(null);
     setWebhookTestError(null);
@@ -280,6 +385,9 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
       .then((cred) => {
         if (!cancelled) {
           setWebhookCred(cred);
+          setWebhookTargetUrl(typeof cred?.targetUrl === 'string' ? cred.targetUrl : '');
+          const hdrs = cred?.headers && typeof cred.headers === 'object' ? Object.entries(cred.headers) : [];
+          setWebhookHeaderRows(hdrs.map(([key, value], idx) => ({ id: `hdr-${idx}-${key}`, key, value: String(value ?? '') })));
           const wid = cred?.webhookId || selectedRoutine.webhook?.id;
           if (wid && typeof api.getWebhookLogs === 'function') {
             void api
@@ -434,12 +542,53 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     }
   };
 
+  const applyVisualCron = (next: VisualCronState) => {
+    setVisualCron(next);
+    const nextCron = buildCronFromVisual(next);
+    setCron(nextCron);
+    setCronError(isValidCronExpression(nextCron) ? null : bi('Cron 表达式无效', 'Invalid cron expression', lang));
+  };
+
+  const handleCronInputChange = (value: string) => {
+    setCron(value);
+    setVisualCron(parseCronToVisual(value));
+    setCronError(isValidCronExpression(value) ? null : bi('Cron 表达式无效', 'Invalid cron expression', lang));
+  };
+
+  const handleVisualFrequencyChange = (frequency: VisualCronFrequency) => {
+    const next: VisualCronState =
+      frequency === 'custom'
+        ? { ...visualCron, frequency, customCron: cron }
+        : {
+            ...visualCron,
+            frequency,
+            minute: frequency === 'interval' ? 0 : visualCron.minute,
+            weekdays:
+              frequency === 'weekly' && visualCron.weekdays.length === 0 ? [1] : visualCron.weekdays,
+            dayOfMonth: Math.min(31, Math.max(1, visualCron.dayOfMonth || 1)),
+            intervalValue:
+              frequency === 'interval'
+                ? Math.min(
+                    visualCron.intervalUnit === 'hour' ? 23 : 59,
+                    Math.max(1, visualCron.intervalValue || 15),
+                  )
+                : visualCron.intervalValue,
+          };
+    applyVisualCron(next);
+  };
+
+  const updateVisualCron = (patch: Partial<VisualCronState>) => {
+    applyVisualCron({ ...visualCron, ...patch });
+  };
+
   const openCreateForm = () => {
     setFormMode('create');
     setEditingId(null);
     setName('');
     setTriggerType('cron');
     setCron('0 9 * * *');
+    setVisualCron(parseCronToVisual('0 9 * * *'));
+    setCronError(null);
     setEventName('file.changed');
     setPrompt('');
   };
@@ -449,9 +598,16 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     setEditingId(routine.id);
     setName(routine.name);
     setTriggerType(resolveRoutineTriggerType(routine));
-    setCron(resolveRoutineCron(routine) || '0 9 * * *');
+    const nextCron = resolveRoutineCron(routine) || '0 9 * * *';
+    setCron(nextCron);
+    setVisualCron(parseCronToVisual(nextCron));
+    setCronError(null);
     if (routine.timeZone || routine.schedule?.timeZone) {
       setTimeZone(routine.timeZone || routine.schedule?.timeZone || timeZone);
+    }
+    const eventVal = routine.eventTrigger?.event;
+    if (typeof eventVal === 'string' && eventVal.trim()) {
+      setEventName(eventVal.trim());
     }
     setPrompt(routine.prompt);
   };
@@ -459,12 +615,18 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const handleSubmitForm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !prompt.trim()) return;
+    if (triggerType === 'cron' && !isValidCronExpression(cron)) {
+      setCronError(bi('Cron 表达式无效', 'Invalid cron expression', lang));
+      return;
+    }
     setSaving(true);
     try {
+      const normalizedCron =
+        triggerType === 'cron' ? normalizeCronMacro(cron.trim() || '0 9 * * *') : '';
       const payload = {
         name: name.trim(),
         triggerType: triggerType as 'cron' | 'webhook' | 'event' | 'manual',
-        ...(triggerType === 'cron' ? { cron: cron.trim() || '0 9 * * *', timeZone } : { cron: '' }),
+        ...(triggerType === 'cron' ? { cron: normalizedCron, timeZone } : { cron: '' }),
         ...(triggerType === 'event' ? { eventTrigger: { event: eventName } } : {}),
         prompt: prompt.trim(),
         schedule:
@@ -474,7 +636,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
               ? { kind: 'event' as const }
               : triggerType === 'manual'
                 ? { kind: 'manual' as const }
-                : { kind: 'cron' as const, cron: cron.trim() || '0 9 * * *', timeZone },
+                : { kind: 'cron' as const, cron: normalizedCron, timeZone },
       };
 
       if (formMode === 'edit' && editingId) {
@@ -581,9 +743,9 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
                 key={preset.cron}
                 type="button"
                 data-testid={`routine-cron-preset-${preset.cron}`}
-                onClick={() => setCron(preset.cron)}
+                onClick={() => handleCronInputChange(preset.cron)}
                 className={`h-6 px-2 rounded-full text-[11px] font-medium cursor-pointer ${
-                  cron === preset.cron
+                  cron.trim() === preset.cron
                     ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
                     : 'bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)]'
                 }`}
@@ -592,23 +754,234 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
               </button>
             ))}
           </div>
+
+          <div className="space-y-2 p-2.5 rounded-[10px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)]">
+            <div className="text-[11px] font-semibold text-[var(--rok-text-muted)]">
+              {bi('可视化计划构建器', 'Visual Schedule Builder', lang)}
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {ROUTINE_VISUAL_FREQUENCIES.map((item) => {
+                const active = visualCron.frequency === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    data-testid={`routine-visual-freq-${item.key}`}
+                    aria-pressed={active}
+                    onClick={() => handleVisualFrequencyChange(item.key)}
+                    className={`h-6 px-2 rounded-full text-[11px] font-medium cursor-pointer ${
+                      active
+                        ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
+                        : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]'
+                    }`}
+                  >
+                    {bi(item.zh, item.en, lang)}
+                  </button>
+                );
+              })}
+            </div>
+
+            {visualCron.frequency === 'hourly' && (
+              <label className="flex items-center gap-2 text-[11.5px] text-[var(--rok-text-secondary)]">
+                <span>{bi('分钟', 'Minute', lang)}</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={59}
+                  data-testid="routine-visual-minute"
+                  value={visualCron.minute}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    if (!Number.isFinite(n)) return;
+                    updateVisualCron({ minute: Math.max(0, Math.min(59, Math.trunc(n))) });
+                  }}
+                  className="w-16 h-7 px-2 rounded-md bg-[var(--rok-bg-surface-2)] text-[12px] font-mono outline-none"
+                />
+              </label>
+            )}
+
+            {(visualCron.frequency === 'daily' ||
+              visualCron.frequency === 'weekdays' ||
+              visualCron.frequency === 'weekly' ||
+              visualCron.frequency === 'monthly') && (
+              <div className="space-y-2">
+                {visualCron.frequency === 'weekly' && (
+                  <div className="flex flex-wrap gap-1">
+                    {ROUTINE_WEEKDAY_ORDER.map((day) => {
+                      const active = visualCron.weekdays.includes(day);
+                      return (
+                        <button
+                          key={day}
+                          type="button"
+                          data-testid={`routine-visual-weekday-${day}`}
+                          aria-pressed={active}
+                          onClick={() => {
+                            if (active && visualCron.weekdays.length <= 1) return;
+                            const nextDays = active
+                              ? visualCron.weekdays.filter((d) => d !== day)
+                              : [...visualCron.weekdays, day].sort((a, b) => a - b);
+                            updateVisualCron({ weekdays: nextDays });
+                          }}
+                          className={`h-6 min-w-6 px-1.5 rounded-full text-[11px] font-semibold cursor-pointer ${
+                            active
+                              ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
+                              : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]'
+                          }`}
+                        >
+                          {bi(ROUTINE_WEEKDAY_ZH[day] ?? String(day), ROUTINE_WEEKDAY_EN[day] ?? String(day), lang)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {visualCron.frequency === 'monthly' && (
+                  <label className="flex items-center gap-2 text-[11.5px] text-[var(--rok-text-secondary)]">
+                    <span>{bi('每月第几日', 'Day of month', lang)}</span>
+                    <select
+                      data-testid="routine-visual-dom"
+                      value={visualCron.dayOfMonth}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        if (!Number.isFinite(n)) return;
+                        updateVisualCron({ dayOfMonth: Math.max(1, Math.min(31, Math.trunc(n))) });
+                      }}
+                      className="h-7 px-2 rounded-md bg-[var(--rok-bg-surface-2)] text-[12px] outline-none"
+                    >
+                      {Array.from({ length: 31 }, (_, idx) => idx + 1).map((d) => (
+                        <option key={d} value={d}>
+                          {d}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label className="flex items-center gap-2 text-[11.5px] text-[var(--rok-text-secondary)]">
+                  <span>{bi('时间', 'Time', lang)}</span>
+                  <input
+                    type="time"
+                    data-testid="routine-visual-time"
+                    value={visualTimeValue(visualCron.hour, visualCron.minute)}
+                    onChange={(e) => {
+                      const parsed = parseVisualTimeValue(e.target.value);
+                      if (!parsed) return;
+                      updateVisualCron({ hour: parsed.hour, minute: parsed.minute });
+                    }}
+                    className="h-7 px-2 rounded-md bg-[var(--rok-bg-surface-2)] text-[12px] font-mono outline-none"
+                  />
+                </label>
+              </div>
+            )}
+
+            {visualCron.frequency === 'interval' && (
+              <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--rok-text-secondary)]">
+                <span>{bi('每', 'Every', lang)}</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={visualCron.intervalUnit === 'hour' ? 23 : 59}
+                  data-testid="routine-visual-interval-value"
+                  value={visualCron.intervalValue}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    if (!Number.isFinite(n)) return;
+                    const max = visualCron.intervalUnit === 'hour' ? 23 : 59;
+                    updateVisualCron({ intervalValue: Math.max(1, Math.min(max, Math.trunc(n))) });
+                  }}
+                  className="w-16 h-7 px-2 rounded-md bg-[var(--rok-bg-surface-2)] text-[12px] font-mono outline-none"
+                />
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    data-testid="routine-visual-interval-minute"
+                    onClick={() =>
+                      updateVisualCron({
+                        intervalUnit: 'minute',
+                        intervalValue: Math.max(1, Math.min(59, visualCron.intervalValue)),
+                      })
+                    }
+                    className={`h-6 px-2 rounded-full text-[11px] font-medium cursor-pointer ${
+                      visualCron.intervalUnit === 'minute'
+                        ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
+                        : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]'
+                    }`}
+                  >
+                    {bi('分钟', 'Minutes', lang)}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="routine-visual-interval-hour"
+                    onClick={() =>
+                      updateVisualCron({
+                        intervalUnit: 'hour',
+                        intervalValue: Math.max(1, Math.min(23, visualCron.intervalValue)),
+                      })
+                    }
+                    className={`h-6 px-2 rounded-full text-[11px] font-medium cursor-pointer ${
+                      visualCron.intervalUnit === 'hour'
+                        ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
+                        : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]'
+                    }`}
+                  >
+                    {bi('小时', 'Hours', lang)}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {visualCron.frequency === 'custom' && (
+              <div className="text-[11px] text-[var(--rok-text-muted)]">
+                {bi('复杂表达式请直接在下方高级 Cron 输入框中编辑。', 'Edit complex expressions in Advanced Cron below.', lang)}
+              </div>
+            )}
+
+            {isValidCronExpression(cron) && !cronError ? (
+              <div
+                data-testid="routine-cron-preview"
+                className="text-[11.5px] text-[var(--rok-text-secondary)]"
+              >
+                {bi('将在：', 'Runs: ', lang)}
+                <span className="font-semibold text-[var(--rok-text-primary)]">
+                  {formatCronSchedule(cron, lang)}
+                </span>
+                {bi(' 执行', '', lang)}
+              </div>
+            ) : (
+              <div
+                data-testid="routine-cron-error"
+                className="text-[11.5px] text-[var(--rok-danger)]"
+              >
+                {cronError || bi('Cron 表达式无效', 'Invalid cron expression', lang)}
+              </div>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-            <input
-              type="text"
-              data-testid="routine-cron-input"
-              value={cron}
-              onChange={(e) => setCron(e.target.value)}
-              placeholder="0 9 * * *"
-              className="w-full h-9 px-3 rounded-lg bg-[var(--rok-bg-card)] text-[13px] font-mono outline-none"
-            />
-            <RokBotSelect
-              size="sm"
-              testId="routine-tz-select"
-              value={timeZone}
-              options={Array.from(new Set([timeZone, ...ROUTINE_TIMEZONES])).map((tz) => ({ value: tz, label: tz }))}
-              onChange={(val) => setTimeZone(val)}
-              className="w-full h-9 bg-[var(--rok-bg-card)]"
-            />
+            <label className="space-y-1">
+              <span className="text-[10.5px] text-[var(--rok-text-muted)]">
+                {bi('高级：Cron 表达式', 'Advanced: Cron expression', lang)}
+              </span>
+              <input
+                type="text"
+                data-testid="routine-cron-input"
+                value={cron}
+                onChange={(e) => handleCronInputChange(e.target.value)}
+                placeholder="0 9 * * *"
+                className="w-full h-9 px-3 rounded-lg bg-[var(--rok-bg-card)] text-[13px] font-mono outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[10.5px] text-[var(--rok-text-muted)]">
+                {bi('时区', 'Time zone', lang)}
+              </span>
+              <RokBotSelect
+                size="sm"
+                testId="routine-tz-select"
+                value={timeZone}
+                options={Array.from(new Set([timeZone, ...ROUTINE_TIMEZONES])).map((tz) => ({ value: tz, label: tz }))}
+                onChange={(val) => setTimeZone(val)}
+                className="w-full h-9 bg-[var(--rok-bg-card)]"
+              />
+            </label>
           </div>
         </div>
       )}
@@ -649,7 +1022,12 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         <button
           type="submit"
           data-testid="routine-submit-btn"
-          disabled={saving || !name.trim() || !prompt.trim()}
+          disabled={
+            saving ||
+            !name.trim() ||
+            !prompt.trim() ||
+            (triggerType === 'cron' && !isValidCronExpression(cron))
+          }
           className="h-7 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold disabled:opacity-50 cursor-pointer"
         >
           {saving ? bi('保存中…', 'Saving…', lang) : bi('保存', 'Save', lang)}
@@ -703,24 +1081,70 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         </div>
 
         {/* 何时运行 */}
-        <div className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-1.5">
-          <div className="text-[11.5px] font-semibold text-[var(--rok-text-muted)]">
-            {bi('何时运行', 'When it runs', lang)}
-          </div>
-          <div className="flex items-center gap-2 text-[13.5px] text-[var(--rok-text-primary)]">
-            {isWebhook ? (
-              <>
-                <Globe className="w-4 h-4 text-[var(--rok-text-primary)] shrink-0" />
-                <span>{bi('当 Webhook 被触发时', 'When webhook is triggered', lang)}</span>
-              </>
-            ) : (
-              <>
-                <Clock className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" />
-                <span className="font-mono">{resolveRoutineCron(selectedRoutine) || '0 9 * * *'}</span>
-              </>
-            )}
-          </div>
-        </div>
+        {(() => {
+          const detailTriggerType: RoutineTriggerKind = selectedTriggerType ?? 'cron';
+          const detailCron = resolveRoutineCron(selectedRoutine) || '0 9 * * *';
+          const detailTz = resolveRoutineTimeZone(selectedRoutine);
+          const detailNextAt = selectedRoutine.nextRunAtMs;
+          const detailNextFull =
+            detailTriggerType === 'cron' && selectedRoutine.enabled && detailNextAt
+              ? formatNextRunFullTime(detailNextAt, lang, { timeZone: detailTz || undefined })
+              : '';
+          const detailPrimary = formatRoutineTriggerSummary(
+            {
+              triggerType: detailTriggerType,
+              cron: detailCron,
+              schedule: selectedRoutine.schedule,
+              triggerDescription: selectedRoutine.triggerDescription,
+              eventTrigger: selectedRoutine.eventTrigger,
+            },
+            lang,
+          );
+          return (
+            <div
+              data-testid="routine-when-card"
+              className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-1.5"
+            >
+              <div className="text-[11.5px] font-semibold text-[var(--rok-text-muted)]">
+                {bi('何时运行', 'When it runs', lang)}
+              </div>
+              <div className="flex items-center gap-2 text-[13.5px] text-[var(--rok-text-primary)]">
+                {detailTriggerType === 'webhook' ? (
+                  <Globe className="w-4 h-4 text-[var(--rok-text-primary)] shrink-0" />
+                ) : detailTriggerType === 'event' ? (
+                  <Zap className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" />
+                ) : detailTriggerType === 'manual' ? (
+                  <Hand className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" />
+                ) : (
+                  <Clock className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" />
+                )}
+                <span data-testid="routine-when-primary" className="font-semibold">
+                  {detailPrimary}
+                </span>
+              </div>
+              {detailNextFull && (
+                <div
+                  data-testid="routine-detail-next-run"
+                  className="text-[12px] text-[var(--rok-text-secondary)]"
+                >
+                  {bi(`下次运行：${detailNextFull}`, `Next run: ${detailNextFull}`, lang)}
+                </div>
+              )}
+              {detailTriggerType === 'cron' && (
+                <div
+                  data-testid="routine-detail-meta"
+                  className="text-[11px] text-[var(--rok-text-muted)] break-all"
+                >
+                  {bi(
+                    `时区：${detailTz || browserTimeZone() || '本地'} · Cron: ${detailCron}`,
+                    `Time zone: ${detailTz || browserTimeZone() || 'Local'} · Cron: ${detailCron}`,
+                    lang,
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Conditional Webhook card ONLY when triggerType === 'webhook' */}
         {isWebhook && (
@@ -818,6 +1242,134 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
                         )}
                       </button>
                     )}
+                    <button
+                      type="button"
+                      data-testid="routine-webhook-rotate-secret"
+                      disabled={webhookRotating}
+                      onClick={() => {
+                        setWebhookRotating(true);
+                        void api
+                          .updateAutomationWebhook(selectedRoutine.id, { rotateSecret: true })
+                          .then((next) => {
+                            setWebhookCred(next);
+                            setShowSecret(true);
+                            pushToast(bi('Webhook 密钥已轮换', 'Webhook secret rotated', lang), 'success');
+                          })
+                          .catch((err) => pushToast(err instanceof Error ? err.message : String(err), 'danger'))
+                          .finally(() => setWebhookRotating(false));
+                      }}
+                      title={bi('轮换密钥', 'Rotate secret', lang)}
+                      className="h-6 px-1.5 rounded-md hover:bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] inline-flex items-center gap-1 text-[11px] shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${webhookRotating ? 'animate-spin' : ''}`} />
+                      <span>{bi('轮换', 'Rotate', lang)}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 出站回调地址与自定义请求头 */}
+                <div className="pt-2 border-t border-[var(--rok-border-subtle)] space-y-2.5">
+                  <div className="space-y-1">
+                    <label className="block text-[11.5px] font-medium text-[var(--rok-text-muted)]">
+                      {bi('回调目标 URL（可选）', 'Outbound Target URL (optional)', lang)}
+                    </label>
+                    <input
+                      type="url"
+                      data-testid="routine-webhook-target-url"
+                      value={webhookTargetUrl}
+                      onChange={(e) => setWebhookTargetUrl(e.target.value)}
+                      placeholder="https://example.com/hook"
+                      className="w-full h-8 px-2.5 rounded-lg bg-[var(--rok-bg-surface-2)]/70 text-[11.5px] font-mono text-[var(--rok-text-primary)] outline-none"
+                    />
+                  </div>
+
+                  <div data-testid="routine-webhook-headers-editor" className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-medium text-[var(--rok-text-muted)]">
+                        {bi('自定义请求头', 'Custom Headers', lang)}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="routine-webhook-add-header"
+                        disabled={webhookHeaderRows.length >= 20}
+                        onClick={() =>
+                          setWebhookHeaderRows((prev) => [
+                            ...prev,
+                            { id: `hdr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, key: '', value: '' },
+                          ])
+                        }
+                        className="h-6 px-2 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>{bi('添加请求头', 'Add Header', lang)}</span>
+                      </button>
+                    </div>
+                    {webhookHeaderRows.map((row) => (
+                      <div key={row.id} className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={row.key}
+                          onChange={(e) =>
+                            setWebhookHeaderRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r)),
+                            )
+                          }
+                          placeholder="X-Custom-Header"
+                          className="w-[42%] h-7 px-2 rounded-lg bg-[var(--rok-bg-surface-2)]/70 text-[11px] font-mono outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={row.value}
+                          onChange={(e) =>
+                            setWebhookHeaderRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, value: e.target.value } : r)),
+                            )
+                          }
+                          placeholder="value"
+                          className="flex-1 min-w-0 h-7 px-2 rounded-lg bg-[var(--rok-bg-surface-2)]/70 text-[11px] font-mono outline-none"
+                        />
+                        <button
+                          type="button"
+                          aria-label={bi('删除请求头', 'Remove header', lang)}
+                          onClick={() => setWebhookHeaderRows((prev) => prev.filter((r) => r.id !== row.id))}
+                          className="w-6 h-6 rounded hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] flex items-center justify-center shrink-0 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      data-testid="routine-webhook-save-config"
+                      disabled={webhookSaving}
+                      onClick={() => {
+                        const headers: Record<string, string> = {};
+                        for (const r of webhookHeaderRows) {
+                          const k = r.key.trim();
+                          if (k) headers[k] = r.value;
+                        }
+                        setWebhookSaving(true);
+                        void api
+                          .updateAutomationWebhook(selectedRoutine.id, {
+                            targetUrl: webhookTargetUrl.trim(),
+                            headers,
+                          })
+                          .then((next) => {
+                            setWebhookCred(next);
+                            setWebhookTargetUrl(typeof next?.targetUrl === 'string' ? next.targetUrl : '');
+                            pushToast(bi('Webhook 配置已保存', 'Webhook config saved', lang), 'success');
+                          })
+                          .catch((err) => pushToast(err instanceof Error ? err.message : String(err), 'danger'))
+                          .finally(() => setWebhookSaving(false));
+                      }}
+                      className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Save className="w-3 h-3" />
+                      <span>{webhookSaving ? bi('保存中…', 'Saving…', lang) : bi('保存配置', 'Save Config', lang)}</span>
+                    </button>
                   </div>
                 </div>
 
@@ -1240,6 +1792,28 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         </button>
       </div>
 
+      {needsReconnectConnectors.length > 0 && (
+        <div
+          data-testid="routine-connectors-reconnect-badge"
+          className="px-3 py-2 rounded-[12px] bg-amber-500/12 border border-amber-500/30 text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2 text-[11.5px]"
+        >
+          <span className="truncate">
+            {bi(
+              `连接器待重新授权：${needsReconnectConnectors.map((c) => c.name).join('、')}`,
+              `Connector needs reconnect: ${needsReconnectConnectors.map((c) => c.name).join(', ')}`,
+              lang,
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={() => openConnectors('accounts')}
+            className="h-6 px-2.5 rounded-full bg-amber-600 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+          >
+            {bi('重连', 'Reconnect', lang)}
+          </button>
+        </div>
+      )}
+
       {formMode !== 'closed' && renderForm()}
 
       {routines.length === 0 ? (
@@ -1249,7 +1823,27 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
       ) : (
         <div className="space-y-2">
           {routines.map((r) => {
-            const isWebhook = resolveRoutineTriggerType(r) === 'webhook';
+            const triggerKind = resolveRoutineTriggerType(r);
+            const rawCron = resolveRoutineCron(r);
+            const routineTz = resolveRoutineTimeZone(r);
+            const scheduleLabel = formatRoutineTriggerSummary(
+              {
+                triggerType: triggerKind,
+                cron: rawCron,
+                schedule: r.schedule,
+                triggerDescription: r.triggerDescription,
+                eventTrigger: r.eventTrigger,
+              },
+              lang,
+            );
+            const nextRunText =
+              triggerKind === 'cron' && r.enabled && r.nextRunAtMs
+                ? formatNextRunTime(r.nextRunAtMs, lang, { timeZone: routineTz || undefined })
+                : '';
+            const showTzHint =
+              triggerKind === 'cron' && Boolean(routineTz) && routineTz !== browserTimeZone();
+            const timeTitle =
+              triggerKind === 'cron' ? [rawCron, routineTz].filter(Boolean).join(' · ') : undefined;
             return (
               <div
                 key={r.id}
@@ -1294,17 +1888,34 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
                     />
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--rok-text-muted)]">
-                  {isWebhook ? (
-                    <>
-                      <Globe className="w-3.5 h-3.5 text-[var(--rok-text-primary)] shrink-0" />
-                      <span>{bi('当 Webhook 被触发时', 'When webhook is triggered', lang)}</span>
-                    </>
+                <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--rok-text-muted)] min-w-0">
+                  {triggerKind === 'webhook' ? (
+                    <Globe className="w-3.5 h-3.5 text-[var(--rok-text-primary)] shrink-0" />
+                  ) : triggerKind === 'event' ? (
+                    <Zap className="w-3.5 h-3.5 shrink-0" />
+                  ) : triggerKind === 'manual' ? (
+                    <Hand className="w-3.5 h-3.5 shrink-0" />
                   ) : (
-                    <>
-                      <Clock className="w-3.5 h-3.5 shrink-0" />
-                      <span className="font-mono">{resolveRoutineCron(r) || '0 9 * * *'}</span>
-                    </>
+                    <Clock className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="truncate" title={timeTitle}>
+                    {scheduleLabel}
+                  </span>
+                  {nextRunText && (
+                    <span
+                      data-testid="routine-next-run"
+                      className="shrink-0 text-[11px] text-[var(--rok-text-muted)] opacity-80"
+                    >
+                      · {bi('下次', 'Next', lang)} {nextRunText}
+                    </span>
+                  )}
+                  {showTzHint && (
+                    <span
+                      data-testid="routine-tz-hint"
+                      className="shrink-0 px-1.5 py-0 rounded bg-[var(--rok-bg-surface-2)] text-[10px] text-[var(--rok-text-muted)]"
+                    >
+                      {routineTz}
+                    </span>
                   )}
                 </div>
                 <p className="text-[12.5px] text-[var(--rok-text-secondary)] line-clamp-2 m-0">
@@ -2392,13 +3003,12 @@ export const CanvasSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
 };
 
 const CUA_TOOLS: ReadonlyArray<{ id: string; zh: string; en: string; mutating?: boolean }> = [
-  { id: 'cua_screenshot', zh: '屏幕截图', en: 'Screenshot' },
-  { id: 'cua_ui_tree', zh: '读取 UI 树', en: 'Inspect UI Tree' },
-  { id: 'cua_click', zh: '鼠标点击', en: 'Pointer Click', mutating: true },
-  { id: 'cua_type_text', zh: '键盘输入', en: 'Type Text', mutating: true },
-  { id: 'cua_hotkey', zh: '快捷键组合', en: 'Hotkey Combo', mutating: true },
-  { id: 'cua_launch_app', zh: '启动应用', en: 'Launch App', mutating: true },
-  { id: 'cua_clipboard_write', zh: '写入剪贴板', en: 'Clipboard Write', mutating: true },
+  { id: 'computer_observe', zh: '屏幕观测与 UI 树', en: 'Observe & UI Tree' },
+  { id: 'computer_zoom', zh: '区域放大检查', en: 'Zoom Region' },
+  { id: 'computer_act', zh: '执行/批量动作', en: 'Act / Batch Actions', mutating: true },
+  { id: 'computer_window', zh: '窗口、应用与剪贴板', en: 'Windows, Apps & Clipboard', mutating: true },
+  { id: 'computer_displays', zh: '查询显示器拓扑', en: 'List Displays' },
+  { id: 'computer_permissions', zh: '查询系统权限', en: 'Check Permissions' },
 ];
 
 export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
@@ -2413,6 +3023,7 @@ export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     () => getBotDetailCacheValue<InstalledConnector[]>(detailCacheKeys.connectors()) ?? [],
   );
   const [expandedConnectors, setExpandedConnectors] = useState<Record<string, boolean>>({
+    computer: true,
     'cua-driver': true,
   });
 
@@ -2478,17 +3089,17 @@ export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     });
   };
 
-  const connectorIds = ['cua-driver', ...connectors.map((c) => c.id)];
+  const connectorIds = ['computer', ...connectors.map((c) => c.id).filter((id) => id !== 'computer' && id !== 'cua-driver')];
 
   return (
     <div data-testid="detail-tools-tab" className="space-y-3">
       <div className="p-3.5 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-2">
         <div>
           <div className="text-[13.5px] font-semibold">
-            {bi('连接器与桌面 CUA', 'Connectors & CUA', lang)}
+            {bi('连接器与内置电脑控制', 'Connectors & Computer Control', lang)}
           </div>
           <div className="text-[11.5px] text-[var(--rok-text-muted)]">
-            {bi('管理应用授权与图形驱动', 'Manage apps & GUI driver', lang)}
+            {bi('管理应用授权与原生桌面操控权限', 'Manage apps & native desktop control', lang)}
           </div>
         </div>
         <button
@@ -2529,11 +3140,13 @@ export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
 
           <div className="divide-y divide-[var(--rok-border-subtle)]">
             {connectorIds.map((cid) => {
-              const lvl = botPerms.connectors[cid] ?? botPerms.defaultLevel;
-              const isCua = cid === 'cua-driver';
+              const isCua = cid === 'computer' || cid === 'cua-driver';
+              const lvl = isCua
+                ? (botPerms.connectors['computer'] ?? botPerms.connectors['cua-driver'] ?? botPerms.defaultLevel)
+                : (botPerms.connectors[cid] ?? botPerms.defaultLevel);
               const connObj = connectors.find((c) => c.id === cid);
               const friendlyName = isCua
-                ? bi('桌面图形操控 (CUA)', 'Desktop GUI Control (CUA)', lang)
+                ? bi('内置电脑控制 (Native CUA)', 'Native Computer Control (CUA)', lang)
                 : connObj?.name || cid;
               const extraTools = Object.keys(botPerms.tools ?? {}).filter(
                 (t) => !isCua && t.startsWith(`${cid}:`),

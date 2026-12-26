@@ -43,6 +43,7 @@ interface PendingHttpEntry {
   chunks: Buffer[];
   streaming: boolean;
   res?: ServerResponse;
+  onChunk?: (chunk: Buffer) => void;
   onResponseStart?: (status: number, headers: Record<string, string | string[]>) => void;
   resetTimer?: () => void;
   resolve: () => void;
@@ -54,6 +55,44 @@ interface PendingWsEntry {
   clientWs: WebSocket;
   opened: boolean;
   pendingOut: Array<{ data: Buffer; isBinary: boolean }>;
+  heartbeatTimer?: ReturnType<typeof setInterval>;
+}
+
+const LONG_LIVED_STREAM_TIMEOUT_MS = 12 * 60 * 60 * 1000;
+
+function headerValueToString(val: string | string[] | undefined): string {
+  if (Array.isArray(val)) return val.join(', ').toLowerCase();
+  return typeof val === 'string' ? val.toLowerCase() : '';
+}
+
+function isLongLivedStreamRequest(
+  reqPath: string,
+  reqHeaders: Record<string, string | string[] | undefined>,
+): boolean {
+  if (reqPath.split('?')[0] === '/__agy_events') return true;
+  const accept = headerValueToString(reqHeaders['accept'] ?? reqHeaders['Accept']);
+  if (accept.includes('text/event-stream')) return true;
+  const ct = headerValueToString(reqHeaders['content-type'] ?? reqHeaders['Content-Type']);
+  if (ct.includes('application/connect+') || ct.includes('application/grpc')) return true;
+  return false;
+}
+
+function isLongLivedStreamResponse(
+  resHeaders: Record<string, string | string[]>,
+  streaming: boolean,
+): boolean {
+  const ct = headerValueToString(resHeaders['content-type'] ?? resHeaders['Content-Type']);
+  if (
+    ct.includes('text/event-stream') ||
+    ct.includes('application/connect+') ||
+    ct.includes('application/grpc') ||
+    ct.includes('application/x-ndjson')
+  ) {
+    return true;
+  }
+  const cl = resHeaders['content-length'] ?? resHeaders['Content-Length'];
+  if (streaming && cl === undefined) return true;
+  return false;
 }
 
 export interface AgyTunnelSession {
@@ -70,7 +109,10 @@ export interface AgyTunnelHttpOptions {
   headers: Record<string, string | string[] | undefined>;
   body?: Buffer;
   timeoutMs?: number;
+  signal?: AbortSignal;
   streamTo?: ServerResponse;
+  onResponse?: (status: number, headers: Record<string, string | string[]>) => void;
+  onChunk?: (chunk: Buffer) => void;
   sanitizeStreamHeaders?: (status: number, headers: Record<string, string | string[]>) => Record<string, string | string[]>;
   rewriteResponse?: (status: number, headers: Record<string, string | string[]>, body: Buffer) => {
     headers: Record<string, string | string[]>;
@@ -94,10 +136,21 @@ export function isTailcatLink(raw: string | null | undefined): boolean {
   return /^tailcat:\/\/connect\/tc[A-Za-z0-9_-]{30,16384}(?:\?port=\d{1,5})?$/i.test(s);
 }
 
+export interface AgyTunnelTaskDoneInfo {
+  id?: string;
+  conversationId?: string;
+  title?: string;
+  elapsedSec?: number;
+  projectId?: string;
+  projectName?: string;
+  workspace?: string;
+}
+
 export class AgyTunnelHub {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   private readonly sessions = new Map<string, AgyTunnelSession>();
-  private onTaskDoneCallback?: (userId: string, machineId: string, info: { id?: string; title?: string; elapsedSec?: number }) => void;
+  private onTaskDoneCallback?: (userId: string, machineId: string, info: AgyTunnelTaskDoneInfo) => void;
+  private onSessionConnectCallback?: (session: AgyTunnelSession) => void;
   private getRelayConfig?: () => AgyTailcatRelayConfig;
 
   setRelayConfigProvider(fn: () => AgyTailcatRelayConfig): void {
@@ -105,9 +158,13 @@ export class AgyTunnelHub {
   }
 
   setTaskDoneHandler(
-    cb: (userId: string, machineId: string, info: { id?: string; title?: string; elapsedSec?: number }) => void,
+    cb: (userId: string, machineId: string, info: AgyTunnelTaskDoneInfo) => void,
   ): void {
     this.onTaskDoneCallback = cb;
+  }
+
+  setSessionConnectHandler(cb: (session: AgyTunnelSession) => void): void {
+    this.onSessionConnectCallback = cb;
   }
 
   private sessionKey(userId: string, machineId: string): string {
@@ -216,6 +273,7 @@ export class AgyTunnelHub {
       ...(tailcatRelay ? { tailcatRelay } : {}),
       ...(tailcatDerpMapUrl ? { tailcatDerpMapUrl } : {}),
     });
+    this.onSessionConnectCallback?.(session);
   }
 
   private teardownSession(key: string, session: AgyTunnelSession): void {
@@ -227,6 +285,10 @@ export class AgyTunnelHub {
     }
     session.pendingHttp.clear();
     for (const entry of session.pendingWs.values()) {
+      if (entry.heartbeatTimer) {
+        clearInterval(entry.heartbeatTimer);
+        entry.heartbeatTimer = undefined;
+      }
       try {
         entry.clientWs.close(1011, 'desktop tunnel closed');
       } catch {
@@ -265,8 +327,12 @@ export class AgyTunnelHub {
     if (type === 'task_done') {
       this.onTaskDoneCallback?.(session.info.userId, session.info.machineId, {
         id: typeof msg.id === 'string' ? msg.id : undefined,
+        conversationId: typeof msg.conversationId === 'string' ? msg.conversationId : undefined,
         title: typeof msg.title === 'string' ? msg.title : undefined,
         elapsedSec: typeof msg.elapsedSec === 'number' ? msg.elapsedSec : undefined,
+        projectId: typeof msg.projectId === 'string' ? msg.projectId : undefined,
+        projectName: typeof msg.projectName === 'string' ? msg.projectName : undefined,
+        workspace: typeof msg.workspace === 'string' ? msg.workspace : undefined,
       });
       return;
     }
@@ -289,7 +355,9 @@ export class AgyTunnelHub {
       entry.resetTimer?.();
       const chunk = typeof msg.data === 'string' ? Buffer.from(msg.data, 'base64') : Buffer.alloc(0);
       if (chunk.length === 0) return;
-      if (entry.streaming && entry.res && !entry.res.destroyed) {
+      if (entry.onChunk) {
+        entry.onChunk(chunk);
+      } else if (entry.streaming && entry.res && !entry.res.destroyed) {
         entry.res.write(chunk);
       } else {
         entry.chunks.push(chunk);
@@ -349,6 +417,10 @@ export class AgyTunnelHub {
       const entry = session.pendingWs.get(wsId);
       if (!entry) return;
       session.pendingWs.delete(wsId);
+      if (entry.heartbeatTimer) {
+        clearInterval(entry.heartbeatTimer);
+        entry.heartbeatTimer = undefined;
+      }
       try {
         entry.clientWs.close(
           typeof msg.code === 'number' && msg.code >= 1000 && msg.code <= 4999 ? msg.code : 1000,
@@ -358,6 +430,16 @@ export class AgyTunnelHub {
         // ignore
       }
     }
+  }
+
+  listSessions(userId?: string): AgyTunnelSession[] {
+    const out: AgyTunnelSession[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.ws.readyState !== s.ws.OPEN) continue;
+      if (userId && s.info.userId !== userId) continue;
+      out.push(s);
+    }
+    return out.sort((a, b) => Number(b.info.hubOnline) - Number(a.info.hubOnline) || b.info.lastHeartbeatMs - a.info.lastHeartbeatMs);
   }
 
   listMachines(userId?: string): AgyTunnelMachineInfo[] {
@@ -391,9 +473,10 @@ export class AgyTunnelHub {
     reqPath: string,
     bodyObj?: Record<string, unknown>,
     timeoutMs = 5_000,
+    extraHeaders?: Record<string, string>,
   ): Promise<{ status: number; data: Record<string, unknown> }> {
     const payload = bodyObj ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : undefined;
-    const headers: Record<string, string> = { accept: 'application/json' };
+    const headers: Record<string, string> = { accept: 'application/json', ...(extraHeaders ?? {}) };
     if (payload) {
       headers['content-type'] = 'application/json';
       headers['content-length'] = String(payload.length);
@@ -412,8 +495,9 @@ export class AgyTunnelHub {
       throw new Error('AGY desktop tunnel is offline');
     }
     const reqId = `hr-${crypto.randomUUID().slice(0, 12)}`;
-    const isSse = opts.path.split('?')[0] === '/__agy_events';
-    const timeoutMs = isSse ? 12 * 60 * 60 * 1000 : (opts.timeoutMs ?? 30_000);
+    let activeTimeoutMs = isLongLivedStreamRequest(opts.path, opts.headers)
+      ? LONG_LIVED_STREAM_TIMEOUT_MS
+      : (opts.timeoutMs ?? 30_000);
 
     let capturedStatus = 200;
     let capturedHeaders: Record<string, string | string[]> = {};
@@ -427,8 +511,8 @@ export class AgyTunnelHub {
         const t = setTimeout(() => {
           session.pendingHttp.delete(reqId);
           sendJsonFrame(session.ws, { type: 'http_abort', reqId });
-          reject(new Error(`AGY tunnel HTTP timeout after ${timeoutMs}ms`));
-        }, timeoutMs);
+          reject(new Error(`AGY tunnel HTTP timeout after ${activeTimeoutMs}ms`));
+        }, activeTimeoutMs);
         t.unref?.();
         if (entry) entry.timer = t;
         return t;
@@ -441,12 +525,14 @@ export class AgyTunnelHub {
         chunks: buffered,
         streaming: false,
         res: opts.streamTo,
+        onChunk: opts.onChunk,
         resetTimer: () => {
           armTimer();
         },
         onResponseStart: (status, headers) => {
           capturedStatus = status;
           capturedHeaders = headers;
+          opts.onResponse?.(status, headers);
           if (opts.streamTo && opts.shouldStream?.(status, headers)) {
             entry.streaming = true;
             streamed = true;
@@ -455,7 +541,12 @@ export class AgyTunnelHub {
               : { ...headers };
             if (!opts.streamTo.headersSent) {
               opts.streamTo.writeHead(status, outHeaders);
+              opts.streamTo.flushHeaders?.();
             }
+          }
+          if (isLongLivedStreamResponse(headers, entry.streaming)) {
+            activeTimeoutMs = Math.max(activeTimeoutMs, LONG_LIVED_STREAM_TIMEOUT_MS);
+            entry.resetTimer?.();
           }
         },
         resolve,
@@ -467,6 +558,12 @@ export class AgyTunnelHub {
       const cleanHeaders: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(opts.headers)) {
         if (v !== undefined) cleanHeaders[k.toLowerCase()] = v;
+      }
+      if (opts.signal?.aborted) {
+        clearTimeout(entry.timer);
+        session.pendingHttp.delete(reqId);
+        resolve();
+        return;
       }
       const sent = sendJsonFrame(session.ws, {
         type: 'http_req',
@@ -481,6 +578,18 @@ export class AgyTunnelHub {
         session.pendingHttp.delete(reqId);
         reject(new Error('Failed to send request over AGY desktop tunnel'));
         return;
+      }
+
+      if (opts.signal) {
+        const onAbort = () => {
+          if (session.pendingHttp.has(reqId)) {
+            clearTimeout(entry.timer);
+            session.pendingHttp.delete(reqId);
+            sendJsonFrame(session.ws, { type: 'http_abort', reqId });
+            resolve();
+          }
+        };
+        opts.signal.addEventListener('abort', onAbort, { once: true });
       }
 
       if (opts.streamTo) {
@@ -521,8 +630,25 @@ export class AgyTunnelHub {
   ): void {
     this.wss.handleUpgrade(req, socket, head, (clientWs) => {
       const wsId = `ws-${crypto.randomUUID().slice(0, 12)}`;
-      const entry: PendingWsEntry = { clientWs, opened: false, pendingOut: [] };
+      const heartbeatTimer = setInterval(() => {
+        if (clientWs.readyState === clientWs.OPEN) {
+          try {
+            clientWs.ping();
+          } catch {
+            // ignore
+          }
+        }
+      }, 20_000);
+      heartbeatTimer.unref?.();
+      const entry: PendingWsEntry = { clientWs, opened: false, pendingOut: [], heartbeatTimer };
       session.pendingWs.set(wsId, entry);
+
+      const clearEntryHeartbeat = () => {
+        if (entry.heartbeatTimer) {
+          clearInterval(entry.heartbeatTimer);
+          entry.heartbeatTimer = undefined;
+        }
+      };
 
       const cleanHeaders: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(req.headers)) {
@@ -554,6 +680,7 @@ export class AgyTunnelHub {
       });
 
       clientWs.on('close', (code, reason) => {
+        clearEntryHeartbeat();
         if (session.pendingWs.delete(wsId)) {
           sendJsonFrame(session.ws, {
             type: 'ws_close',
@@ -565,6 +692,7 @@ export class AgyTunnelHub {
       });
 
       clientWs.on('error', () => {
+        clearEntryHeartbeat();
         if (session.pendingWs.delete(wsId)) {
           sendJsonFrame(session.ws, { type: 'ws_close', wsId, code: 1011, reason: 'client ws error' });
         }
@@ -606,15 +734,25 @@ export function locateTailcatBinary(explicitPath?: string): string | undefined {
     return isExecutableFile(abs) ? abs : undefined;
   }
   const binName = process.platform === 'win32' ? 'rokbot-tailcat.exe' : 'rokbot-tailcat';
+  const pathDirs = (process.env.PATH ?? '')
+    .split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter(Boolean)
+    .map((dir) => path.join(dir, binName));
   const candidates = [
     process.env.ROKBOT_TAILCAT_BIN?.trim(),
     process.env.ROKBOT_TAILCAT_BINARY?.trim(),
     '/Applications/RokBot.app/Contents/Resources/app.asar.unpacked/assets/bin/rokbot-tailcat',
     '/Applications/RokBot.app/Contents/Resources/rokbot-tailcat',
+    `/usr/local/bin/${binName}`,
+    `/usr/bin/${binName}`,
     path.resolve(os.homedir(), 'rokbot-tailcat', 'bin', binName),
+    path.resolve(process.cwd(), 'bin', binName),
+    path.resolve(process.cwd(), 'tailcat', 'bin', binName),
     path.resolve(process.cwd(), 'assets', 'bin', binName),
     path.resolve(process.cwd(), 'desktop', 'assets', 'bin', binName),
     path.resolve(os.homedir(), '.rokbot-local', 'bin', binName),
+    ...pathDirs,
   ].filter((c): c is string => Boolean(c));
   for (const c of candidates) {
     const abs = path.resolve(c);

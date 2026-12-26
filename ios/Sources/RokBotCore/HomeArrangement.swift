@@ -112,11 +112,17 @@ public enum HomeArrangement {
             return .running
         }
         let messageNewerThanView = (agent.lastMessageAt ?? 0) > agent.lastViewedAt
-        let botSpokeLast = agent.lastMessageAuthorId == nil || agent.isGroup
+        let botSpokeLast = agent.lastMessageAuthorId != "user" && agent.lastMessagePreviewSource != "user"
         if agent.hasUnread || agent.unreadCount > 0 || (messageNewerThanView && botSpokeLast) {
             return .unread
         }
         return .read
+    }
+
+    public static func shouldShowUnreadDot(_ agent: AgentSummary, groupKey: HomeGroupKey? = nil) -> Bool {
+        let resolved = groupKey ?? groupFor(agent)
+        guard resolved != .running && resolved != .pending else { return false }
+        return resolved == .unread || agent.hasUnread || agent.unreadCount > 0
     }
 
     private static func sortAgents(_ items: inout [AgentSummary], pinOrder: [String: Int]) {
@@ -233,7 +239,7 @@ public enum HomeArrangement {
             return true
         case .unread:
             let g = groupFor(agent)
-            return g == .unread || g == .pending || agent.hasUnread || agent.unreadCount > 0
+            return g == .unread || g == .pending
         case .attention:
             return groupFor(agent) == .pending || agent.pendingAction != nil || agent.awaitingUserResponse
         }
@@ -265,6 +271,7 @@ public enum HomeSearchFilter: String, Sendable, CaseIterable, Identifiable, Coda
     case groups
     case files
     case routines
+    case settings
 
     public var id: String { rawValue }
 
@@ -276,6 +283,7 @@ public enum HomeSearchFilter: String, Sendable, CaseIterable, Identifiable, Coda
         case .groups: return L10n.t("群聊", "Group chats")
         case .files: return L10n.t("文件", "Files")
         case .routines: return L10n.t("定时任务", "Routines")
+        case .settings: return L10n.t("设置", "Settings")
         }
     }
 }
@@ -399,15 +407,14 @@ public enum SearchScoring {
             }
         }
         return scoped.compactMap { agent -> (AgentSummary, Int)? in
-            let s = scoreFields(
-                [
-                    (agent.name, 4),
-                    (agent.title, 2),
-                    (agent.description, 1),
-                    (agent.id, 1),
-                ],
-                terms: terms
-            )
+            let fields: [(text: String, weight: Int)] = [
+                (agent.name, 4),
+                (agent.title, 2),
+                (agent.description, 1),
+                (agent.id, 1),
+            ]
+            let exact = scoreFields(fields, terms: terms)
+            let s = exact > 0 ? exact : fuzzyScoreFields(fields, query: query)
             return s > 0 ? (agent, s) : nil
         }
         .sorted { lhs, rhs in

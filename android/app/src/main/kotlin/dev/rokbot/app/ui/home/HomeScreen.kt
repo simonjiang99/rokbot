@@ -240,7 +240,7 @@ internal fun filterAgentsByUnreadMode(
         "attention" -> agents.filter { TranscriptNormalizer.classifyGroup(it) == HomeGroupKey.PENDING }
         "unread" -> agents.filter {
             val g = TranscriptNormalizer.classifyGroup(it)
-            g == HomeGroupKey.UNREAD || g == HomeGroupKey.PENDING || it.hasUnread || it.unreadCount > 0
+            g == HomeGroupKey.UNREAD || g == HomeGroupKey.PENDING
         }
         else -> agents
     }
@@ -353,6 +353,7 @@ fun HomeScreen(
     gatewayUrl: String?,
     onOpenChat: (String) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSettingsTarget: (SettingsSearchTarget) -> Unit = { onOpenSettings() },
     onOpenConnectors: () -> Unit,
     onOpenPairing: () -> Unit,
     onOpenNotificationSettings: () -> Unit = onOpenSettings,
@@ -1322,6 +1323,7 @@ fun HomeScreen(
                 }
 
                 // Bottom floating bar (Connectors 4-squares+ button + Search pill)
+                val isAdminRole = Storage.getAccountRole(context).equals("admin", ignoreCase = true)
                 HomeFloatingBottomBar(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1331,6 +1333,7 @@ fun HomeScreen(
                             bottom = maxOf(innerPadding.calculateBottomPadding(), navBottom) + 14.dp
                         )
                         .zIndex(25f),
+                    showConnectors = isAdminRole,
                     onConnectorsClick = onOpenConnectors,
                     onSearchClick = {
                         rbHaptics.tick()
@@ -1369,6 +1372,9 @@ fun HomeScreen(
                 },
                 onOpenRoutine = { agentId ->
                     onOpenBotDetail(agentId)
+                },
+                onOpenSetting = { target ->
+                    onOpenSettingsTarget(target)
                 },
                 onLongPressAgent = { agent, bounds ->
                     if (state.hapticsEnabled) {
@@ -2895,7 +2901,7 @@ private fun PinnedStrip(
                     )
 
                     val groupKey = TranscriptNormalizer.classifyGroup(agent)
-                    val isUnread = groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0
+                    val showUnreadDot = TranscriptNormalizer.shouldShowUnreadDot(agent, groupKey)
                     val mainBot = isMainBot(agent, mainAgentId ?: allAgents.firstOrNull { it.isMain }?.id)
                     val coordsRef = remember(agent.id) { arrayOfNulls<LayoutCoordinates>(1) }
                     val tileInteraction = remember(agent.id) { MutableInteractionSource() }
@@ -2986,7 +2992,7 @@ private fun PinnedStrip(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
-                            if (isUnread) {
+                            if (showUnreadDot) {
                                 Spacer(Modifier.width(5.dp))
                                 Box(
                                     modifier = Modifier
@@ -3125,6 +3131,7 @@ private fun HomeAgentRow(
     val coordsRef = remember(agent.id) { arrayOfNulls<LayoutCoordinates>(1) }
     val rowInteraction = remember(agent.id) { MutableInteractionSource() }
     val isUnread = groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0
+    val showUnreadDot = TranscriptNormalizer.shouldShowUnreadDot(agent, groupKey)
 
     val leadingSnapPx = with(density) { 80.dp.toPx() }
     val trailingSnapPx = with(density) { 148.dp.toPx() }
@@ -3562,7 +3569,7 @@ private fun HomeAgentRow(
                             tint = colors.danger,
                             modifier = Modifier.size(16.dp)
                         )
-                    } else if (isUnread) {
+                    } else if (showUnreadDot) {
                         Spacer(Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
@@ -3840,6 +3847,7 @@ private fun OfflineErrorEmptyState(onRetry: () -> Unit) {
 @Composable
 private fun HomeFloatingBottomBar(
     modifier: Modifier = Modifier,
+    showConnectors: Boolean = true,
     onConnectorsClick: () -> Unit,
     onSearchClick: () -> Unit
 ) {
@@ -3850,6 +3858,7 @@ private fun HomeFloatingBottomBar(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (showConnectors) {
         val connectDesc = tr("连接应用", "Connect apps")
         Surface(
             onClick = onConnectorsClick,
@@ -3913,6 +3922,7 @@ private fun HomeFloatingBottomBar(
             }
         }
         Spacer(Modifier.width(12.dp))
+        }
         Surface(
             onClick = onSearchClick,
             interactionSource = searchInteraction,
@@ -4013,7 +4023,7 @@ private fun CreateSectionSheet(
                         Text(tr("暂无可选 Bot", "No Bots available"), color = colors.textMuted, fontSize = 14.sp)
                     }
                 } else {
-                    LazyColumn {
+                    LazyColumn(modifier = Modifier.blockModalSheetBottomBounce()) {
                         items(agents, key = { it.id }) { agent ->
                             val picked = agent.id in selectedIds
                             Row(

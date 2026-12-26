@@ -24,7 +24,14 @@ import {
 import { parseRokBotInAppUri, type AgentSummary } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
 import { dispatchRokBotOAuthCallbackUrl } from '@/lib/oauth-flow';
-import { openPluginDeepLink } from '@/lib/plugin-deeplink';
+import {
+  buildActivePluginDeepLinkRules,
+  isPluginScopedLink,
+  matchActivePluginDeepLink,
+  openPluginDeepLink,
+  type ActivePluginDeepLinkRule,
+} from '@/lib/plugin-deeplink';
+import { usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
 import { resolveEffectiveTheme } from '@/lib/theme';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -122,32 +129,206 @@ export interface ExtractedThinking {
   body: string;
 }
 
-/** Extracts `<think>...</think>` or `<thinking>...</thinking>` blocks (outside code fences) for accordion rendering. */
-export function extractThinkingBlocks(content: string, streaming: boolean): ExtractedThinking {
-  if (!content || (!content.includes('<think') && !content.includes('<thinking'))) {
-    return { thinkingBlocks: [], body: content };
-  }
+const THINK_XML_TAGS = [
+  'think',
+  'thinking',
+  'thought',
+  'reasoning',
+  'antthinking',
+  'inner_monologue',
+  'reflection',
+  'scratchpad',
+] as const;
 
-  const thinkingBlocks: Array<{ text: string; isStreamingOpen: boolean }> = [];
-  let body = content.replace(
-    /<think(?:ing)?>([\s\S]*?)<\/think(?:ing)?>/gi,
-    (_full, inner: string) => {
-      const cleaned = inner.trim();
-      if (cleaned) thinkingBlocks.push({ text: cleaned, isStreamingOpen: false });
-      return '';
-    },
-  );
+const THINK_SPECIAL_DELIMITERS: ReadonlyArray<readonly [string, string]> = [
+  ['<|thought|>', '<|/thought|>'],
+  ['<|think|>', '<|/think|>'],
+  ['<|begin_of_thought|>', '<|end_of_thought|>'],
+];
 
-  if (streaming) {
-    const openMatch = /<think(?:ing)?>([\s\S]*)$/i.exec(body);
-    if (openMatch) {
-      const cleaned = openMatch[1]!.trim();
-      if (cleaned) thinkingBlocks.push({ text: cleaned, isStreamingOpen: true });
-      body = body.slice(0, openMatch.index);
+const MAX_THINK_OPEN_TAG_LEN = 64;
+
+function isThinkAttrWs(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+function matchThinkOpenTag(raw: string, start: number): { end: number; closeTag: string } | null {
+  const lower = raw.slice(start, start + MAX_THINK_OPEN_TAG_LEN).toLowerCase();
+  for (const [open, close] of THINK_SPECIAL_DELIMITERS) {
+    if (lower.startsWith(open)) {
+      return { end: start + open.length, closeTag: close };
     }
   }
+  if (lower[0] !== '<' || lower[1] === '/') return null;
+  for (const tag of THINK_XML_TAGS) {
+    const prefix = `<${tag}`;
+    if (!lower.startsWith(prefix)) continue;
+    const afterCh = lower[prefix.length];
+    if (afterCh === '>') {
+      return { end: start + prefix.length + 1, closeTag: `</${tag}>` };
+    }
+    if (!afterCh || !isThinkAttrWs(afterCh)) continue;
+    for (let p = prefix.length + 1; p < lower.length; p += 1) {
+      const c = lower[p]!;
+      if (c === '<') return null;
+      if (c === '>') {
+        return { end: start + p + 1, closeTag: `</${tag}>` };
+      }
+    }
+    return null;
+  }
+  return null;
+}
 
-  return { thinkingBlocks, body: body.trim() };
+function matchThinkCloseTag(raw: string, start: number): number | null {
+  const lower = raw.slice(start, start + MAX_THINK_OPEN_TAG_LEN).toLowerCase();
+  for (const [, close] of THINK_SPECIAL_DELIMITERS) {
+    if (lower.startsWith(close)) return start + close.length;
+  }
+  if (!lower.startsWith('</')) return null;
+  for (const tag of THINK_XML_TAGS) {
+    const stem = `</${tag}`;
+    if (!lower.startsWith(stem)) continue;
+    let p = stem.length;
+    while (p < lower.length && isThinkAttrWs(lower[p]!)) p += 1;
+    if (lower[p] === '>') return start + p + 1;
+  }
+  return null;
+}
+
+function findThinkCloseTag(raw: string, fromIndex: number, closeTag: string): { start: number; end: number } | null {
+  const lower = raw.toLowerCase();
+  if (closeTag.startsWith('<|')) {
+    const idx = lower.indexOf(closeTag, fromIndex);
+    return idx >= 0 ? { start: idx, end: idx + closeTag.length } : null;
+  }
+  const stem = closeTag.slice(0, -1);
+  let searchFrom = fromIndex;
+  while (searchFrom < lower.length) {
+    const idx = lower.indexOf(stem, searchFrom);
+    if (idx < 0) return null;
+    let p = idx + stem.length;
+    while (p < lower.length && isThinkAttrWs(lower[p]!)) p += 1;
+    if (lower[p] === '>') return { start: idx, end: p + 1 };
+    searchFrom = idx + 1;
+  }
+  return null;
+}
+
+/**
+ * Strips `<think>`, `<thinking>`, `<thought>`, `<reasoning>`, `<antThinking>`,
+ * `<inner_monologue>`, `<reflection>`, `<scratchpad>`, optional attributes, and
+ * `<|thought|>`, `<|think|>`, `<|begin_of_thought|>` blocks (including unclosed
+ * streaming blocks and prefill-opened orphan leading closing tags) outside Markdown
+ * code fences and inline code spans.
+ */
+export function stripThinkingTags(raw: string): string {
+  if (!raw || !raw.includes('<')) return raw;
+  let out = '';
+  let i = 0;
+  const n = raw.length;
+  let inFenceChar = '';
+  let inFenceLen = 0;
+  let inlineBackticks = 0;
+  let atLineStart = true;
+  let seenClosedBlock = false;
+
+  while (i < n) {
+    if (atLineStart) {
+      let ws = i;
+      while (ws < n && (raw[ws] === ' ' || raw[ws] === '\t') && ws - i < 3) ws += 1;
+      if (ws < n && (raw[ws] === '`' || raw[ws] === '~')) {
+        const fc = raw[ws]!;
+        let fe = ws;
+        while (fe < n && raw[fe] === fc) fe += 1;
+        const flen = fe - ws;
+        if (flen >= 3) {
+          const nlIdx = raw.indexOf('\n', fe);
+          const lineEnd = nlIdx < 0 ? n : nlIdx + 1;
+          if (!inFenceChar) {
+            inFenceChar = fc;
+            inFenceLen = flen;
+            inlineBackticks = 0;
+          } else if (inFenceChar === fc && flen >= inFenceLen && !raw.slice(fe, lineEnd).trim()) {
+            inFenceChar = '';
+            inFenceLen = 0;
+          }
+          out += raw.slice(i, lineEnd);
+          i = lineEnd;
+          atLineStart = true;
+          continue;
+        }
+      }
+    }
+
+    const ch = raw[i]!;
+    if (inFenceChar) {
+      out += ch;
+      atLineStart = ch === '\n' || ch === '\r';
+      i += 1;
+      continue;
+    }
+
+    if (ch === '`') {
+      let end = i;
+      while (end < n && raw[end] === '`') end += 1;
+      const count = end - i;
+      if (inlineBackticks === 0) inlineBackticks = count;
+      else if (inlineBackticks === count) inlineBackticks = 0;
+      out += raw.slice(i, end);
+      atLineStart = false;
+      i = end;
+      continue;
+    }
+
+    if (inlineBackticks === 0 && ch === '<') {
+      const openMatch = matchThinkOpenTag(raw, i);
+      if (openMatch) {
+        const closeMatch = findThinkCloseTag(raw, openMatch.end, openMatch.closeTag);
+        if (closeMatch) {
+          seenClosedBlock = true;
+          let nextIdx = closeMatch.end;
+          while (nextIdx < n && isThinkAttrWs(raw[nextIdx]!)) {
+            if (out.length > 0 && out[out.length - 1] !== '\n') break;
+            nextIdx += 1;
+          }
+          i = nextIdx;
+          atLineStart = out.length === 0 || out[out.length - 1] === '\n';
+        } else {
+          i = n;
+        }
+        continue;
+      }
+      const closeEnd = matchThinkCloseTag(raw, i);
+      if (closeEnd !== null) {
+        let nextIdx = closeEnd;
+        if (!seenClosedBlock) {
+          out = '';
+          seenClosedBlock = true;
+          inFenceChar = '';
+          inFenceLen = 0;
+          inlineBackticks = 0;
+          while (nextIdx < n && isThinkAttrWs(raw[nextIdx]!)) {
+            nextIdx += 1;
+          }
+          atLineStart = true;
+        }
+        i = nextIdx;
+        continue;
+      }
+    }
+
+    out += ch;
+    atLineStart = ch === '\n' || ch === '\r';
+    i += 1;
+  }
+
+  return out.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd();
+}
+
+/** Strips internal thinking/reasoning blocks outside code fences and inline code (never renders accordions in chat). */
+export function extractThinkingBlocks(content: string, _streaming: boolean): ExtractedThinking {
+  return { thinkingBlocks: [], body: stripThinkingTags(content) };
 }
 
 export interface MarkdownSegment {
@@ -875,9 +1056,18 @@ function mapAnchorToSettingsSection(anchor?: string): SettingsAnchor {
   if (a.includes('streaming') || a.includes('suggestion')) return 'suggestions';
   if (a.includes('proactive')) return 'proactive';
   if (a.includes('migrate') || a.includes('import-memory') || a.includes('data-sharing')) return 'migrate';
+  if (
+    a.includes('quick-access') ||
+    a.includes('quick-ask') ||
+    a.includes('spotlight') ||
+    a.includes('floating')
+  ) {
+    return 'desktop-quick-access';
+  }
   if (a.includes('computer') || a.includes('remote-desktop') || a.includes('local-execution')) return 'computers';
   if (a.includes('connector') || a.includes('connected-apps') || a.includes('plugin')) return 'connectors';
   if (a.includes('review') || a.includes('permission')) return 'autoreview';
+  if (a.includes('vault') || a.includes('secret')) return 'vault';
   if (a.includes('notification') || a.includes('sound')) return 'notifications';
   if (a.includes('timezone')) return 'account';
   if (
@@ -1084,7 +1274,11 @@ const MarkdownLinkContextMenu: React.FC<{
   return typeof document !== 'undefined' ? createPortal(node, document.body) : node;
 };
 
-export function routeInAppDeepLink(rawHref: string, label?: string): boolean {
+export function routeInAppDeepLink(
+  rawHref: string,
+  label?: string,
+  activePluginRules?: ActivePluginDeepLinkRule[],
+): boolean {
   const trimmed = rawHref.trim();
   const skillRef = parseSkillLinkHref(trimmed);
   if (skillRef) {
@@ -1120,6 +1314,27 @@ export function routeInAppDeepLink(rawHref: string, label?: string): boolean {
       }),
     );
     return true;
+  }
+  if (isPluginScopedLink(trimmed)) {
+    const matched = activePluginRules ? matchActivePluginDeepLink(trimmed, activePluginRules) : null;
+    if (matched) {
+      openPluginDeepLink(matched.parsed, matched.rule);
+      return true;
+    }
+    return false;
+  }
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('\\')) {
+    const base = (
+      useSessionStore.getState().activeAccount?.gatewayUrl ||
+      (typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol)
+        ? window.location.origin
+        : '')
+    ).replace(/\/+$/, '');
+    if (base && typeof window !== 'undefined') {
+      window.open(`${base}${trimmed}`, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    return false;
   }
   if (dispatchRokBotOAuthCallbackUrl(rawHref)) {
     return true;
@@ -1191,6 +1406,7 @@ export function routeInAppDeepLink(rawHref: string, label?: string): boolean {
       pluginId: parsed.pluginId,
       tabId: parsed.tabId,
       conversationId: parsed.conversationId,
+      projectId: parsed.query?.project?.trim() || undefined,
       machineId: parsed.machineId,
       query: parsed.query ?? {},
     });
@@ -1331,7 +1547,7 @@ const MarkdownTableCard: React.FC<{ children: React.ReactNode }> = ({ children }
         open={fullscreenOpen}
         onClose={() => setFullscreenOpen(false)}
         title={bi('表格详情', 'Table View', lang)}
-        maxWidthClass="max-w-4xl"
+        maxWidthClass="w-full sm:w-fit sm:min-w-[min(94vw,680px)] sm:max-w-[min(94vw,1560px)]"
         testId="table-fullscreen-modal"
       >
         <div className="p-4 space-y-3">
@@ -1353,7 +1569,7 @@ const MarkdownTableCard: React.FC<{ children: React.ReactNode }> = ({ children }
               <span>{bi('复制 Markdown', 'Copy Markdown', lang)}</span>
             </button>
           </div>
-          <div className="rok-table-card max-h-[70vh] overflow-auto">
+          <div className="rok-table-card rok-table-fullscreen !my-0 max-h-[calc(92vh-132px)] overflow-auto">
             <div className="rok-table-wrap">
               <table>{children}</table>
             </div>
@@ -1767,6 +1983,7 @@ const WebLinkWithHoverCard: React.FC<{
 const MarkdownBlockRenderer: React.FC<{
   markdown: string;
   agents: AgentSummary[];
+  activePluginRules: ActivePluginDeepLinkRule[];
   hq: string;
   streaming: boolean;
   onReplyCode?: (snippet: string, language: string) => void;
@@ -1775,7 +1992,7 @@ const MarkdownBlockRenderer: React.FC<{
     label: string,
     kind: LinkContextMenuState['kind'],
   ) => Record<string, unknown>;
-}> = React.memo(({ markdown, agents, hq, streaming, onReplyCode, buildLinkMenuHandlers }) => {
+}> = React.memo(({ markdown, agents, activePluginRules, hq, streaming, onReplyCode, buildLinkMenuHandlers }) => {
   const components = useMemo(
     () => ({
       h1: ({ children }: { children?: React.ReactNode }) => <h1>{transformInlineNode(children, agents, hq, streaming)}</h1>,
@@ -1909,11 +2126,40 @@ const MarkdownBlockRenderer: React.FC<{
             </a>
           );
         }
+        if (isPluginScopedLink(trimmed)) {
+          const matchedPlugin = matchActivePluginDeepLink(trimmed, activePluginRules);
+          if (!matchedPlugin) {
+            return (
+              <span
+                data-testid="plugin-link-inactive"
+                className="text-[var(--rok-text-secondary)]"
+              >
+                {hq ? transformInlineNode(children, [], hq) : children}
+              </span>
+            );
+          }
+          return (
+            <a
+              href={trimmed}
+              data-testid="inapp-deep-link"
+              data-plugin-id={matchedPlugin.rule.pluginId}
+              onClick={(e) => {
+                e.preventDefault();
+                openPluginDeepLink(matchedPlugin.parsed, matchedPlugin.rule);
+              }}
+              {...buildLinkMenuHandlers(trimmed, linkLabel, 'inapp')}
+              className="underline decoration-current/45 underline-offset-[3px] hover:decoration-current active:opacity-60 cursor-pointer"
+            >
+              {hq ? transformInlineNode(children, [], hq) : children}
+            </a>
+          );
+        }
         const isInApp =
           /^(?:rokbot|rokbot-local|grokbot|sand|canvas):\/\//i.test(trimmed) ||
           /^(?:mailto|tel):/i.test(trimmed) ||
           /\/canvas\/app\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}/i.test(trimmed) ||
-          /^#?cnv-[A-Za-z0-9_-]{2,64}$/i.exec(trimmed) !== null;
+          /^#?cnv-[A-Za-z0-9_-]{2,64}$/i.exec(trimmed) !== null ||
+          /^\/(?!\/)/.test(trimmed);
         if (isInApp) {
           const parsedLink = parseRokBotInAppUri(trimmed);
           const linkedBot =
@@ -1957,7 +2203,7 @@ const MarkdownBlockRenderer: React.FC<{
                   ? undefined
                   : (e) => {
                       e.preventDefault();
-                      routeInAppDeepLink(trimmed, linkLabel);
+                      routeInAppDeepLink(trimmed, linkLabel, activePluginRules);
                     }
               }
               {...buildLinkMenuHandlers(trimmed, linkLabel, 'inapp')}
@@ -1980,7 +2226,7 @@ const MarkdownBlockRenderer: React.FC<{
         );
       },
     }),
-    [agents, hq, streaming, onReplyCode, buildLinkMenuHandlers],
+    [agents, activePluginRules, hq, streaming, onReplyCode, buildLinkMenuHandlers],
   );
 
   return (
@@ -1995,6 +2241,8 @@ const MarkdownBlockRenderer: React.FC<{
   );
 });
 MarkdownBlockRenderer.displayName = 'MarkdownBlockRenderer';
+
+const EMPTY_PLUGIN_DEEP_LINK_RULES: ActivePluginDeepLinkRule[] = [];
 
 const MarkdownContentInner: React.FC<{
   content: string;
@@ -2011,7 +2259,23 @@ const MarkdownContentInner: React.FC<{
       content.includes('sand://'),
     [content],
   );
+  const hasPluginScopedLink = useMemo(
+    () =>
+      content.includes('/plugins/') ||
+      content.includes('/plugin-ui/') ||
+      content.includes('/local/plugins/') ||
+      content.includes('://plugins/'),
+    [content],
+  );
   const agents = useRosterStore((s) => (needsAgents ? s.agents : EMPTY_AGENTS_MD));
+  const { runtime: pluginRuntime } = usePluginRuntime(undefined, { enabled: hasPluginScopedLink });
+  const activePluginRules = useMemo(
+    () =>
+      hasPluginScopedLink
+        ? buildActivePluginDeepLinkRules(pluginRuntime)
+        : EMPTY_PLUGIN_DEEP_LINK_RULES,
+    [hasPluginScopedLink, pluginRuntime],
+  );
   const { thinkingBlocks, body } = useMemo(
     () => extractThinkingBlocks(content, streaming),
     [content, streaming],
@@ -2071,15 +2335,18 @@ const MarkdownContentInner: React.FC<{
     [clearTouchLongPress],
   );
 
-  const openLinkFromMenu = useCallback((menu: LinkContextMenuState) => {
-    if (menu.kind === 'web') {
-      window.open(menu.href, '_blank', 'noopener,noreferrer');
-      return;
-    }
-    if (!routeInAppDeepLink(menu.href, menu.label)) {
-      window.open(menu.href, '_blank', 'noopener,noreferrer');
-    }
-  }, []);
+  const openLinkFromMenu = useCallback(
+    (menu: LinkContextMenuState) => {
+      if (menu.kind === 'web') {
+        window.open(menu.href, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      if (!routeInAppDeepLink(menu.href, menu.label, activePluginRules)) {
+        window.open(menu.href, '_blank', 'noopener,noreferrer');
+      }
+    },
+    [activePluginRules],
+  );
 
   return (
     <div className="rok-prose">
@@ -2091,6 +2358,7 @@ const MarkdownContentInner: React.FC<{
           <MarkdownBlockRenderer
             markdown={splitBlocks[0]}
             agents={agents}
+            activePluginRules={activePluginRules}
             hq={hq}
             streaming={false}
             onReplyCode={onReplyCode}
@@ -2099,6 +2367,7 @@ const MarkdownContentInner: React.FC<{
           <MarkdownBlockRenderer
             markdown={splitBlocks[1]}
             agents={agents}
+            activePluginRules={activePluginRules}
             hq={hq}
             streaming={true}
             onReplyCode={onReplyCode}
@@ -2110,6 +2379,7 @@ const MarkdownContentInner: React.FC<{
           <MarkdownBlockRenderer
             markdown={normalized}
             agents={agents}
+            activePluginRules={activePluginRules}
             hq={hq}
             streaming={streaming}
             onReplyCode={onReplyCode}

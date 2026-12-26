@@ -1,4 +1,5 @@
 import type {
+  AdaptiveTier,
   EffortLevel,
   ModelCatalogSyncResult,
   ModelModality,
@@ -15,6 +16,7 @@ import type {
 import {
   exportUsagePricesFile,
   getModelsDevCatalogMeta,
+  loadModelsDevCache,
   resolveModelPricing,
   resolveModelReference,
   setModelsDevCacheDir,
@@ -32,6 +34,7 @@ import {
   inferModelDisplayName,
   isOpenRouterBaseUrl,
   mergeBuiltinMediaModels,
+  modelSupportsNativeVision,
   parseCodexModelsPayload,
   parseOpenRouterModelsPayload,
 } from './model-catalog.js';
@@ -40,7 +43,15 @@ import { OAuthTransientError, type ModelOAuthManager } from './oauth-providers.j
 import { isTransientNetworkError } from '../util/fetch-retry.js';
 import { createCursorChatFetch, fetchCursorModels } from './providers/cursor-adapter.js';
 import { DemoLlmProvider } from './providers/demo.js';
-import { createProvider } from './providers/index.js';
+import {
+  createChatClassifierDecisionProvider,
+  createGoogleDecisionProvider,
+  createOpenAiModerationProvider,
+  createProvider,
+  createRerankDecisionProvider,
+  detectDecisionProviderKind,
+  type DecisionProvider,
+} from './providers/index.js';
 import {
   isInputTokenLimitError,
   isQuotaExhaustedError,
@@ -86,6 +97,26 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export function normalizeApiKeyInput(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let cleaned = raw.trim();
+  if (!cleaned) return undefined;
+  cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+  return cleaned || undefined;
+}
+
+export function normalizeOpenRouterBaseUrl(baseUrl: string): string {
+  if (!isOpenRouterBaseUrl(baseUrl)) return baseUrl;
+  try {
+    const u = new URL(baseUrl);
+    if (u.protocol === 'http:') u.protocol = 'https:';
+    if (u.hostname.toLowerCase() === 'www.openrouter.ai') u.hostname = 'openrouter.ai';
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return baseUrl.replace(/^http:\/\//i, 'https://').replace(/\/+$/, '');
+  }
+}
+
 export function maskApiKeyPreview(key?: string): string | undefined {
   if (!key || typeof key !== 'string') return undefined;
   const trimmed = key.trim();
@@ -103,9 +134,9 @@ export function resolveActiveProviderCredentials(provCfg: ModelProvider): {
 } {
   const keys = Array.isArray(provCfg.apiKeys) ? provCfg.apiKeys : [];
   const activeEntry =
-    keys.find((k) => k && k.active !== false && typeof k.apiKey === 'string' && k.apiKey.trim().length > 0) ??
-    keys.find((k) => k && typeof k.apiKey === 'string' && k.apiKey.trim().length > 0);
-  const apiKey = (activeEntry?.apiKey?.trim() || provCfg.apiKey?.trim() || undefined);
+    keys.find((k) => k && k.active !== false && Boolean(normalizeApiKeyInput(k.apiKey))) ??
+    keys.find((k) => k && Boolean(normalizeApiKeyInput(k.apiKey)));
+  const apiKey = normalizeApiKeyInput(activeEntry?.apiKey) ?? normalizeApiKeyInput(provCfg.apiKey);
   const isOR = isOpenRouterBaseUrl(provCfg.baseUrl) || isOpenRouterBaseUrl(provCfg.extraEndpoints?.openai);
   const proto = activeEntry?.protocol && activeEntry.protocol !== 'any' ? activeEntry.protocol : undefined;
   let apiFormat: 'openai' | 'openai-responses' | 'anthropic' = provCfg.apiFormat;
@@ -119,6 +150,9 @@ export function resolveActiveProviderCredentials(provCfg: ModelProvider): {
   } else if (proto === 'openai') {
     apiFormat = 'openai';
     baseUrl = provCfg.extraEndpoints?.openai || provCfg.baseUrl;
+  }
+  if (isOR || isOpenRouterBaseUrl(baseUrl)) {
+    baseUrl = normalizeOpenRouterBaseUrl(baseUrl);
   }
   const mergedHeaders: Record<string, string> = {};
   if (isOR || isOpenRouterBaseUrl(baseUrl)) {
@@ -157,6 +191,8 @@ export interface ResolvedCandidate {
   efforts?: readonly string[];
   contextWindowTokens: number;
   summaryThresholdTokens: number;
+  supportsVision?: boolean;
+  inputModalities?: string[];
   provider: LlmProvider;
   providerConfig?: ModelProvider;
 }
@@ -177,6 +213,8 @@ export interface RoutingLogEntry {
   model: string;
   attempt: number;
   ok: boolean;
+  label?: string | null;
+  latencyMs?: number;
   error?: string;
 }
 
@@ -188,6 +226,8 @@ export class ModelRouter {
   private readonly adaptationStates = new Map<string, ProviderAdaptationState>();
   private readonly observedCeilings = new Map<string, ObservedCeilingEntry>();
   private readonly pinnedCandidate = new Map<string, { profileId: string; primaryProfileId: string; expiresAtMs: number }>();
+  private readonly activeUserRequests = new Map<string, number>();
+  private readonly activeProviderRequests = new Map<string, number>();
   private oauthManager?: ModelOAuthManager;
   private magpiePlugins?: MagpiePluginHost;
 
@@ -290,7 +330,7 @@ export class ModelRouter {
     return config.providers.some((p) => {
       if (p.baseUrl === 'demo://local') return false;
       if (p.authType === 'oauth') return this.isOAuthProviderConnected(p);
-      return typeof p.apiKey === 'string' && p.apiKey.trim().length > 0;
+      return Boolean(resolveActiveProviderCredentials(p).apiKey);
     });
   }
 
@@ -305,6 +345,7 @@ export class ModelRouter {
     const row = this.db.getModelConfigRow();
     const rawSynced = this.db.getJsonScope<Record<string, { models?: SyncedModelEntry[] }>>('model_catalog_synced_v2', {});
     const provById = new Map(row.config.providers.map((p) => [p.id, p]));
+    const mdCache = loadModelsDevCache(this.db.dataDir);
     const publicConfig = {
       version: 1 as const,
       providers: row.config.providers.map((p) => {
@@ -387,6 +428,7 @@ export class ModelRouter {
           providerId: pr.providerId,
           provider: prov,
           syncedCatalogs: rawSynced,
+          mdCache,
         });
         return {
           ...pr,
@@ -450,7 +492,7 @@ export class ModelRouter {
       }
       const prev = oldProviders.get(id);
       // Write-only apiKey: preserve existing key if omitted
-      const incomingKey = typeof p.apiKey === 'string' && p.apiKey.length > 0 ? p.apiKey : undefined;
+      const incomingKey = normalizeApiKeyInput(p.apiKey);
       const apiKey = incomingKey ?? prev?.apiKey;
       const authType =
         p.authType === 'api-key' || p.authType === 'oauth' || p.authType === 'none'
@@ -669,12 +711,14 @@ export class ModelRouter {
       } else if (Array.isArray(p.apiKeys)) {
         const prevById = new Map((prev?.apiKeys ?? []).map((k) => [k.id, k]));
         const nextKeys: NonNullable<ModelProvider['apiKeys']> = [];
+        let anyEntryProvidedSecret = false;
         for (const rawEntry of p.apiKeys) {
           if (!rawEntry || typeof rawEntry !== 'object') continue;
           const ke = rawEntry as Record<string, unknown>;
           const kid = String(ke.id ?? '').trim() || `key-${nextKeys.length + 1}`;
           const prevEntry = prevById.get(kid);
-          const rawSecret = typeof ke.apiKey === 'string' && ke.apiKey.trim().length > 0 ? ke.apiKey.trim() : undefined;
+          const rawSecret = normalizeApiKeyInput(ke.apiKey);
+          if (rawSecret) anyEntryProvidedSecret = true;
           const keptSecret = rawSecret ?? prevEntry?.apiKey ?? (nextKeys.length === 0 && !prev?.apiKeys?.length ? prev?.apiKey : undefined);
           const protoRaw = String(ke.protocol ?? prevEntry?.protocol ?? 'any');
           const protocol = (['any', 'openai', 'openai-responses', 'anthropic'].includes(protoRaw)
@@ -693,7 +737,12 @@ export class ModelRouter {
                 ? ke.spendLimitUsd
                 : prevEntry?.spendLimitUsd;
           const active = typeof ke.active === 'boolean' ? ke.active : (prevEntry?.active ?? false);
-          const label = typeof ke.label === 'string' && ke.label.trim() ? ke.label.trim() : prevEntry?.label;
+          const label =
+            ke.label === null || ke.label === ''
+              ? undefined
+              : typeof ke.label === 'string' && ke.label.trim()
+                ? ke.label.trim()
+                : prevEntry?.label;
           nextKeys.push({
             id: kid,
             ...(label ? { label } : {}),
@@ -708,15 +757,23 @@ export class ModelRouter {
           if (!nextKeys.some((k) => k.active)) {
             nextKeys[0]!.active = true;
           }
+          if (incomingKey && !anyEntryProvidedSecret) {
+            const actIdx = nextKeys.findIndex((k) => k.active);
+            const targetIdx = actIdx >= 0 ? actIdx : 0;
+            nextKeys[targetIdx] = { ...nextKeys[targetIdx]!, apiKey: incomingKey, active: true };
+          }
           apiKeys = nextKeys;
           const activeKeyEntry = nextKeys.find((k) => k.active && k.apiKey) ?? nextKeys.find((k) => k.apiKey);
-          if (activeKeyEntry?.apiKey) syncedTopApiKey = activeKeyEntry.apiKey;
+          syncedTopApiKey = activeKeyEntry?.apiKey ?? incomingKey;
         } else {
           apiKeys = undefined;
+          syncedTopApiKey = incomingKey;
         }
       } else if (incomingKey && Array.isArray(prev?.apiKeys) && prev.apiKeys.length > 0) {
+        const actIdx = prev.apiKeys.findIndex((k) => k.active !== false);
+        const targetIdx = actIdx >= 0 ? actIdx : 0;
         apiKeys = prev.apiKeys.map((k, idx) =>
-          k.active || idx === 0 ? { ...k, apiKey: incomingKey, active: true } : k,
+          idx === targetIdx ? { ...k, apiKey: incomingKey, active: true } : k,
         );
       }
 
@@ -855,6 +912,46 @@ export class ModelRouter {
       }
     }
 
+    let nextAdaptiveRouting: ModelRoutingConfig['adaptiveRouting'] | undefined;
+    if (raw.adaptiveRouting === null) {
+      nextAdaptiveRouting = undefined;
+    } else if (raw.adaptiveRouting !== undefined) {
+      if (raw.adaptiveRouting && typeof raw.adaptiveRouting === 'object' && !Array.isArray(raw.adaptiveRouting)) {
+        const ar = raw.adaptiveRouting as Record<string, unknown>;
+        const classifierModel = typeof ar.classifierModel === 'string' ? ar.classifierModel.trim() : '';
+        const classifierProviderId =
+          typeof ar.classifierProviderId === 'string' && ar.classifierProviderId.trim()
+            ? ar.classifierProviderId.trim()
+            : undefined;
+        if (classifierModel) {
+          const validTiers: Partial<Record<AdaptiveTier, { profileId: string; effort: EffortLevel }>> = {};
+          if (ar.tiers && typeof ar.tiers === 'object' && !Array.isArray(ar.tiers)) {
+            for (const tier of ['simple', 'medium', 'complex'] as const) {
+              const tv = (ar.tiers as Record<string, unknown>)[tier];
+              if (tv && typeof tv === 'object' && !Array.isArray(tv)) {
+                const tr = tv as Record<string, unknown>;
+                const pid = typeof tr.profileId === 'string' ? tr.profileId.trim() : '';
+                if (pid && profileIds.has(pid)) {
+                  validTiers[tier] = {
+                    profileId: pid,
+                    effort: ((typeof tr.effort === 'string' && tr.effort.trim()) || 'auto') as EffortLevel,
+                  };
+                }
+              }
+            }
+          }
+          nextAdaptiveRouting = {
+            enabled: Boolean(ar.enabled),
+            classifierModel,
+            ...(classifierProviderId ? { classifierProviderId } : {}),
+            tiers: Object.keys(validTiers).length > 0 ? validTiers : null,
+          };
+        }
+      }
+    } else if (existing.adaptiveRouting !== undefined) {
+      nextAdaptiveRouting = existing.adaptiveRouting;
+    }
+
     const nextConfig: ModelRoutingConfig = {
       version: 1,
       providers,
@@ -862,11 +959,7 @@ export class ModelRouter {
       defaultRoute: validateRoute(defaultRoute),
       botRoutes,
       scenarioRoutes,
-      ...(raw.adaptiveRouting !== undefined
-        ? { adaptiveRouting: raw.adaptiveRouting as ModelRoutingConfig['adaptiveRouting'] }
-        : existing.adaptiveRouting !== undefined
-          ? { adaptiveRouting: existing.adaptiveRouting }
-          : {}),
+      ...(nextAdaptiveRouting !== undefined ? { adaptiveRouting: nextAdaptiveRouting } : {}),
     };
     this.db.saveModelConfig(nextConfig, 'ok', null);
     this.providerCooldownUntil.clear();
@@ -1146,6 +1239,293 @@ export class ModelRouter {
     return { agentId, scenario, revision, orderedItems };
   }
 
+  async resolveDecisionProvider(opts?: {
+    scenario?: ScenarioKey;
+    providerId?: string;
+    modelId?: string;
+  }): Promise<{ provider: DecisionProvider; providerId: string; model: string } | null> {
+    if (this.isDemoForced()) return null;
+    const { config } = this.db.getModelConfigRow();
+
+    let provCfg: ModelProvider | undefined;
+    let modelId = '';
+    let supportedGenerationMethods: string[] | undefined;
+
+    if (opts?.scenario) {
+      const scRoute = config.scenarioRoutes?.[opts.scenario];
+      if (!scRoute?.profileId) return null;
+      const profile = config.profiles.find((p) => p.id === scRoute.profileId);
+      if (!profile) return null;
+      provCfg = config.providers.find((p) => p.id === profile.providerId);
+      modelId = profile.model;
+    } else if (opts?.modelId) {
+      const rawModel = opts.modelId.trim();
+      if (!rawModel) return null;
+
+      // 1) Profile ID match
+      const matchedProfile = config.profiles.find((p) => p.id === rawModel);
+      if (matchedProfile) {
+        provCfg = config.providers.find((p) => p.id === matchedProfile.providerId);
+        modelId = matchedProfile.model;
+      }
+
+      // 2) Explicit providerId hint
+      if (!provCfg && opts.providerId) {
+        const hintProv = config.providers.find((p) => p.id === opts.providerId);
+        if (hintProv) {
+          provCfg = hintProv;
+          modelId = rawModel;
+        }
+      }
+
+      // 3) providerId/modelId syntax
+      if (!provCfg) {
+        const slashIdx = rawModel.indexOf('/');
+        if (slashIdx > 0) {
+          const maybeProvId = rawModel.slice(0, slashIdx);
+          const maybeProv = config.providers.find((p) => p.id === maybeProvId);
+          if (maybeProv) {
+            provCfg = maybeProv;
+            modelId = rawModel.slice(slashIdx + 1).trim();
+          }
+        }
+      }
+
+      // 4) Search synced catalog across enabled non-demo providers
+      if (!provCfg) {
+        const catalog = this.getSyncedCatalogV2();
+        const lowerRaw = rawModel.toLowerCase();
+        for (const p of config.providers) {
+          if (p.enabled === false || p.baseUrl === 'demo://local') continue;
+          const entries = catalog[p.id]?.models ?? [];
+          const hit = entries.find((e) => e.id.toLowerCase() === lowerRaw);
+          if (hit) {
+            provCfg = p;
+            modelId = hit.id;
+            break;
+          }
+        }
+      }
+
+      // 5) Vendor heuristic fallback
+      if (!provCfg) {
+        const enabledReal = config.providers.filter((p) => p.enabled !== false && p.baseUrl !== 'demo://local');
+        if (/(?:^|\/)gemini-decision/i.test(rawModel)) {
+          provCfg = enabledReal.find(
+            (p) =>
+              p.oauthProviderId === 'google-gemini' ||
+              p.baseUrl.toLowerCase().includes('generativelanguage.googleapis.com'),
+          );
+        } else if (/(?:^|\/)(?:omni-moderation|text-moderation)/i.test(rawModel)) {
+          provCfg = enabledReal.find(
+            (p) => p.id.includes('openai') || p.baseUrl.toLowerCase().includes('api.openai.com'),
+          );
+        } else if (/(?:^|\/|-)rerank/i.test(rawModel)) {
+          provCfg = enabledReal.find(
+            (p) =>
+              /cohere|jina|siliconflow/i.test(p.id) ||
+              /api\.cohere\.com|api\.jina\.ai|api\.siliconflow\.cn/i.test(p.baseUrl) ||
+              Boolean(p.extraEndpoints?.decision),
+          );
+        }
+        if (!provCfg) {
+          const defProf = config.defaultRoute
+            ? config.profiles.find((p) => p.id === config.defaultRoute!.profileId)
+            : undefined;
+          provCfg =
+            (defProf ? enabledReal.find((p) => p.id === defProf.providerId) : undefined) ?? enabledReal[0];
+        }
+        modelId = rawModel;
+      }
+    } else {
+      return null;
+    }
+
+    if (!provCfg || !modelId || provCfg.enabled === false || provCfg.baseUrl === 'demo://local') {
+      return null;
+    }
+
+    const activeCred = resolveActiveProviderCredentials(provCfg);
+    let baseUrl = activeCred.baseUrl;
+    let apiKey = activeCred.apiKey;
+    let authMode: 'api-key' | 'oauth' = 'api-key';
+    let headers: Record<string, string> | undefined = activeCred.headers ? { ...activeCred.headers } : undefined;
+
+    if (provCfg.authType === 'oauth' && provCfg.oauthAccountId && this.oauthManager) {
+      const meta = await this.oauthManager
+        .resolveAccessTokenWithMeta(provCfg.oauthAccountId)
+        .catch(() => null);
+      if (!meta?.token) return null;
+      apiKey = meta.token;
+      authMode = 'oauth';
+      const oauthHeaders = this.buildOAuthHeaders(provCfg.oauthProviderId, meta.token, meta.chatgptAccountId);
+      if (oauthHeaders || provCfg.headers) {
+        headers = { ...(oauthHeaders ?? {}), ...(provCfg.headers ?? {}) };
+      }
+    } else if (!apiKey) {
+      let isLocalUrl = false;
+      try {
+        const host = new URL(baseUrl).hostname.toLowerCase();
+        isLocalUrl = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+      } catch {
+        isLocalUrl = false;
+      }
+      if (!isLocalUrl) return null;
+    }
+
+    const endpointUrl = provCfg.extraEndpoints?.decision?.trim() || undefined;
+    const kind = detectDecisionProviderKind(
+      {
+        apiFormat: activeCred.apiFormat,
+        baseUrl,
+        oauthProviderId: provCfg.oauthProviderId,
+        extraEndpoints: provCfg.extraEndpoints,
+      },
+      modelId,
+      { supportedGenerationMethods },
+    );
+    if (kind === 'google-decision') {
+      return {
+        providerId: provCfg.id,
+        model: modelId,
+        provider: createGoogleDecisionProvider(
+          {
+            id: provCfg.id,
+            model: modelId,
+            baseUrl,
+            apiKey,
+            authMode,
+            ...(headers ? { headers } : {}),
+            ...(endpointUrl ? { endpointUrl } : {}),
+          },
+          this.opts.fetchImpl,
+        ),
+      };
+    }
+    if (kind === 'openai-moderation') {
+      return {
+        providerId: provCfg.id,
+        model: modelId,
+        provider: createOpenAiModerationProvider(
+          {
+            id: provCfg.id,
+            model: modelId,
+            baseUrl,
+            apiKey,
+            ...(headers ? { headers } : {}),
+            ...(endpointUrl ? { endpointUrl } : {}),
+          },
+          this.opts.fetchImpl,
+        ),
+      };
+    }
+    if (kind === 'rerank') {
+      return {
+        providerId: provCfg.id,
+        model: modelId,
+        provider: createRerankDecisionProvider(
+          {
+            id: provCfg.id,
+            model: modelId,
+            baseUrl,
+            apiKey,
+            ...(headers ? { headers } : {}),
+            ...(endpointUrl ? { endpointUrl } : {}),
+          },
+          this.opts.fetchImpl,
+        ),
+      };
+    }
+    const llmProvider = createProvider(
+      {
+        id: provCfg.id,
+        name: provCfg.name,
+        apiFormat: activeCred.apiFormat,
+        baseUrl,
+        apiKey,
+        authMode,
+        ...(headers ? { headers } : {}),
+      },
+      this.opts.fetchImpl,
+    );
+    return {
+      providerId: provCfg.id,
+      model: modelId,
+      provider: createChatClassifierDecisionProvider({ id: provCfg.id, model: modelId, provider: llmProvider }),
+    };
+  }
+
+  async resolveAdaptiveRouteSnapshot(
+    agentId: string,
+    promptText: string,
+    opts?: { scenario?: ScenarioKey; signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<TurnRouteSnapshot & { adaptiveTier?: AdaptiveTier }> {
+    const base = this.snapshotRoute(agentId, opts?.scenario);
+    if (opts?.scenario || this.isDemoForced() || !promptText.trim()) {
+      return base;
+    }
+    const { config } = this.db.getModelConfigRow();
+    const ar = config.adaptiveRouting;
+    if (!ar?.enabled || !ar.classifierModel?.trim() || !ar.tiers) {
+      return base;
+    }
+    const hasValidTier = (['simple', 'medium', 'complex'] as const).some((tier) => {
+      const pid = ar.tiers?.[tier]?.profileId;
+      return Boolean(pid && config.profiles.some((p) => p.id === pid));
+    });
+    if (!hasValidTier) return base;
+
+    let gate: { provider: DecisionProvider; providerId: string; model: string } | null = null;
+    try {
+      gate = await this.resolveDecisionProvider({
+        providerId: ar.classifierProviderId,
+        modelId: ar.classifierModel,
+      });
+      if (!gate) return base;
+      const res = await gate.provider.decide({
+        instruction:
+          'Classify the user task difficulty into exactly one label: simple (quick Q&A, greetings, trivial edits), medium (standard coding/writing/analysis), or complex (multi-step debugging, architecture, deep reasoning). Reply with only the label.',
+        input: promptText.slice(0, 4000),
+        candidates: ['simple', 'medium', 'complex'],
+        timeoutMs: opts?.timeoutMs ?? 2500,
+        signal: opts?.signal,
+      });
+      const label = res.label;
+      this.recordDecisionLog({
+        agentId,
+        scenario: 'adaptiveRouting',
+        providerId: gate.providerId,
+        model: gate.model,
+        ok: Boolean(label),
+        label,
+        latencyMs: res.latencyMs,
+      });
+      if (label === 'simple' || label === 'medium' || label === 'complex') {
+        const tierCfg = ar.tiers[label];
+        if (tierCfg?.profileId && config.profiles.some((p) => p.id === tierCfg.profileId)) {
+          const orderedItems = [
+            { profileId: tierCfg.profileId, effort: tierCfg.effort || 'default' },
+            ...base.orderedItems.filter((item) => item.profileId !== tierCfg.profileId),
+          ];
+          return { ...base, orderedItems, adaptiveTier: label };
+        }
+      }
+    } catch (err) {
+      if (gate) {
+        this.recordDecisionLog({
+          agentId,
+          scenario: 'adaptiveRouting',
+          providerId: gate.providerId,
+          model: gate.model,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      // Fail-safe: adaptive classification errors/timeouts always fall back to base route.
+    }
+    return base;
+  }
+
   resolveCandidates(agentId: string, scenario?: ScenarioKey, snapshot?: TurnRouteSnapshot): ResolvedCandidate[] {
     const { config } = this.db.getModelConfigRow();
     const ordered = snapshot ? snapshot.orderedItems : this.snapshotRoute(agentId, scenario).orderedItems;
@@ -1159,12 +1539,14 @@ export class ModelRouter {
           effort: 'default',
           contextWindowTokens: 128_000,
           summaryThresholdTokens: 96_000,
+          supportsVision: false,
           provider: this.demoProvider,
         },
       ];
     }
 
     const now = Date.now();
+    const syncedCatalogs = this.getSyncedCatalogV2();
     const healthy: ResolvedCandidate[] = [];
     const cooled: ResolvedCandidate[] = [];
     const disabledCands: ResolvedCandidate[] = [];
@@ -1220,6 +1602,24 @@ export class ModelRouter {
         ? Math.min(baseSummary, observed.summaryThresholdTokens, Math.max(1, effectiveCtx - 1))
         : baseSummary;
       const clampedEffort = clampSupportedEffort(item.effort, profile.efforts) ?? item.effort;
+      const syncedList = syncedCatalogs[provCfg.id]?.models;
+      const modelLower = profile.model.toLowerCase();
+      const syncedHit = Array.isArray(syncedList)
+        ? syncedList.find((m) => m && typeof m.id === 'string' && m.id.toLowerCase() === modelLower)
+        : undefined;
+      const refInputModalities =
+        syncedHit && Array.isArray(syncedHit.inputModalities) && syncedHit.inputModalities.length > 0
+          ? syncedHit.inputModalities
+          : resolveModelReference(profile.model, {
+              dataDir: this.db.dataDir,
+              providerId: provCfg.id,
+              provider: provCfg,
+              syncedCatalogs,
+            }).inputModalities;
+      const supportsVision =
+        useDemo || provCfg.baseUrl === 'demo://local'
+          ? false
+          : modelSupportsNativeVision(profile.model, { inputModalities: refInputModalities });
 
       const cand: ResolvedCandidate = {
         providerId: provCfg.id,
@@ -1229,6 +1629,8 @@ export class ModelRouter {
         ...(profile.efforts && profile.efforts.length > 0 ? { efforts: profile.efforts } : {}),
         contextWindowTokens: effectiveCtx,
         summaryThresholdTokens: effectiveSummary,
+        supportsVision,
+        ...(refInputModalities && refInputModalities.length > 0 ? { inputModalities: refInputModalities } : {}),
         provider,
         providerConfig: provCfg,
       };
@@ -1271,6 +1673,7 @@ export class ModelRouter {
         effort: 'default',
         contextWindowTokens: 128_000,
         summaryThresholdTokens: 96_000,
+        supportsVision: false,
         provider: this.demoProvider,
       });
     }
@@ -1373,22 +1776,89 @@ export class ModelRouter {
     snapshot?: TurnRouteSnapshot,
   ): AsyncGenerator<{ event: StreamEvent; candidate: ResolvedCandidate }, void, void> {
     let candidates = this.resolveCandidates(agentId, scenario, snapshot);
+    const ownerAgent = this.db.getAgentRecord(agentId);
+    const ownerUserId = ownerAgent?.ownerUserId;
+    const ownerUser = ownerUserId ? this.db.getUserById(ownerUserId) : null;
+    const isAdmin = ownerUser?.role === 'admin';
+    let acquiredUserSlot = false;
+    let acquiredProviderId: string | null = null;
+
+    if (ownerUserId) {
+      const quota = this.db.getUserQuota(ownerUserId);
+      if (!quota.enabled && !isAdmin) {
+        throw new ProviderError('Account model quota is disabled by administrator', 429, false);
+      }
+      if (!isAdmin) {
+        if (quota.allowedProfileIds && quota.allowedProfileIds.length > 0) {
+          candidates = candidates.filter((c) => quota.allowedProfileIds!.includes(c.profileId));
+        }
+        if (quota.allowedProviderIds && quota.allowedProviderIds.length > 0) {
+          candidates = candidates.filter((c) => quota.allowedProviderIds!.includes(c.providerId));
+        }
+        if (candidates.length === 0) {
+          throw new ProviderError('No permitted model profile available for this account quota', 403, false);
+        }
+      }
+      const nowMs = Date.now();
+      if (quota.dailySpendLimitUsd !== null || quota.dailyTokenLimit !== null) {
+        const daily = this.db.getUserSpendAndTokens(ownerUserId, nowMs - 86_400_000);
+        if (quota.dailySpendLimitUsd !== null && daily.spendUsd >= quota.dailySpendLimitUsd) {
+          throw new ProviderError(`Daily spend limit reached ($${quota.dailySpendLimitUsd.toFixed(2)})`, 429, false);
+        }
+        if (quota.dailyTokenLimit !== null && daily.totalTokens >= quota.dailyTokenLimit) {
+          throw new ProviderError(`Daily token limit reached (${quota.dailyTokenLimit})`, 429, false);
+        }
+      }
+      if (quota.monthlySpendLimitUsd !== null) {
+        const monthly = this.db.getUserSpendAndTokens(ownerUserId, nowMs - 30 * 86_400_000);
+        if (monthly.spendUsd >= quota.monthlySpendLimitUsd) {
+          throw new ProviderError(`Monthly spend limit reached ($${quota.monthlySpendLimitUsd.toFixed(2)})`, 429, false);
+        }
+      }
+      if (quota.concurrencyLimit !== null && quota.concurrencyLimit > 0) {
+        const cur = this.activeUserRequests.get(ownerUserId) ?? 0;
+        if (cur >= quota.concurrencyLimit) {
+          throw new ProviderError(`Account concurrency limit reached (${quota.concurrencyLimit})`, 429, true);
+        }
+        this.activeUserRequests.set(ownerUserId, cur + 1);
+        acquiredUserSlot = true;
+      }
+    }
+
     const pinKey = `${agentId}:${scenario ?? 'chat'}`;
     let lastError: unknown;
 
-    for (let i = 0; i < candidates.length; i++) {
-      const cand = candidates[i]!;
-      let emittedVisibleOutput = false;
-      let strippedParams = false;
-      let retriedOAuth = false;
-      let transientRetries = 0;
-      const retryDelays = this.opts.transientRetryDelaysMs ?? [350, 1000];
-      let activeProvider: LlmProvider | null = null;
-      const activeCred = cand.providerConfig ? resolveActiveProviderCredentials(cand.providerConfig) : undefined;
-      const adaptation = activeCred
-        ? this.getAdaptationState(activeCred.apiFormat, activeCred.baseUrl, cand.model)
-        : undefined;
-      attemptLoop: while (true) {
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i]!;
+        const activeKeyObj = cand.providerConfig?.apiKeys?.find((k) => k.active) ?? cand.providerConfig?.apiKeys?.[0];
+        if (activeKeyObj?.spendLimitUsd && activeKeyObj.spendLimitUsd > 0) {
+          const provSpend = this.db.getProviderSpendUsd(cand.providerId, Date.now() - 30 * 86_400_000);
+          if (provSpend >= activeKeyObj.spendLimitUsd) {
+            lastError = new ProviderError(`Provider key spend limit reached ($${activeKeyObj.spendLimitUsd.toFixed(2)})`, 429, false, cand.providerId);
+            continue;
+          }
+        }
+        if (activeKeyObj?.concurrencyLimit && activeKeyObj.concurrencyLimit > 0) {
+          const curProv = this.activeProviderRequests.get(cand.providerId) ?? 0;
+          if (curProv >= activeKeyObj.concurrencyLimit) {
+            lastError = new ProviderError(`Provider key concurrency limit reached (${activeKeyObj.concurrencyLimit})`, 429, true, cand.providerId);
+            continue;
+          }
+          this.activeProviderRequests.set(cand.providerId, curProv + 1);
+          acquiredProviderId = cand.providerId;
+        }
+        let emittedVisibleOutput = false;
+        let strippedParams = false;
+        let retriedOAuth = false;
+        let transientRetries = 0;
+        const retryDelays = this.opts.transientRetryDelaysMs ?? [350, 1000];
+        let activeProvider: LlmProvider | null = null;
+        const activeCred = cand.providerConfig ? resolveActiveProviderCredentials(cand.providerConfig) : undefined;
+        const adaptation = activeCred
+          ? this.getAdaptationState(activeCred.apiFormat, activeCred.baseUrl, cand.model)
+          : undefined;
+        attemptLoop: while (true) {
         try {
           if (!activeProvider) {
             activeProvider = await this.buildProviderForCandidate(cand, false);
@@ -1454,6 +1924,8 @@ export class ModelRouter {
                 }
                 bufferedEvents.length = 0;
                 yield { event, candidate: cand };
+              } else if (event.type === 'discard-prefix-as-reasoning') {
+                // No visible text has been forwarded yet during pre-visible buffering.
               } else {
                 bufferedEvents.push(event);
               }
@@ -1612,14 +2084,57 @@ export class ModelRouter {
           throw lastError;
         }
       }
+      if (acquiredProviderId) {
+        const nextProv = (this.activeProviderRequests.get(acquiredProviderId) ?? 1) - 1;
+        if (nextProv <= 0) this.activeProviderRequests.delete(acquiredProviderId);
+        else this.activeProviderRequests.set(acquiredProviderId, nextProv);
+        acquiredProviderId = null;
+      }
     }
 
     if (lastError) throw lastError;
+    } finally {
+      if (acquiredProviderId) {
+        const nextProv = (this.activeProviderRequests.get(acquiredProviderId) ?? 1) - 1;
+        if (nextProv <= 0) this.activeProviderRequests.delete(acquiredProviderId);
+        else this.activeProviderRequests.set(acquiredProviderId, nextProv);
+      }
+      if (acquiredUserSlot && ownerUserId) {
+        const nextUser = (this.activeUserRequests.get(ownerUserId) ?? 1) - 1;
+        if (nextUser <= 0) this.activeUserRequests.delete(ownerUserId);
+        else this.activeUserRequests.set(ownerUserId, nextUser);
+      }
+    }
   }
 
   private recordLog(entry: RoutingLogEntry): void {
     this.routingLog.push(entry);
     if (this.routingLog.length > 200) this.routingLog.shift();
+  }
+
+  recordDecisionLog(entry: {
+    agentId: string;
+    scenario: string;
+    providerId: string;
+    model: string;
+    ok: boolean;
+    label?: string | null;
+    latencyMs?: number;
+    error?: string;
+  }): void {
+    this.recordLog({
+      atMs: Date.now(),
+      agentId: entry.agentId,
+      scenario: entry.scenario,
+      profileId: `${entry.providerId}/${entry.model}`,
+      providerId: entry.providerId,
+      model: entry.model,
+      attempt: 1,
+      ok: entry.ok,
+      ...(entry.label !== undefined ? { label: entry.label } : {}),
+      ...(entry.latencyMs !== undefined ? { latencyMs: entry.latencyMs } : {}),
+      ...(entry.error ? { error: entry.error } : {}),
+    });
   }
 
   getRoutingLog(): RoutingLogEntry[] {
@@ -1661,14 +2176,23 @@ export class ModelRouter {
       throw new HttpError(404, `unknown provider: ${savedProfile?.providerId ?? opts.providerId ?? 'unknown'}`);
     }
 
-    const baseUrl = opts.baseUrl?.trim() || savedProvider?.baseUrl || 'demo://local';
-    const apiFormat = opts.apiFormat || (baseUrl === 'demo://local' ? 'demo' : savedProvider?.apiFormat ?? 'openai');
+    const savedProvActiveCred =
+      savedProvider && savedProvider.baseUrl !== 'demo://local' && savedProvider.authType !== 'oauth'
+        ? resolveActiveProviderCredentials(savedProvider)
+        : null;
+    const rawBaseUrl = opts.baseUrl?.trim() || savedProvActiveCred?.baseUrl || savedProvider?.baseUrl || 'demo://local';
+    const baseUrl = normalizeOpenRouterBaseUrl(rawBaseUrl);
+    const apiFormat =
+      opts.apiFormat ||
+      (baseUrl === 'demo://local' ? 'demo' : savedProvActiveCred?.apiFormat ?? savedProvider?.apiFormat ?? 'openai');
     const isOAuth =
       !opts.apiKey &&
       savedProvider?.authType === 'oauth' &&
       Boolean(savedProvider.oauthAccountId) &&
       Boolean(this.oauthManager);
-    let apiKey = opts.apiKey !== undefined && opts.apiKey !== '' ? opts.apiKey : savedProvider?.apiKey;
+    let apiKey =
+      normalizeApiKeyInput(opts.apiKey) ??
+      (isOAuth ? undefined : savedProvActiveCred?.apiKey ?? normalizeApiKeyInput(savedProvider?.apiKey));
     if (isOAuth && savedProvider?.oauthAccountId && this.oauthManager) {
       try {
         apiKey = await this.oauthManager.resolveAccessToken(savedProvider.oauthAccountId);
@@ -1694,6 +2218,47 @@ export class ModelRouter {
     if (!opts.profileId && opts.baseUrl) pid = 'inline-profile';
 
     const useDemo = baseUrl === 'demo://local' || apiFormat === 'demo';
+    if (!useDemo && !isOAuth) {
+      if (apiKey && /^https?:\/\//i.test(apiKey)) {
+        const msg = '当前 API Key 误填为网址而非密钥，请在「账号」中点击编辑并填入有效的 API Key (如 sk-or-v1-...)';
+        return {
+          ok: false,
+          profileId: pid,
+          providerId,
+          model,
+          reply: '',
+          replyPreview: '',
+          latencyMs: Date.now() - start,
+          statusCode: 400,
+          error: msg,
+          message: msg,
+          testedAtMs: Date.now(),
+        };
+      }
+      if (!apiKey && isOpenRouterBaseUrl(baseUrl)) {
+        const msg = '未配置 OpenRouter API Key，请先在「账号」中填写有效密钥 (sk-or-v1-...)';
+        return {
+          ok: false,
+          profileId: pid,
+          providerId,
+          model,
+          reply: '',
+          replyPreview: '',
+          latencyMs: Date.now() - start,
+          statusCode: 401,
+          error: msg,
+          message: msg,
+          testedAtMs: Date.now(),
+        };
+      }
+    }
+    const extraOrHeaders = isOpenRouterBaseUrl(baseUrl)
+      ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' }
+      : undefined;
+    const baseCredHeaders =
+      savedProvActiveCred?.headers || extraOrHeaders
+        ? { ...(extraOrHeaders ?? {}), ...(savedProvActiveCred?.headers ?? {}) }
+        : savedProvider?.headers;
     const isMagpieTest =
       isOAuth &&
       Boolean(savedProvider?.oauthProviderId?.startsWith('magpie:')) &&
@@ -1717,8 +2282,12 @@ export class ModelRouter {
         : isCursorTest && tok
           ? createCursorChatFetch(tok, { customFetchImpl: this.opts.fetchImpl })
           : this.opts.fetchImpl;
-    const buildTestProvider = (tok?: string, customFetch?: FetchLike) =>
-      useDemo
+    const buildTestProvider = (tok?: string, customFetch?: FetchLike) => {
+      const mergedHdrs =
+        baseCredHeaders || oauthHeaders || magpieRuntime?.headers
+          ? { ...(baseCredHeaders ?? {}), ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) }
+          : undefined;
+      return useDemo
         ? new DemoLlmProvider(providerId, 0)
         : createProvider(
             {
@@ -1728,14 +2297,140 @@ export class ModelRouter {
               baseUrl: magpieRuntime?.baseUrl || baseUrl,
               ...(magpieRuntime?.apiKey || tok ? { apiKey: magpieRuntime?.apiKey || tok } : {}),
               ...(isOAuth ? { authMode: 'oauth' as const } : {}),
-              ...(oauthHeaders || magpieRuntime?.headers
-                ? { headers: { ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) } }
-                : {}),
+              ...(mergedHdrs ? { headers: mergedHdrs } : {}),
             },
             customFetch ?? this.opts.fetchImpl,
           );
+    };
+
+    const decisionKind = !useDemo
+      ? detectDecisionProviderKind(
+          {
+            apiFormat,
+            baseUrl: magpieRuntime?.baseUrl || baseUrl,
+            oauthProviderId: savedProvider?.oauthProviderId,
+            extraEndpoints: savedProvider?.extraEndpoints,
+          },
+          model,
+        )
+      : 'chat-classifier';
+    const isDecisionTest =
+      !useDemo && (classifyModelModality(model) === 'decision' || decisionKind !== 'chat-classifier');
 
     try {
+      if (isDecisionTest) {
+        const epOverride = savedProvider?.extraEndpoints?.decision?.trim() || undefined;
+        const mergedHeaders =
+          oauthHeaders || magpieRuntime?.headers || baseCredHeaders
+            ? { ...(baseCredHeaders ?? {}), ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) }
+            : undefined;
+        const buildDecisionTestProvider = (tok?: string, customFetch?: FetchLike): DecisionProvider => {
+          const effBase = magpieRuntime?.baseUrl || baseUrl;
+          const effKey = magpieRuntime?.apiKey || tok;
+          if (decisionKind === 'google-decision') {
+            return createGoogleDecisionProvider(
+              {
+                id: providerId,
+                model,
+                baseUrl: effBase,
+                ...(effKey ? { apiKey: effKey } : {}),
+                ...(isOAuth ? { authMode: 'oauth' as const } : {}),
+                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+                ...(epOverride ? { endpointUrl: epOverride } : {}),
+              },
+              customFetch ?? this.opts.fetchImpl,
+            );
+          }
+          if (decisionKind === 'openai-moderation') {
+            return createOpenAiModerationProvider(
+              {
+                id: providerId,
+                model,
+                baseUrl: effBase,
+                ...(effKey ? { apiKey: effKey } : {}),
+                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+                ...(epOverride ? { endpointUrl: epOverride } : {}),
+              },
+              customFetch ?? this.opts.fetchImpl,
+            );
+          }
+          if (decisionKind === 'rerank') {
+            return createRerankDecisionProvider(
+              {
+                id: providerId,
+                model,
+                baseUrl: effBase,
+                ...(effKey ? { apiKey: effKey } : {}),
+                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+                ...(epOverride ? { endpointUrl: epOverride } : {}),
+              },
+              customFetch ?? this.opts.fetchImpl,
+            );
+          }
+          return createChatClassifierDecisionProvider({
+            id: providerId,
+            model,
+            provider: buildTestProvider(tok, customFetch),
+          });
+        };
+
+        let retriedDecisionOAuth = false;
+        let decProvider = buildDecisionTestProvider(apiKey, await cursorFetchFor(apiKey));
+        let decRes;
+        while (true) {
+          try {
+            decRes = await decProvider.decide({
+              instruction: 'Connectivity check. Reply OK.',
+              input: 'Health check ping',
+              candidates: ['OK', 'FAIL'],
+              timeoutMs: 12_000,
+            });
+            break;
+          } catch (innerErr) {
+            const st = innerErr instanceof ProviderError ? innerErr.status : null;
+            if (
+              !retriedDecisionOAuth &&
+              st === 401 &&
+              isOAuth &&
+              savedProvider?.oauthAccountId &&
+              this.oauthManager
+            ) {
+              retriedDecisionOAuth = true;
+              const refreshed = await this.oauthManager.resolveAccessToken(savedProvider.oauthAccountId, {
+                forceRefresh: true,
+              });
+              decProvider = buildDecisionTestProvider(refreshed, await cursorFetchFor(refreshed));
+              continue;
+            }
+            throw innerErr;
+          }
+        }
+        const reply =
+          decisionKind === 'openai-moderation'
+            ? decRes.flagged
+              ? 'Moderation OK (flagged)'
+              : 'Moderation OK (unflagged)'
+            : decisionKind === 'rerank'
+              ? decRes.label
+                ? `Rerank OK: ${decRes.label}`
+                : 'Rerank OK'
+              : decRes.label || decRes.rawLabel || 'Decision OK';
+        const latencyMs = Date.now() - start;
+        return {
+          ok: true,
+          profileId: pid,
+          providerId,
+          model,
+          reply,
+          replyPreview: reply.slice(0, 200),
+          latencyMs,
+          statusCode: 200,
+          error: null,
+          message: 'Decision endpoint verified',
+          testedAtMs: Date.now(),
+        };
+      }
+
       let reply = '';
       let ttftMs: number | undefined;
       let provider = buildTestProvider(apiKey, await cursorFetchFor(apiKey));
@@ -1911,7 +2606,7 @@ export class ModelRouter {
     this.db.setJsonScope('model_catalog_synced', existingLegacy);
 
     let profileCreated: ModelProfile | undefined;
-    if (input.enableProfile && modality === 'chat') {
+    if (input.enableProfile && (modality === 'chat' || modality === 'decision')) {
       this.db.mutateModelConfig((cfg) => {
         const exists = cfg.profiles.find((pr) => pr.providerId === providerId && pr.model === modelId);
         if (!exists) {
@@ -1976,7 +2671,9 @@ export class ModelRouter {
     const isGeminiNative =
       (oauthProviderId === 'google-gemini' || baseUrl.toLowerCase().includes('generativelanguage.googleapis.com')) &&
       !baseUrl.toLowerCase().includes('/openai');
-    let apiKey = opts.apiKey || provider?.apiKey;
+    let apiKey =
+      normalizeApiKeyInput(opts.apiKey) ??
+      (provider ? resolveActiveProviderCredentials(provider).apiKey : undefined);
     let chatgptAccountId: string | null = null;
     const syncedAtMs = Date.now();
 
@@ -2425,9 +3122,18 @@ export class ModelRouter {
             ? obj.input_modalities.filter((x): x is string => typeof x === 'string')
             : undefined;
           const efforts = extractProviderEfforts(obj);
+          const supportedGenerationMethods = Array.isArray(obj.supported_generation_methods)
+            ? obj.supported_generation_methods.filter((x): x is string => typeof x === 'string')
+            : Array.isArray(obj.supportedGenerationMethods)
+              ? obj.supportedGenerationMethods.filter((x): x is string => typeof x === 'string')
+              : undefined;
           const modality = classifyModelModality(id, {
             outputModalities,
             type: typeof obj.type === 'string' ? obj.type : undefined,
+            ...(supportedGenerationMethods && supportedGenerationMethods.length > 0
+              ? { supportedGenerationMethods }
+              : {}),
+            ...(maxOut !== undefined ? { maxOutputTokens: maxOut } : {}),
           });
           const costPerMillion = modality === 'chat' ? resolveModelPricing(id) : undefined;
           const refMaxOut = maxOut ?? resolveModelReference(id).maxOutputTokens;

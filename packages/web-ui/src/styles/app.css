@@ -69,6 +69,13 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+html.rok-transparent-shell,
+html.rok-transparent-shell body,
+html.rok-transparent-shell #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 * {
   box-sizing: border-box;
   border-color: var(--rok-border);
@@ -707,6 +714,18 @@ body,
   word-break: normal;
   overflow-wrap: break-word;
   max-width: 320px;
+}
+
+.rok-table-fullscreen {
+  margin: 0;
+  overflow: auto;
+}
+
+@media (min-width: 1024px) {
+  .rok-table-fullscreen .rok-table-wrap th,
+  .rok-table-fullscreen .rok-table-wrap td {
+    max-width: min(460px, 38vw);
+  }
 }
 
 .rok-table-wrap tr {

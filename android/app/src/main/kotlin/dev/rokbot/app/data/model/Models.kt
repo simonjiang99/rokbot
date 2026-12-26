@@ -173,7 +173,10 @@ data class AgentSummary(
     val voiceId: String? = null,
     val voiceSpeed: Float? = null,
     val voice: VoicePreference? = null,
-    val isMain: Boolean = false
+    val isMain: Boolean = false,
+    val ownerUserId: String? = null,
+    val ownerUsername: String? = null,
+    val ownerDisplayName: String? = null
 ) {
     val sortTimestamp: Long
         get() = lastMessageAt ?: maxOf(lastActivityAt, updatedAt, updatedAtMs, createdAt, createdAtMs)
@@ -595,6 +598,8 @@ data class HostSettings(
     val autoReviewInstructions: AutoReviewInstructions = AutoReviewInstructions(),
     val localToolPermission: String = "ask",
     @Serializable(with = LenientBooleanSerializer::class)
+    val highRiskCommandApprovalEnabled: Boolean = true,
+    @Serializable(with = LenientBooleanSerializer::class)
     val webauthnProxyEnabled: Boolean = true,
     val pinnedAgentIds: List<String> = emptyList(),
     val sidebarSections: List<SidebarSection> = emptyList(),
@@ -923,10 +928,13 @@ data class AutomationItem(
     val prompt: String = "",
     val lastRunAt: Long? = null,
     val nextRunAt: Long? = null,
+    @SerialName("nextRunAtMs")
+    val nextRunAtMs: Long? = null,
     val lastStatus: String? = null,
     val agentId: String? = null,
     val timeZone: String? = null,
     val triggerDescription: String? = null,
+    val eventTrigger: JsonObject? = null,
     val deliveryTarget: String? = null
 )
 
@@ -1756,10 +1764,36 @@ data class InstalledPluginRecord(
 )
 
 @Serializable
+data class PluginRuntimeWorkbenchTab(
+    val id: String = "",
+    val pluginId: String = "",
+    val pluginName: PluginI18nText = PluginI18nText(),
+    val title: PluginI18nText = PluginI18nText(),
+    val icon: String? = null,
+    val renderMode: String = "iframe",
+    val entryUrl: String? = null,
+    val uiPath: String? = null,
+    val order: Int = 100
+)
+
+@Serializable
+data class PluginRuntimeDeepLink(
+    val pluginId: String = "",
+    val pluginName: PluginI18nText = PluginI18nText(),
+    val pathPrefix: String = "",
+    val openMode: String = "panel",
+    val workbenchTabId: String? = null,
+    val title: PluginI18nText? = null,
+    val icon: String? = null
+)
+
+@Serializable
 data class PluginRuntimeResponse(
     val ok: Boolean = true,
     val themeTokens: Map<String, String> = emptyMap(),
     val slots: Map<String, List<PluginRuntimeSlotItem>> = emptyMap(),
+    val workbenchTabs: List<PluginRuntimeWorkbenchTab> = emptyList(),
+    val deepLinks: List<PluginRuntimeDeepLink> = emptyList(),
     val slashCommands: List<PluginRuntimeSlashCommand> = emptyList(),
     val tools: List<PluginRuntimeTool> = emptyList(),
     val plugins: List<InstalledPluginRecord> = emptyList()

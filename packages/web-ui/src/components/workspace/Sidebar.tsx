@@ -42,6 +42,7 @@ import {
 import type { AgentSummary, SidebarSection } from '@rokbot/protocol';
 import { getDesktopBridge, isMacDesktopFrameless } from '@/transport/desktop-bridge';
 import { bi, normalizeInlineRichPreview, parseInlineRichSegments } from '@/lib/i18n';
+import { isAdminAccount } from '@/lib/permissions';
 import { focusInputElement, requestComposerFocus } from '@/lib/desktop-focus';
 import { resolveToolActivityLabel } from '@/components/chat/BotActivityRow';
 import {
@@ -283,6 +284,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
   const togglePin = useRosterStore((s) => s.togglePin);
   const loadAgents = useRosterStore((s) => s.loadAgents);
   const deleteAgents = useRosterStore((s) => s.deleteAgents);
+  const isAdmin = isAdminAccount(activeAccount);
 
   const openSettings = useUiStore((s) => s.openSettings);
   const setChangelogOpen = useUiStore((s) => s.setChangelogOpen);
@@ -438,8 +440,11 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
   const visibleAgents = useMemo(() => agents.filter((a) => !a.isHiddenFromSidebar), [agents]);
   const unreadBotCount = useMemo(
     () =>
-      agents.filter((a) => !a.isHiddenFromSidebar && (a.hasUnread || (a.unreadCount ?? 0) > 0))
-        .length,
+      agents.filter((a) => {
+        if (a.isHiddenFromSidebar) return false;
+        const g = classifyAgentGroup(a);
+        return g === 'unread' || g === 'pending';
+      }).length,
     [agents],
   );
   const [framelessMacState, setFramelessMacState] = useState<boolean>(() => isMacDesktopFrameless());
@@ -1101,8 +1106,10 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
         </div>
 
         <div className="flex-1 min-w-0">
-          <div className="text-[13.5px] font-normal truncate text-[#141416] dark:text-[#F3F4F6]">
-            {agent.name}
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-[13.5px] font-normal truncate text-[#141416] dark:text-[#F3F4F6]">
+              {agent.name}
+            </span>
           </div>
           <p className="text-[12px] text-[#5A5E66] dark:text-[#A4A8B2] truncate mt-0.5">
             {preview.prefix && (
@@ -2258,7 +2265,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
             className="w-8 h-8 rounded-[10px] flex items-center justify-center text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] hover:bg-[#1c1c1c0d] dark:hover:bg-white/10 transition cursor-pointer relative shrink-0"
           >
             <LayoutGrid className="w-4 h-4" />
-            {cuaStatus?.enabled && !cuaStatus.emergencyStopped && (
+            {isAdmin && cuaStatus?.enabled && !cuaStatus.emergencyStopped && (
               <span
                 title="CUA Ready"
                 className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[var(--rok-success)]"

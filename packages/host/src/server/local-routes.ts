@@ -17,6 +17,10 @@ import {
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { ADMIN_COOKIE_NAME, type AuthContext, type AuthService } from '../auth/service.js';
 import type { BoxManager } from '../box/client.js';
+import { HOST_LOCAL_COMPUTER_ID } from '../box/host-cua-driver.js';
+import { detectHostGuiCapabilities } from '../box/host-os-drivers.js';
+import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
+import type { ComposioGatewayManager } from '../connectors/composio.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
@@ -28,13 +32,48 @@ import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
 import { isUserVoiceHabitCandidate, type AgentKernel } from '../kernel/kernel.js';
 import { sanitizeOAuthErrorMessage, type ModelOAuthManager } from '../kernel/oauth-providers.js';
+import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { ModelRouter } from '../kernel/router.js';
 import { isValidCron, type AutomationScheduler } from '../kernel/scheduler.js';
-import { normalizeAvatarStyle, type AgentRecord, type HostDatabase } from '../storage/db.js';
+import { normalizeAvatarStyle, resolveLocalToolPermission, type AgentRecord, type HostDatabase } from '../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../storage/usage.js';
 import { badRequest, conflict, forbidden, HttpError, notFound, parseCookies, readBody, readJson, sendJson } from '../util/http.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
+import { RateLimiter } from '../util/rate-limit.js';
+const migrateUploadLimiter = new RateLimiter();
+const mediaQuotaLimiter = new RateLimiter();
+
+function startOfUtcDayMs(nowMs = Date.now()): number {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+function enforceMemberMediaQuota(
+  db: HostDatabase,
+  auth: AuthContext,
+  group: 'search' | 'suggestions' | 'voice' | 'avatar',
+  opts?: { checkDailySpend?: boolean },
+): void {
+  if (auth.user.role === 'admin') return;
+  const quota = db.getUserQuota(auth.user.id);
+  if (!quota.enabled) {
+    throw forbidden('account quota disabled by admin');
+  }
+  const rpmLimit = quota.mediaRpmLimit != null && quota.mediaRpmLimit > 0 ? quota.mediaRpmLimit : 30;
+  const rate = mediaQuotaLimiter.check(`${auth.user.id}:${group}`, rpmLimit, 60_000);
+  if (!rate.ok) {
+    throw new HttpError(429, `rate limit exceeded for ${group} (${rpmLimit}/min)`, {
+      'Retry-After': String(rate.retryAfterSec),
+    });
+  }
+  if (opts?.checkDailySpend !== false && quota.dailySpendLimitUsd != null && quota.dailySpendLimitUsd > 0) {
+    const spent = db.getUserSpendAndTokens(auth.user.id, startOfUtcDayMs()).spendUsd;
+    if (spent >= quota.dailySpendLimitUsd) {
+      throw new HttpError(429, 'daily spend quota exceeded');
+    }
+  }
+}
 import { generateArtisticAvatarPng } from '../util/png.js';
 import type { HotReloadResult, HotReloadScope } from './app.js';
 import {
@@ -44,6 +83,61 @@ import {
   type AttachmentService,
 } from './attachments.js';
 import { compileCanvasTsx } from './canvas-compiler.js';
+
+const KNOWN_CONNECTOR_IDS = new Set([
+  'gmail',
+  'google-calendar',
+  'google-drive',
+  'slack',
+  'notion',
+  'github',
+  'gitlab',
+  'linear',
+  'jira',
+  'figma',
+  'stripe',
+  'discord',
+  'airtable',
+  'asana',
+  'trello',
+  'hubspot',
+  'salesforce',
+  'shopify',
+  'zendesk',
+  'dropbox',
+  'x',
+  'telegram',
+  'feishu',
+  'dingtalk',
+]);
+
+export function detectCanvasRequiredConnectors(
+  sourceTsx?: string | null,
+  html?: string | null,
+): string[] {
+  const combined = `${sourceTsx ?? ''}\n${html ?? ''}`;
+  if (!combined.trim()) return [];
+  const found = new Set<string>();
+  const addId = (raw: string) => {
+    const clean = raw.trim().toLowerCase().replace(/^['"]|['"]$/g, '');
+    if (KNOWN_CONNECTOR_IDS.has(clean)) found.add(clean);
+  };
+  for (const m of combined.matchAll(/data-(?:rokbot-)?connector=["']([a-z0-9_-]+)["']/gi)) {
+    if (m[1]) addId(m[1]);
+  }
+  for (const m of combined.matchAll(/requiredConnectors\s*[:=]\s*\[([^\]]+)\]/gi)) {
+    if (m[1]) {
+      for (const item of m[1].split(',')) addId(item);
+    }
+  }
+  for (const m of combined.matchAll(/useConnector\(\s*["']([a-z0-9_-]+)["']/gi)) {
+    if (m[1]) addId(m[1]);
+  }
+  for (const m of combined.matchAll(/\/local\/connectors\/([a-z0-9_-]+)/gi)) {
+    if (m[1]) addId(m[1]);
+  }
+  return Array.from(found);
+}
 import { generateMediaImage, getVoiceOptions, transcribeAudio } from './external-services.js';
 import { handleFederationLocalRoutes } from './federation.js';
 import type { LinkPreviewService } from './link-preview.js';
@@ -81,6 +175,7 @@ export interface LocalDeps {
   localExec?: LocalExecBridge;
   agyRuntime?: AgyRuntimeContext;
   oauth?: OAuthPkceManager;
+  composio?: ComposioGatewayManager;
   modelOAuth?: ModelOAuthManager;
   linkPreview: LinkPreviewService;
   updates?: HostUpdatesService;
@@ -367,20 +462,47 @@ function mapCanonicalProactiveMode(raw: unknown): 'inherit' | 'off' | 'task_only
   return 'inherit';
 }
 
-function readProactiveBotRow(db: HostDatabase, agentId: string) {
-  const row = db.db.prepare('SELECT * FROM proactive_configs WHERE agent_id = ?').get(agentId) as
-    | Record<string, unknown>
-    | undefined;
+function readProactiveBotRow(
+  db: HostDatabase,
+  agentId: string,
+  opts?: {
+    row?: Record<string, unknown> | null;
+    agent?: AgentRecord | null;
+    includeDegradation?: boolean;
+    history?: Array<{ agentId?: string; decision?: string; atMs?: number }>;
+  },
+) {
+  const row =
+    opts && 'row' in opts
+      ? opts.row ?? undefined
+      : (db.db.prepare('SELECT * FROM proactive_configs WHERE agent_id = ?').get(agentId) as
+          | Record<string, unknown>
+          | undefined);
   if (!row) return null;
   const mode = mapCanonicalProactiveMode(row.mode);
   const qhMode =
     row.quiet_hours_mode === 'custom' || row.quiet_hours_mode === 'off' ? row.quiet_hours_mode : 'inherit';
-  const ag = db.getAgentRecord(agentId);
   const cooldownMinutes = Number(row.cooldown_minutes ?? 60);
-  const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
-  const degradation = ag
-    ? new ProactiveEngine(db).getBotDegradationState(agentId, ag.ownerUserId, cooldownMinutes, 1, Date.now(), hasOpenTasks)
-    : undefined;
+  let degradation: ReturnType<ProactiveEngine['getBotDegradationState']> | undefined;
+  if (opts?.includeDegradation !== false) {
+    const ag = opts && 'agent' in opts ? opts.agent ?? null : db.getAgentRecord(agentId);
+    if (ag) {
+      const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
+      degradation = new ProactiveEngine(db).getBotDegradationState(
+        agentId,
+        ag.ownerUserId,
+        cooldownMinutes,
+        1,
+        Date.now(),
+        hasOpenTasks,
+        {
+          ...(opts?.history ? { history: opts.history } : {}),
+          agentCreatedAtMs: ag.createdAtMs,
+          configUpdatedAtMs: Number(row.updated_at_ms ?? 0),
+        },
+      );
+    }
+  }
   return {
     agentId,
     enabled: Boolean(row.enabled),
@@ -579,12 +701,14 @@ export async function handleLocalRoute(
 
   /* ---------------------------- 1b. Search & Link Preview ---------------------------- */
   if (pathname === '/local/search' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'search', { checkDailySpend: false });
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     sendJson(res, 200, deps.rpc.runSearchMessages(body, 'searchMessages', auth, false));
     return true;
   }
 
   if (pathname === '/local/search' && method === 'GET') {
+    enforceMemberMediaQuota(deps.db, auth, 'search', { checkDailySpend: false });
     const q = url.searchParams.get('q') ?? url.searchParams.get('query') ?? '';
     const agentId = url.searchParams.get('agentId') ?? undefined;
     const limitParam = url.searchParams.get('limit');
@@ -628,6 +752,8 @@ export async function handleLocalRoute(
   /* ---------------------------- 2-6. Model ---------------------------- */
   if (pathname === '/local/model/summary' && method === 'GET') {
     const canEditDefaultRoute = auth.user.role === 'admin' || auth.hasAdminStepUp;
+    const isAdminViewer = auth.user.role === 'admin' || auth.hasAdminStepUp;
+    const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
     const pub = deps.router.getPublicResponse(canEditDefaultRoute);
     const cfg = pub.config;
     const provMap = new Map(cfg.providers.map((p) => [p.id, p]));
@@ -655,19 +781,27 @@ export async function handleLocalRoute(
         providerName: prov?.name ?? pr.providerId,
         model: pr.model,
         authType: prov?.authType ?? ('api-key' as const),
-        ...(prov?.accountLabel ? { accountLabel: prov.accountLabel } : {}),
-        ...(oauthStatus ? { oauthStatus } : {}),
-        ...(typeof prov?.oauthExpiresAtMs === 'number' ? { oauthExpiresAtMs: prov.oauthExpiresAtMs } : {}),
+        ...(isAdminViewer && prov?.accountLabel ? { accountLabel: prov.accountLabel } : {}),
+        ...(isAdminViewer && oauthStatus ? { oauthStatus } : {}),
+        ...(isAdminViewer && typeof prov?.oauthExpiresAtMs === 'number'
+          ? { oauthExpiresAtMs: prov.oauthExpiresAtMs }
+          : {}),
         ...(pr.efforts ? { efforts: pr.efforts } : { efforts: ['default', 'low', 'medium', 'high'] as EffortLevel[] }),
         ...(pr.contextWindowTokens !== undefined ? { contextWindowTokens: pr.contextWindowTokens } : {}),
         ...(pr.summaryThresholdTokens !== undefined ? { summaryThresholdTokens: pr.summaryThresholdTokens } : {}),
       };
     });
+    const scopedBotRoutes: Record<string, ModelRoute> = {};
+    for (const [aid, route] of Object.entries(cfg.botRoutes ?? {})) {
+      if (ownedAgentIds.has(aid) && route) {
+        scopedBotRoutes[aid] = route;
+      }
+    }
     sendJson(res, 200, {
       ok: true,
       revision: pub.reload.revision,
       defaultRoute: cfg.defaultRoute,
-      botRoutes: cfg.botRoutes ?? {},
+      botRoutes: scopedBotRoutes,
       profiles,
       canEditDefaultRoute,
     });
@@ -888,6 +1022,7 @@ export async function handleLocalRoute(
 
   /* ------------------------- 10-21. Suggestions ------------------------- */
   if (pathname === '/local/suggestions' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'suggestions');
     const body = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? '');
     const agentRec = agentId ? deps.auth.assertAgentAccess(auth, agentId) : null;
@@ -939,9 +1074,10 @@ export async function handleLocalRoute(
                 },
                 'suggestions',
               )) {
-                if (event.type === 'text') raw += event.delta;
+                if (event.type === 'discard-prefix-as-reasoning') raw = '';
+                else if (event.type === 'text') raw += event.delta;
               }
-              const m = /\[[\s\S]*\]/.exec(raw);
+              const m = /\[[\s\S]*\]/.exec(stripThinkTagBlocks(raw));
               if (m) {
                 const arr = JSON.parse(m[0]) as unknown[];
                 const cleaned = arr.map((x) => sanitizeUserVoiceText(String(x ?? ''))).filter(Boolean).slice(0, 3);
@@ -1000,9 +1136,10 @@ export async function handleLocalRoute(
               },
               'suggestions',
             )) {
-              if (event.type === 'text') raw += event.delta;
+              if (event.type === 'discard-prefix-as-reasoning') raw = '';
+              else if (event.type === 'text') raw += event.delta;
             }
-            const m = /\[[\s\S]*\]/.exec(raw);
+            const m = /\[[\s\S]*\]/.exec(stripThinkTagBlocks(raw));
             if (m) {
               const arr = JSON.parse(m[0]) as unknown[];
               aiSuggestions = arr.map((x) => sanitizeUserVoiceText(String(x ?? ''))).filter(Boolean).slice(0, 3);
@@ -1049,6 +1186,7 @@ export async function handleLocalRoute(
   }
 
   if (pathname === '/local/suggestions/complete' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'suggestions');
     const ac = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) ac.abort();
@@ -1123,9 +1261,10 @@ export async function handleLocalRoute(
             },
             'suggestions',
           )) {
-            if (event.type === 'text') raw += event.delta;
+            if (event.type === 'discard-prefix-as-reasoning') raw = '';
+            else if (event.type === 'text') raw += event.delta;
           }
-          const suffix = raw.replace(/[\r\n]+/g, ' ').slice(0, 80);
+          const suffix = stripThinkTagBlocks(raw).replace(/[\r\n]+/g, ' ').slice(0, 80);
           if (suffix.trim() && isUserVoiceHabitCandidate(text.trim() + suffix)) {
             completion = suffix;
             source = 'model';
@@ -1651,16 +1790,20 @@ export async function handleLocalRoute(
     const id = String(r.id);
     const publicToken = r.public_token ? String(r.public_token) : null;
     const visibility = String(r.visibility);
+    const srcTsx = typeof r.source_tsx === 'string' ? r.source_tsx : null;
+    const htmlStr = typeof r.html === 'string' ? r.html : '';
+    const requiredConnectors = detectCanvasRequiredConnectors(srcTsx, htmlStr);
     return {
       id,
       agentId: String(r.agent_id),
       title: String(r.title),
-      html: String(r.html),
+      html: htmlStr,
       visibility,
       publicToken,
       version: Number(r.version ?? 1),
       publishedAtMs: r.published_at_ms !== null && r.published_at_ms !== undefined ? Number(r.published_at_ms) : null,
-      hasSourceTsx: Boolean(r.source_tsx),
+      hasSourceTsx: Boolean(srcTsx),
+      requiredConnectors,
       appUrl: `${origin}/canvas/app/${encodeURIComponent(id)}`,
       publicUrl: visibility === 'public' && publicToken ? `${origin}/canvas/${publicToken}` : null,
       createdAtMs: Number(r.created_at_ms),
@@ -1731,6 +1874,72 @@ export async function handleLocalRoute(
     );
     sendJson(res, 201, { ok: true, canvas: mapCanvasRow(created) });
     return true;
+  }
+
+  const canvasAnnMatch = /^\/local\/canvases\/([^/]+)\/annotations(?:\/([^/]+))?$/.exec(pathname);
+  if (canvasAnnMatch) {
+    const canvasId = decodeURIComponent(canvasAnnMatch[1]!);
+    const annId = canvasAnnMatch[2] ? decodeURIComponent(canvasAnnMatch[2]) : '';
+    const row = deps.db.db.prepare('SELECT * FROM canvases WHERE id = ?').get(canvasId) as Record<string, unknown> | undefined;
+    if (!row) throw notFound('canvas not found');
+    const targetAgentId = String(row.agent_id);
+    deps.auth.assertAgentAccess(auth, targetAgentId);
+
+    if (!annId && method === 'GET') {
+      sendJson(res, 200, { ok: true, annotations: deps.db.listCanvasAnnotations(canvasId) });
+      return true;
+    }
+    if (!annId && method === 'POST') {
+      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      const xPct = Number(body.xPct);
+      const yPct = Number(body.yPct);
+      if (!Number.isFinite(xPct) || xPct < 0 || xPct > 100 || !Number.isFinite(yPct) || yPct < 0 || yPct > 100) {
+        throw badRequest('xPct and yPct must be numbers between 0 and 100');
+      }
+      const comment = typeof body.comment === 'string' ? body.comment.trim() : '';
+      if (!comment || comment.length > 2000) {
+        throw badRequest('comment must be 1 to 2000 characters');
+      }
+      const selector = typeof body.selector === 'string' ? body.selector.trim().slice(0, 240) : '';
+      const annotation = deps.db.createCanvasAnnotation({
+        canvasId,
+        userId: auth.user.id,
+        xPct,
+        yPct,
+        selector,
+        comment,
+      });
+      const sendToBot = body.sendToBot === true;
+      if (sendToBot) {
+        const title = String(row.title ?? 'Canvas');
+        const locPart = selector ? `selector "${selector}"` : `position (${xPct.toFixed(1)}%, ${yPct.toFixed(1)}%)`;
+        const prompt = `[Canvas Feedback] Canvas "${title}" (${canvasId}) at ${locPart}:\n${comment}\n\nPlease update the canvas accordingly.`;
+        deps.kernel.sendPrompt({
+          agentId: targetAgentId,
+          userId: auth.user.id,
+          clientNonce: uuid(),
+          prompt,
+          recordHabit: false,
+        });
+      }
+      sendJson(res, 201, { ok: true, annotation, sentToBot: sendToBot });
+      return true;
+    }
+    if (annId && (method === 'PATCH' || method === 'PUT')) {
+      const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      const status = body.status === 'resolved' ? 'resolved' : body.status === 'open' ? 'open' : null;
+      if (!status) throw badRequest('status must be open or resolved');
+      const updated = deps.db.updateCanvasAnnotationStatus(canvasId, annId, status);
+      if (!updated) throw notFound('annotation not found');
+      sendJson(res, 200, { ok: true, annotation: updated });
+      return true;
+    }
+    if (annId && method === 'DELETE') {
+      const deleted = deps.db.deleteCanvasAnnotation(canvasId, annId);
+      if (!deleted) throw notFound('annotation not found');
+      sendJson(res, 200, { ok: true, id: annId });
+      return true;
+    }
   }
 
   const canvasMatch = /^\/local\/canvases\/([^/]+)(\/visibility|\/link)?$/.exec(pathname);
@@ -1961,8 +2170,8 @@ export async function handleLocalRoute(
       throw new HttpError(401, 'currentPassword is incorrect');
     }
     passwordFailureTracker.delete(rlKey);
-    if (newPassword.length < 4 || newPassword.length > 128) {
-      throw badRequest('newPassword must be 4..128 characters');
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      throw badRequest('newPassword must be 8..128 characters');
     }
     deps.db.updateUserPassword(auth.user.id, hashPassword(newPassword));
 
@@ -2103,6 +2312,80 @@ export async function handleLocalRoute(
   }
 
   /* ------------------------- 50. Computers & Desktop CUA Relay ------------------------- */
+  if ((pathname === '/local/computers/cua/settings' || pathname === '/local/computers/cua/toggle') && (method === 'PATCH' || method === 'POST' || method === 'PUT')) {
+    if (auth.user.role !== 'admin') {
+      throw forbidden('admin permission required');
+    }
+    const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+    const enabled = body.enabled !== false;
+    deps.cuaRelay.setComputerControlEnabled(enabled);
+    sendJson(res, 200, { ok: true, enabled });
+    return true;
+  }
+
+  const cuaStopMatch = /^\/local\/computers\/([^/]+)\/cua\/stop$/.exec(pathname);
+  if (cuaStopMatch && method === 'POST') {
+    const compId = decodeURIComponent(cuaStopMatch[1]!);
+    if (compId === HOST_LOCAL_COMPUTER_ID && auth.user.role !== 'admin') {
+      throw forbidden('access denied to computer');
+    }
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
+    const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    const out = deps.cuaRelay.emergencyStopComputer(
+      compId,
+      typeof body.reason === 'string' ? body.reason : undefined,
+    );
+    sendJson(res, 200, out);
+    return true;
+  }
+
+  const cuaResetStopMatch = /^\/local\/computers\/([^/]+)\/cua\/reset-stop$/.exec(pathname);
+  if (cuaResetStopMatch && method === 'POST') {
+    const compId = decodeURIComponent(cuaResetStopMatch[1]!);
+    if (compId === HOST_LOCAL_COMPUTER_ID && auth.user.role !== 'admin') {
+      throw forbidden('access denied to computer');
+    }
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
+    sendJson(res, 200, deps.cuaRelay.resetEmergencyStopComputer(compId));
+    return true;
+  }
+
+  const localCompItemMatch = /^\/local\/computers\/([^/]+)$/.exec(pathname);
+  if (localCompItemMatch && (method === 'PATCH' || method === 'PUT')) {
+    const compId = decodeURIComponent(localCompItemMatch[1]!);
+    if (compId === HOST_LOCAL_COMPUTER_ID) {
+      if (auth.user.role !== 'admin') throw forbidden('access denied to computer');
+      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      if (typeof body.cuaEnabled === 'boolean') {
+        deps.cuaRelay.setComputerControlEnabled(body.cuaEnabled);
+      }
+      sendJson(res, 200, { ok: true, computer: deps.cuaRelay.getComputer(compId) });
+      return true;
+    }
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
+    const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+    const nextLabel = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : comp.label;
+    const nextCuaEnabled = typeof body.cuaEnabled === 'boolean' ? (body.cuaEnabled ? 1 : 0) : comp.cuaEnabled ? 1 : 0;
+    const nextCuaReady = nextCuaEnabled ? (comp.connected ? 1 : 0) : 0;
+    deps.db.db
+      .prepare('UPDATE registered_computers SET label = ?, cua_enabled = ?, cua_ready = ? WHERE id = ?')
+      .run(nextLabel, nextCuaEnabled, nextCuaReady, compId);
+    sendJson(res, 200, { ok: true, computer: deps.cuaRelay.getComputer(compId) });
+    return true;
+  }
+
   if (pathname === '/local/computers/register' && method === 'POST') {
     const body = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
     const computer = deps.cuaRelay.registerComputer(
@@ -2161,6 +2444,9 @@ export async function handleLocalRoute(
   const cuaExecMatch = /^\/local\/computers\/([^/]+)\/cua$/.exec(pathname);
   if (cuaExecMatch && method === 'POST') {
     const compId = decodeURIComponent(cuaExecMatch[1]!);
+    if (compId === HOST_LOCAL_COMPUTER_ID && auth.user.role !== 'admin') {
+      throw forbidden('access denied to computer');
+    }
     const comp = deps.cuaRelay.getComputer(compId);
     if (!comp) throw notFound(`computer not found: ${compId}`);
     if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
@@ -2169,51 +2455,94 @@ export async function handleLocalRoute(
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const action = String(body.action ?? body.command ?? 'screenshot');
     const timeoutMs = typeof body.timeoutMs === 'number' ? body.timeoutMs : 15_000;
-    const result = await deps.cuaRelay.dispatchCommand(compId, action, body, timeoutMs);
+    const result = await deps.cuaRelay.dispatchCommand(compId, action, body, timeoutMs, {
+      userId: auth.user.id,
+      role: auth.user.role,
+    });
     sendJson(res, 200, result);
     return true;
   }
 
   if (pathname === '/local/computers' && method === 'GET') {
     const endpoint = deps.boxManager.getDefaultEndpoint();
+    const isHostMode = deps.boxManager.getMode() === 'host';
     const settings = deps.db.getHostSettings(auth.user.id);
     const registered = deps.cuaRelay.listComputers(auth.user.id, auth.user.role);
 
-    let boxConnected = !endpoint;
-    let boxCuaReady = false;
-    let boxPlatform: string = process.platform;
-    if (endpoint) {
-      try {
-        const boxClient = deps.boxManager.getClientForAgent('main');
-        const h = boxClient ? await boxClient.health(Boolean(endpoint.token), 1500) : null;
-        boxConnected = Boolean(h?.ready);
-        const services = h?.services as { window?: { available?: boolean } } | undefined;
-        boxCuaReady = Boolean(services?.window?.available ?? h?.ready);
-        if (typeof h?.os === 'string') {
-          boxPlatform = typeof h.arch === 'string' ? `${h.os}/${h.arch}` : h.os;
+    const extraComputers: Record<string, unknown>[] = [];
+    if (isHostMode) {
+      if (auth.user.role === 'admin') {
+        const hostComp = deps.cuaRelay.getHostComputer();
+        if (hostComp) {
+          extraComputers.push({
+            ...hostComp,
+            updatedAtMs: Date.now(),
+            localToolPermission: resolveLocalToolPermission(settings, HOST_LOCAL_COMPUTER_ID),
+          });
+        } else {
+          const hostCap = detectHostGuiCapabilities(deps.boxManager.getConfig().hostGuiEnabled);
+          extraComputers.push({
+            id: HOST_LOCAL_COMPUTER_ID,
+            label: `${os.hostname()} (Host)`,
+            hostname: os.hostname(),
+            connected: true,
+            online: true,
+            platform: `${process.platform}/${process.arch}`,
+            cuaEnabled: hostCap.available,
+            cuaReady: hostCap.available,
+            updatedAtMs: Date.now(),
+            capabilities: hostCap.available
+              ? ['cua', 'cua-v2', 'screen', 'input', 'accessibility', 'gui', 'exec', 'files']
+              : ['exec', 'files'],
+            tools: CUA_DRIVER_TOOLS,
+            localToolPermission: resolveLocalToolPermission(settings, HOST_LOCAL_COMPUTER_ID),
+          });
         }
-      } catch {
-        boxConnected = false;
-        boxCuaReady = false;
       }
+    } else {
+      let boxConnected = !endpoint;
+      let boxCuaReady = false;
+      let boxPlatform: string = process.platform;
+      if (endpoint) {
+        try {
+          const boxClient = deps.boxManager.getClientForAgent('main');
+          const h = boxClient ? await boxClient.health(Boolean(endpoint.token), 1500) : null;
+          boxConnected = Boolean(h?.ready);
+          const services = h?.services as { window?: { available?: boolean } } | undefined;
+          boxCuaReady = Boolean(services?.window?.available ?? h?.ready);
+          if (typeof h?.os === 'string') {
+            boxPlatform = typeof h.arch === 'string' ? `${h.os}/${h.arch}` : h.os;
+          }
+        } catch {
+          boxConnected = false;
+          boxCuaReady = false;
+        }
+      }
+      extraComputers.push({
+        id: endpoint ? 'boxd-primary' : 'local-virtual',
+        label: endpoint ? 'BoxD Execution Computer' : 'Local Host Computer',
+        connected: boxConnected,
+        platform: boxPlatform,
+        cuaEnabled: Boolean(endpoint),
+        cuaReady: boxCuaReady,
+        updatedAtMs: Date.now(),
+        capabilities: endpoint ? ['gui', 'exec', 'files', 'vnc'] : ['gui', 'exec'],
+        localToolPermission: settings.localToolPermission ?? 'ask',
+      });
     }
 
+    const computerControlEnabled = deps.cuaRelay.isComputerControlEnabled();
     sendJson(res, 200, {
       available: true,
-      cuaPluginEnabled: deps.cuaRelay.isCuaPluginEnabled(),
+      computerControlEnabled,
+      cuaPluginEnabled: computerControlEnabled,
+      hostLocalAvailable: auth.user.role === 'admin' ? deps.cuaRelay.isHostCuaAvailable() : false,
       computers: [
-        ...registered,
-        {
-          id: endpoint ? 'boxd-primary' : 'local-virtual',
-          label: endpoint ? 'BoxD Execution Computer' : 'Local Host Computer',
-          connected: boxConnected,
-          platform: boxPlatform,
-          cuaEnabled: Boolean(endpoint),
-          cuaReady: boxCuaReady,
-          updatedAtMs: Date.now(),
-          capabilities: endpoint ? ['gui', 'exec', 'files', 'vnc'] : ['gui', 'exec'],
-          localToolPermission: settings.localToolPermission ?? 'ask',
-        },
+        ...registered.map((c) => ({
+          ...c,
+          localToolPermission: resolveLocalToolPermission(settings, c.id),
+        })),
+        ...extraComputers,
       ],
     });
     return true;
@@ -2267,7 +2596,16 @@ export async function handleLocalRoute(
 
   if (pathname === '/local/device/push/test' && method === 'POST') {
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    const agentId = typeof body.agentId === 'string' ? body.agentId : 'main';
+    const rawAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : '';
+    let agentId = rawAgentId;
+    if (agentId) {
+      deps.auth.assertAgentAccess(auth, agentId);
+    } else {
+      const owned = deps.db.db
+        .prepare('SELECT id FROM agents WHERE owner_user_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+        .get(auth.user.id) as { id?: string } | undefined;
+      agentId = owned?.id ?? '';
+    }
     const bypassForeground = body.bypassForeground !== false;
     const fg = deps.bus.hasForegroundClient(auth.user.id);
     const suppressed = fg && !bypassForeground;
@@ -2502,6 +2840,7 @@ export async function handleLocalRoute(
   }
 
   if (pathname === '/local/voice/session' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? '');
     deps.auth.assertAgentAccess(auth, agentId);
@@ -2541,6 +2880,7 @@ export async function handleLocalRoute(
   }
 
   if (pathname === '/local/voice/replay' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? '');
     deps.auth.assertAgentAccess(auth, agentId);
@@ -2559,6 +2899,7 @@ export async function handleLocalRoute(
 
   /* ------------------------- 65. Avatar Generate ------------------------- */
   if (pathname === '/local/avatar/generate' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'avatar');
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const prompt = String(body.prompt ?? '').trim();
     if (!prompt) {
@@ -2729,11 +3070,39 @@ export async function handleLocalRoute(
     }
 
     const agents = deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
+    const cfgRows = deps.db.db
+      .prepare(
+        `SELECT p.* FROM proactive_configs p
+         INNER JOIN agents a ON a.id = p.agent_id
+         WHERE a.owner_user_id = ?`,
+      )
+      .all(auth.user.id) as Record<string, unknown>[];
+    const cfgByAgent = new Map<string, Record<string, unknown>>();
+    for (const r of cfgRows) cfgByAgent.set(String(r.agent_id), r);
+
     const history = deps.db.getJsonScope<Record<string, unknown>[]>(`proactive_history:${auth.user.id}`, []);
+    const sentByAgent = new Map<string, number[]>();
+    for (const h of history) {
+      if (h.decision !== 'sent') continue;
+      const aid = typeof h.agentId === 'string' ? h.agentId : '';
+      if (!aid) continue;
+      let list = sentByAgent.get(aid);
+      if (!list) {
+        list = [];
+        sentByAgent.set(aid, list);
+      }
+      list.push(Number(h.atMs ?? 0));
+    }
+
+    const proactiveEngine = new ProactiveEngine(deps.db);
     const startOfTodayMs = new Date().setHours(0, 0, 0, 0);
     const botsMap: Record<string, Record<string, unknown>> = {};
     const botsList = agents.map((ag) => {
-      const botCfg = readProactiveBotRow(deps.db, ag.id);
+      const botCfg = readProactiveBotRow(deps.db, ag.id, {
+        row: cfgByAgent.get(ag.id) ?? null,
+        agent: ag,
+        includeDegradation: false,
+      });
       if (botCfg) {
         botsMap[ag.id] = {
           enabled: botCfg.enabled,
@@ -2767,19 +3136,15 @@ export async function handleLocalRoute(
           : defaults.quietHours.end;
       const inQuietHours = qhEnabled ? isWithinQuietHours(qhStart, qhEnd) : false;
 
-      const todaySent = history.filter(
-        (h) => h.agentId === ag.id && h.decision === 'sent' && Number(h.atMs ?? 0) >= startOfTodayMs,
-      );
-      const dailySentCount = todaySent.length;
-      // Count recent consecutive proactive sends after the user's last message
-      const tail = deps.db.getTranscriptTail(ag.id, undefined, 20).entries;
-      const lastUserAtMs =
-        tail
-          .filter((e) => e.kind === 'message' && (e as { role?: string }).role === 'user')
-          .reduce((m, e) => Math.max(m, e.timestampMs ?? 0), 0);
-      const unansweredCount = history.filter(
-        (h) => h.agentId === ag.id && h.decision === 'sent' && Number(h.atMs ?? 0) > lastUserAtMs,
-      ).length;
+      const sentTimes = sentByAgent.get(ag.id);
+      const dailySentCount = sentTimes ? sentTimes.filter((t) => t >= startOfTodayMs).length : 0;
+      const unansweredCount =
+        sentTimes && sentTimes.length > 0
+          ? (() => {
+              const lastUserAtMs = proactiveEngine.getLastUserInteractionAtMs(ag.id);
+              return sentTimes.filter((t) => t > lastUserAtMs).length;
+            })()
+          : 0;
       const backedOff = unansweredCount >= defaults.backoffAfterUnanswered;
 
       return {
@@ -2824,7 +3189,7 @@ export async function handleLocalRoute(
     const agentId = decodeURIComponent(proMatch[1]!);
     const rec = deps.auth.assertAgentAccess(auth, agentId);
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    const botCfg = readProactiveBotRow(deps.db, agentId);
+    const botCfg = readProactiveBotRow(deps.db, agentId, { includeDegradation: false });
     const persona = inferPersonaArchetype(rec, botCfg?.styleOverride !== 'auto' ? botCfg?.styleOverride : undefined);
     const resolvedHint =
       (typeof body.promptHint === 'string' && body.promptHint.trim()) ||
@@ -3019,6 +3384,13 @@ export async function handleLocalRoute(
   const computerUpdatePendingMatch = /^\/local\/updates\/computers\/([^/]+)\/pending$/.exec(pathname);
   if (computerUpdatePendingMatch && method === 'GET') {
     const compId = decodeURIComponent(computerUpdatePendingMatch[1]!);
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (!comp.userId || comp.userId !== auth.user.id) {
+      if (auth.user.role !== 'admin' || (comp.userId && comp.userId !== auth.user.id)) {
+        throw forbidden('access denied to computer');
+      }
+    }
     const command = deps.cuaRelay.getPendingComputerUpdateCommand(compId, { markDispatched: true });
     sendJson(res, 200, { ok: true, command });
     return true;
@@ -3027,6 +3399,13 @@ export async function handleLocalRoute(
   const computerUpdateStatusMatch = /^\/local\/updates\/computers\/([^/]+)\/status$/.exec(pathname);
   if (computerUpdateStatusMatch && method === 'POST') {
     const compId = decodeURIComponent(computerUpdateStatusMatch[1]!);
+    const existingComp = deps.cuaRelay.getComputer(compId);
+    if (!existingComp) throw notFound(`computer not found: ${compId}`);
+    if (!existingComp.userId || existingComp.userId !== auth.user.id) {
+      if (auth.user.role !== 'admin' || (existingComp.userId && existingComp.userId !== auth.user.id)) {
+        throw forbidden('access denied to computer');
+      }
+    }
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
     const computer = deps.cuaRelay.recordComputerUpdateStatus(compId, {
       state: typeof body.state === 'string' ? body.state : undefined,
@@ -3036,14 +3415,18 @@ export async function handleLocalRoute(
       error: body.error === null ? null : typeof body.error === 'string' ? body.error : undefined,
       commandId: typeof body.commandId === 'string' ? body.commandId : undefined,
     });
-    deps.bus.publish('desktop-update-status', {
-      computerId: compId,
-      state: computer.updateState,
-      progress: computer.updateProgress,
-      appVersion: computer.appVersion,
-      latestVersion: computer.latestVersion,
-      error: computer.updateError,
-    });
+    deps.bus.publish(
+      'desktop-update-status',
+      {
+        computerId: compId,
+        state: computer.updateState,
+        progress: computer.updateProgress,
+        appVersion: computer.appVersion,
+        latestVersion: computer.latestVersion,
+        error: computer.updateError,
+      },
+      existingComp.userId ? { ownerUserId: String(existingComp.userId) } : undefined,
+    );
     sendJson(res, 200, { ok: true, computer });
     return true;
   }
@@ -3062,7 +3445,7 @@ export async function handleLocalRoute(
   if (pathname === '/local/migrate/tokens' && method === 'POST') {
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const tokens = deps.db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${auth.user.id}`, []);
-    const id = `mig-${uuid().slice(0, 10)}`;
+    const id = `mig-${newToken()}`;
     const now = Date.now();
     const scope = typeof body.scope === 'string' ? body.scope : 'single';
     const prompt = `Export your ${scope} RokBot memory, skills, and routines to ${origin}/local/migrate/upload/${id}`;
@@ -3105,26 +3488,32 @@ export async function handleLocalRoute(
 
   const migUploadMatch = /^\/local\/migrate\/upload\/([^/]+)$/.exec(pathname);
   if (migUploadMatch && method === 'POST') {
+    const ip = req.socket?.remoteAddress || 'unknown';
+    migrateUploadLimiter.consumeOrThrow(`mig-up:${auth.user.id}:${ip}`, 10, 60_000, 'migration upload rate limit exceeded');
     const tokenId = decodeURIComponent(migUploadMatch[1]!);
     const tokens = deps.db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${auth.user.id}`, []);
     const tok = tokens.find((t) => t.id === tokenId);
+    if (!tok || tok.active === false || (typeof tok.expiresAt === 'number' && tok.expiresAt <= Date.now())) {
+      throw notFound('invalid or expired migration token');
+    }
+    const existingPackages = deps.db.getJsonScope<ParsedMigrationPackage[]>(`migrate_packages:${auth.user.id}`, []);
+    if (existingPackages.length >= 20) {
+      throw badRequest('maximum stored migration packages (20) reached; delete old packages first');
+    }
     const rawBuf = await readBody(req, 32 * 1024 * 1024);
     const pkg = parseMigrationPayload(
       rawBuf,
       String(req.headers['content-type'] ?? ''),
       tokenId,
-      String(tok?.scope ?? 'single'),
-      String(tok?.label ?? 'Uploaded Migration Package'),
+      String(tok.scope ?? 'single'),
+      String(tok.label ?? 'Uploaded Migration Package'),
     );
-    const packages = deps.db.getJsonScope<ParsedMigrationPackage[]>(`migrate_packages:${auth.user.id}`, []);
-    packages.unshift(pkg);
+    const packages = [pkg, ...existingPackages].slice(0, 20);
     deps.db.setJsonScope(`migrate_packages:${auth.user.id}`, packages);
-    if (tok) {
-      deps.db.setJsonScope(
-        `migrate_tokens:${auth.user.id}`,
-        tokens.map((t) => (t.id === tokenId ? { ...t, uploads: Number(t.uploads ?? 0) + 1 } : t)),
-      );
-    }
+    deps.db.setJsonScope(
+      `migrate_tokens:${auth.user.id}`,
+      tokens.map((t) => (t.id === tokenId ? { ...t, uploads: Number(t.uploads ?? 0) + 1 } : t)),
+    );
     sendJson(res, 201, { ok: true, package: pkg });
     return true;
   }
@@ -3260,6 +3649,98 @@ export async function handleLocalRoute(
   if (pathname === '/local/agents/read-all' && method === 'POST') {
     const resRpc = (await deps.rpc.dispatch('markAllAgentsRead', {}, auth, req)) as { ok: true; cleared: number };
     sendJson(res, 200, resRpc);
+    return true;
+  }
+
+  const sharedBrowserMatch = /^\/local\/agents\/([^/]+)\/box\/shared-browser\/(export|import)$/.exec(pathname);
+  if (sharedBrowserMatch && method === 'POST') {
+    const agentId = decodeURIComponent(sharedBrowserMatch[1]!);
+    const action = sharedBrowserMatch[2]!;
+    deps.auth.assertAgentAccess(auth, agentId);
+    const body = (await readJson(req, action === 'import' ? 6 * 1024 * 1024 : 64 * 1024)) as Record<string, unknown>;
+
+    const rawHosts = Array.isArray(body.allowedHosts) ? body.allowedHosts : [];
+    const cleanedHosts: string[] = [];
+    const seenHosts = new Set<string>();
+    for (const item of rawHosts) {
+      let host = String(item ?? '').trim().toLowerCase();
+      if (!host) continue;
+      if (host.includes('://')) {
+        try {
+          host = new URL(host).hostname.toLowerCase();
+        } catch {
+          throw badRequest(`invalid allowedHosts entry: ${String(item).slice(0, 80)}`);
+        }
+      }
+      host = host.replace(/^\.+/, '').replace(/\.+$/, '').replace(/:\d+$/, '');
+      if (
+        !host ||
+        host.includes('*') ||
+        !/^[a-z0-9.-]+$/.test(host) ||
+        !host.includes('.') ||
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+      ) {
+        throw badRequest(`invalid or disallowed host: ${String(item).slice(0, 80)}`);
+      }
+      if (!seenHosts.has(host)) {
+        seenHosts.add(host);
+        cleanedHosts.push(host);
+      }
+    }
+    if (cleanedHosts.length === 0 || cleanedHosts.length > 32) {
+      throw badRequest('allowedHosts must contain 1 to 32 valid public hostnames');
+    }
+
+    const boxClient = deps.boxManager.getClientForAgent(agentId, auth.user.id);
+    if (!boxClient) {
+      throw new HttpError(409, 'box is not available for this agent');
+    }
+
+    if (action === 'export') {
+      const execRes = await boxClient.exec({
+        cmd: ['/usr/local/bin/rokbot-shared-browser', 'export', '--hosts', cleanedHosts.join(',')],
+        timeoutMs: 25_000,
+      });
+      if (execRes.exitCode !== 0) {
+        throw new HttpError(502, (execRes.stderr || execRes.stdout || 'shared browser export failed').slice(0, 500));
+      }
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(execRes.stdout || '{}') as Record<string, unknown>;
+      } catch {
+        throw new HttpError(502, 'shared browser export returned invalid JSON');
+      }
+      sendJson(res, 200, { ok: true, ...parsed });
+      return true;
+    }
+
+    const cookies = Array.isArray(body.cookies) ? body.cookies : [];
+    const storage = Array.isArray(body.storage) ? body.storage : [];
+    if (cookies.length > 500) {
+      throw badRequest('too many cookies (max 500)');
+    }
+    if (storage.length > 300) {
+      throw badRequest('too many storage entries (max 300)');
+    }
+    const execRes = await boxClient.exec({
+      cmd: ['/usr/local/bin/rokbot-shared-browser', 'import'],
+      stdin: JSON.stringify({ allowedHosts: cleanedHosts, cookies, storage }),
+      timeoutMs: 30_000,
+    });
+    if (execRes.exitCode !== 0) {
+      throw new HttpError(502, (execRes.stderr || execRes.stdout || 'shared browser import failed').slice(0, 500));
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(execRes.stdout || '{}') as Record<string, unknown>;
+    } catch {
+      throw new HttpError(502, 'shared browser import returned invalid JSON');
+    }
+    sendJson(res, 200, { ok: true, ...parsed });
     return true;
   }
 
@@ -3549,7 +4030,7 @@ export async function handleLocalRoute(
 
     if (sub === '/proactive/test' && method === 'POST') {
       const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-      const botCfg = readProactiveBotRow(deps.db, agentId);
+      const botCfg = readProactiveBotRow(deps.db, agentId, { includeDegradation: false });
       const persona = inferPersonaArchetype(rec, botCfg?.styleOverride !== 'auto' ? botCfg?.styleOverride : undefined);
       const preview =
         (typeof body.promptHint === 'string' && body.promptHint.trim()) ||
@@ -3775,7 +4256,7 @@ export async function handleLocalRoute(
         deps.auth.assertAgentAccess(auth, agentId);
         sendJson(res, 200, { ok: true, automations: deps.scheduler.listForAgent(agentId) });
       } else {
-        sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.role === 'admin' ? undefined : auth.user.id) });
+        sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.id) });
       }
       return true;
     }
@@ -3850,6 +4331,19 @@ export async function handleLocalRoute(
       sendJson(res, 200, { ok: true, ...cred });
       return true;
     }
+    if (sub === '/webhook' && (method === 'PATCH' || method === 'PUT')) {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const updated = deps.scheduler.updateWebhookConfig(row.agent_id, autoId, {
+        ...(typeof body.targetUrl === 'string' ? { targetUrl: body.targetUrl } : {}),
+        ...(body.headers !== undefined && typeof body.headers === 'object' && body.headers !== null && !Array.isArray(body.headers)
+          ? { headers: body.headers as Record<string, string> }
+          : {}),
+        ...(body.rotateSecret === true ? { rotateSecret: true } : {}),
+      });
+      if (!updated) throw notFound(`webhook not found for automation: ${autoId}`);
+      sendJson(res, 200, { ok: true, ...updated });
+      return true;
+    }
     if (!sub && (method === 'PUT' || method === 'PATCH')) {
       const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
       const rawSchedule = body.schedule && typeof body.schedule === 'object' && !Array.isArray(body.schedule)
@@ -3902,7 +4396,10 @@ export async function handleLocalRoute(
     const sub = pathname.slice('/local/connectors'.length);
     const handled = await handleConnectorRoutes(req, res, url, sub, deps.connectors, deps.cuaRelay, {
       oauth: deps.oauth,
+      composio: deps.composio,
+      bus: deps.bus,
       userId: auth.user.id,
+      role: auth.user.role,
       origin,
     });
     if (handled) return true;

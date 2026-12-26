@@ -66,6 +66,7 @@ import type { PluginTriggerEngine } from './triggers.js';
 import {
   PLUGIN_CATEGORIES,
   PLUGIN_SLOTS,
+  normalizePluginDeepLinkPrefix,
   sanitizePanelHtml,
   validatePluginManifest,
   type I18nText,
@@ -73,6 +74,7 @@ import {
   type MarketplacePluginItem,
   type PluginActionResult,
   type PluginManifest,
+  type PluginRuntimeDeepLink,
   type PluginRuntimePayload,
   type PluginRuntimeSlotItem,
   type PluginSlotDef,
@@ -123,12 +125,43 @@ function defaultConfigFromSchema(manifest: PluginManifest): Record<string, unkno
   return out;
 }
 
+const SECRET_CONFIG_KEY_RE = /(secret|token|apikey|api_key|password|authorization|cookie|webhookurl|upstreamurl|privatekey)/i;
+
+export function redactPluginConfig(config: Record<string, unknown> | undefined | null): Record<string, unknown> {
+  if (!config || typeof config !== 'object') return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(config)) {
+    if (SECRET_CONFIG_KEY_RE.test(k)) {
+      if (typeof v === 'string' && v.length > 0) {
+        out[k] = '[REDACTED]';
+      } else if (v !== undefined && v !== null) {
+        out[k] = '[REDACTED]';
+      }
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = redactPluginConfig(v as Record<string, unknown>);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function sanitizePluginEventPayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const rec = payload as Record<string, unknown>;
+  if ('config' in rec && rec.config && typeof rec.config === 'object' && !Array.isArray(rec.config)) {
+    return { ...rec, config: redactPluginConfig(rec.config as Record<string, unknown>) };
+  }
+  return rec;
+}
+
 export class PluginEngine {
   private readonly tickets = new Map<string, UiTicketEntry>();
   private bus?: EventBus;
   private agyRuntime?: AgyRuntimeContext;
   private triggers?: PluginTriggerEngine;
   private fetchImpl: FetchLike;
+  private onConnectorsChanged?: () => void;
 
   constructor(
     private readonly db: HostDatabase,
@@ -137,6 +170,18 @@ export class PluginEngine {
     this.bus = opts.bus;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.ensureDefaultSeededPlugins();
+  }
+
+  attachConnectorsReloader(cb: () => void): void {
+    this.onConnectorsChanged = cb;
+  }
+
+  private notifyConnectorsChanged(): void {
+    try {
+      this.onConnectorsChanged?.();
+    } catch {
+      // non-fatal
+    }
   }
 
   private ensureDefaultSeededPlugins(): void {
@@ -173,7 +218,7 @@ export class PluginEngine {
   }
 
   private emitPluginEvent(payload: unknown): void {
-    this.bus?.publishPluginEvent(payload);
+    this.bus?.publishPluginEvent(sanitizePluginEventPayload(payload));
   }
 
   private mapPluginRow(row: Record<string, unknown>): InstalledPluginRecord {
@@ -240,7 +285,9 @@ export class PluginEngine {
   }
 
   listInstalled(): InstalledPluginRecord[] {
-    const rows = this.db.db.prepare('SELECT * FROM plugins ORDER BY name ASC').all() as Record<string, unknown>[];
+    const rows = this.db.db
+      .prepare("SELECT * FROM plugins WHERE id != 'cua-driver' ORDER BY name ASC")
+      .all() as Record<string, unknown>[];
     return rows.map((r) => this.mapPluginRow(r));
   }
 
@@ -257,32 +304,6 @@ export class PluginEngine {
     const q = query.trim().toLowerCase();
     const cat = category.trim().toLowerCase();
     const installedMap = new Map(this.listInstalled().map((p) => [p.id, p]));
-    const cuaRow = installedMap.get('cua-driver');
-
-    const cuaItem: MarketplacePluginItem = {
-      id: 'cua-driver',
-      name: { zh: 'CUA 图形驱动', en: 'CUA GUI Driver' },
-      description: {
-        zh: '官方桌面屏幕截图、无障碍控件树与键鼠操作驱动（默认开启）',
-        en: 'Built-in cleanroom Desktop CUA screen capture, UI tree & input driver (enabled by default)',
-      },
-      version: cuaRow?.version ?? '1.0.0',
-      author: 'RokBot Official',
-      icon: 'monitor',
-      category: 'automation',
-      builtin: true,
-      installed: Boolean(cuaRow),
-      enabled: cuaRow?.enabled ?? true,
-      experimental: false,
-      permissions: ['cua', 'screen', 'input', 'accessibility'],
-      config: cuaRow?.config ?? {},
-      configSchema: [],
-      hasUi: false,
-      tools: [],
-      slashCommands: [],
-      slots: [],
-      themeTokens: {},
-    };
 
     const catalogItems: MarketplacePluginItem[] = BUILTIN_PLUGIN_CATALOG.map((manifest) => {
       const installed = installedMap.get(manifest.id);
@@ -313,7 +334,7 @@ export class PluginEngine {
       };
     });
 
-    const items = [cuaItem, ...catalogItems].filter((item) => {
+    const items = catalogItems.filter((item) => {
       if (cat && cat !== 'all' && item.category.toLowerCase() !== cat) return false;
       if (q) {
         const hay = `${item.id} ${item.name.en} ${item.name.zh} ${item.description.en} ${item.description.zh} ${item.category}`.toLowerCase();
@@ -588,6 +609,9 @@ export class PluginEngine {
       installed: manifest.id,
       enabled: record.enabled,
     });
+    if (manifest.connectors?.length || existing?.manifest?.connectors?.length) {
+      this.notifyConnectorsChanged();
+    }
     return record;
   }
 
@@ -610,14 +634,44 @@ export class PluginEngine {
     if (!pluginId) throw badRequest('pluginId or manifest is required');
 
     if (pluginId === 'cua-driver') {
+      // Backward compatibility for legacy clients: computer control is now built-in.
+      this.db.setJsonScope('computer_control', { enabled: true });
+      try {
+        this.db.db
+          .prepare('UPDATE plugins SET enabled = 1, running = 1, updated_at_ms = ? WHERE id = ?')
+          .run(Date.now(), 'cua-driver');
+      } catch {
+        // ignore if legacy row absent
+      }
       const existing = this.getInstalled('cua-driver');
-      if (!existing) throw notFound('cua-driver is not seeded');
-      this.db.db
-        .prepare('UPDATE plugins SET enabled = 1, running = 1, updated_at_ms = ? WHERE id = ?')
-        .run(Date.now(), 'cua-driver');
-      const updated = this.getInstalled('cua-driver')!;
       this.emitPluginEvent({ type: 'installed', ok: true, pluginId, installed: pluginId });
-      return updated;
+      if (existing) return existing;
+      return {
+        id: 'cua-driver',
+        name: 'Computer Control (Native)',
+        nameI18n: { zh: '内置电脑控制', en: 'Computer Control (Native)' },
+        description: 'Built-in native desktop computer control',
+        descriptionI18n: { zh: '内置原生桌面操控能力', en: 'Built-in native desktop computer control' },
+        icon: 'monitor',
+        category: 'automation',
+        version: '2.0.0',
+        author: 'RokBot Official',
+        experimental: false,
+        thirdParty: false,
+        removable: false,
+        enabled: true,
+        available: true,
+        running: true,
+        hasUi: false,
+        source: 'builtin',
+        overridingBuiltin: false,
+        capabilities: ['cua', 'cua-v2', 'screen', 'input', 'accessibility'],
+        permissions: ['cua', 'screen', 'input', 'accessibility'],
+        config: {},
+        manifest: null,
+        updatedAtMs: Date.now(),
+        createdAtMs: Date.now(),
+      };
     }
 
     const catalogManifest = BUILTIN_PLUGIN_MAP.get(pluginId);
@@ -728,6 +782,7 @@ export class PluginEngine {
       if (p.id === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache();
     }
     this.emitPluginEvent({ type: 'reloaded', ok: true, pluginId: pluginId ?? null });
+    this.notifyConnectorsChanged();
     return { ok: true, pluginId: pluginId ?? null, plugins: this.listInstalled() };
   }
 
@@ -753,10 +808,14 @@ export class PluginEngine {
       .run(flag, flag, Date.now(), pluginId);
     const updated = this.getInstalled(pluginId)!;
     this.emitPluginEvent({ type: 'toggled', ok: true, pluginId, toggled: pluginId, enabled: Boolean(enabled) });
+    if (existing.manifest?.connectors?.length) this.notifyConnectorsChanged();
     return updated;
   }
 
   uninstallPlugin(pluginId: string): { revertedToBuiltin?: boolean } {
+    if (pluginId === 'cua-driver') {
+      throw forbidden(`builtin computer control ("${pluginId}") cannot be uninstalled; disable it in Settings -> Computers instead`);
+    }
     const existing = this.getInstalled(pluginId);
     if (!existing) return {};
     if (existing.overridingBuiltin && BUILTIN_PLUGIN_MAP.has(pluginId)) {
@@ -771,12 +830,13 @@ export class PluginEngine {
       this.emitPluginEvent({ type: 'reverted', ok: true, pluginId });
       return { revertedToBuiltin: true };
     }
-    if (!existing.removable || pluginId === 'cua-driver') {
+    if (!existing.removable) {
       throw forbidden(`builtin plugin "${pluginId}" cannot be uninstalled; disable it instead`);
     }
     this.db.db.prepare('DELETE FROM plugins WHERE id = ?').run(pluginId);
     void removePluginFromDisk(this.db.dataDir, pluginId);
     this.emitPluginEvent({ type: 'uninstalled', ok: true, pluginId, uninstalled: pluginId });
+    if (existing.manifest?.connectors?.length) this.notifyConnectorsChanged();
     return {};
   }
 
@@ -787,6 +847,87 @@ export class PluginEngine {
       return showHome ? slots : slots.filter((s) => s.slot !== 'home.banner');
     }
     return slots;
+  }
+
+  private collectPluginDeepLinks(plugin: InstalledPluginRecord): PluginRuntimeDeepLink[] {
+    const out: PluginRuntimeDeepLink[] = [];
+    const seen = new Set<string>();
+    const tabs = plugin.manifest?.ui?.workbenchTabs ?? [];
+    const firstIframeTab = tabs.find((t) => t.renderMode === 'iframe' || t.entryUrl);
+
+    const addRule = (
+      rawPrefix: string | undefined,
+      opts: {
+        openMode?: 'workbench' | 'panel';
+        workbenchTabId?: string;
+        title?: I18nText;
+        icon?: string;
+      } = {},
+    ) => {
+      if (!rawPrefix) return;
+      const prefix = normalizePluginDeepLinkPrefix(rawPrefix, plugin.id);
+      if (!prefix || seen.has(prefix)) return;
+      seen.add(prefix);
+      const matchedTab = opts.workbenchTabId
+        ? tabs.find((t) => t.id === opts.workbenchTabId)
+        : tabs.find((t) => {
+            const tabPrefix = t.entryUrl ? normalizePluginDeepLinkPrefix(t.entryUrl, plugin.id) : null;
+            return tabPrefix === prefix;
+          });
+      const resolvedTabId = opts.workbenchTabId ?? matchedTab?.id;
+      const openMode: 'workbench' | 'panel' =
+        opts.openMode ?? (resolvedTabId ? 'workbench' : 'panel');
+      out.push({
+        pluginId: plugin.id,
+        pluginName: plugin.nameI18n,
+        pathPrefix: prefix,
+        openMode,
+        ...(resolvedTabId ? { workbenchTabId: resolvedTabId } : {}),
+        title: opts.title ?? matchedTab?.title ?? plugin.nameI18n,
+        icon: opts.icon ?? matchedTab?.icon ?? plugin.icon,
+      });
+    };
+
+    const declared = plugin.manifest?.deepLinks ?? plugin.manifest?.ui?.deepLinks;
+    if (declared && declared.length > 0) {
+      for (const def of declared) {
+        addRule(def.pathPrefix, {
+          openMode: def.openMode,
+          workbenchTabId: def.workbenchTabId,
+          title: def.title,
+          icon: def.icon,
+        });
+      }
+      return out;
+    }
+
+    // Backwards-compatible auto-derivation for manifests without an explicit `deepLinks` field
+    for (const tab of tabs) {
+      if (tab.entryUrl) {
+        addRule(tab.entryUrl, {
+          openMode: 'workbench',
+          workbenchTabId: tab.id,
+          title: tab.title,
+          icon: tab.icon,
+        });
+      }
+    }
+    if (plugin.manifest?.proxy?.mount) {
+      addRule(plugin.manifest.proxy.mount, {
+        openMode: firstIframeTab ? 'workbench' : 'panel',
+        workbenchTabId: firstIframeTab?.id,
+        title: firstIframeTab?.title ?? plugin.nameI18n,
+        icon: firstIframeTab?.icon ?? plugin.icon,
+      });
+    }
+    if (plugin.hasUi) {
+      addRule(`/plugin-ui/${plugin.id}`, {
+        openMode: 'panel',
+        title: plugin.nameI18n,
+        icon: plugin.icon,
+      });
+    }
+    return out;
   }
 
   buildRuntime(agentId = 'main'): PluginRuntimePayload {
@@ -807,6 +948,7 @@ export class PluginEngine {
       'computer.node.card': [],
     };
     const workbenchTabs: PluginRuntimePayload['workbenchTabs'] = [];
+    const deepLinks: PluginRuntimeDeepLink[] = [];
     const slashCommands: PluginRuntimePayload['slashCommands'] = [];
     const tools: PluginRuntimePayload['tools'] = [];
 
@@ -822,6 +964,10 @@ export class PluginEngine {
           pluginId: plugin.id,
           pluginName: plugin.nameI18n,
         });
+      }
+
+      for (const dl of this.collectPluginDeepLinks(plugin)) {
+        deepLinks.push(dl);
       }
 
       const hydratedSlots = this.hydrateSlotDefs(plugin, agentId);
@@ -863,6 +1009,7 @@ export class PluginEngine {
       themeTokens,
       slots,
       workbenchTabs,
+      deepLinks,
       slashCommands,
       tools,
       plugins: enabledPlugins,
@@ -982,7 +1129,7 @@ export class PluginEngine {
     }
 
     if (toolName === 'plugin_fire_webhook') {
-      const dispatched = await this.fireWebhook(match.plugin, agentId, args);
+      const dispatched = await this.fireWebhook(match.plugin, agentId, args, _userId);
       return {
         output: dispatched,
         isError: !dispatched.ok,
@@ -990,9 +1137,10 @@ export class PluginEngine {
     }
 
     if (toolName === 'plugin_agy_remote_status') {
+      const callerRole = this.db.getUserById(_userId)?.role ?? 'member';
       const [health, portsRes] = await Promise.all([
-        fetchAgyHealth(match.plugin.config, this.agyRuntime, _userId),
-        discoverAgyLanPorts(match.plugin.config, this.agyRuntime, _userId),
+        fetchAgyHealth(match.plugin.config, this.agyRuntime, _userId, undefined, callerRole),
+        discoverAgyLanPorts(match.plugin.config, this.agyRuntime, _userId, undefined, callerRole),
       ]);
       return {
         output: {
@@ -1384,14 +1532,24 @@ export class PluginEngine {
       }
 
       if (toolName === 'plugin_agy_remote_plugin_control') {
+        const callerUser = this.db.getUserById(userId);
+        const isAdmin = callerUser?.role === 'admin';
         const act = String(args.action ?? '').trim();
         if (act === 'caffeinate') {
+          if (!isAdmin) {
+            return { output: { ok: false, error: 'admin permission required for host caffeinate control' }, isError: true };
+          }
           const desired = typeof args.enabled === 'boolean' ? args.enabled : undefined;
-          const res = await toggleAgyCaffeinate(cfg, desired, this.agyRuntime, userId);
+          const res = await toggleAgyCaffeinate(cfg, desired, this.agyRuntime, userId, undefined, isAdmin ? 'admin' : 'member');
           return { output: res, isError: !res.ok };
         }
-        if (act === 'get_config') return { output: { ok: true, enabled: plugin.enabled, config: cfg } };
+        if (act === 'get_config') {
+          return { output: { ok: true, enabled: plugin.enabled, config: isAdmin ? cfg : redactPluginConfig(cfg) } };
+        }
         if (act === 'update_config') {
+          if (!isAdmin) {
+            return { output: { ok: false, error: 'admin permission required to update global agy-remote config' }, isError: true };
+          }
           const patch: Record<string, unknown> = {};
           for (const k of ['upstreamUrl', 'defaultProjectId', 'defaultLang', 'forwardNotificationsToRokBot', 'defaultTriggerAgentId', 'triggerMinElapsedSec', 'pollWaitingTasks']) {
             if (args[k] !== undefined) patch[k] = args[k];
@@ -1400,13 +1558,17 @@ export class PluginEngine {
           return { output: { ok: true, config: updated.config } };
         }
         if (act === 'test_push') {
-          const res = await testAgyPush(cfg, this.agyRuntime, userId);
+          const res = await testAgyPush(cfg, this.agyRuntime, userId, undefined, isAdmin ? 'admin' : 'member');
           return { output: res, isError: !res.ok };
         }
         return { output: { ok: false, error: `Unknown plugin control action: ${act}` }, isError: true };
       }
 
-      const target = await resolveAgyTarget(cfg, this.agyRuntime, userId, undefined, { preferDirectHttp: true });
+      const callerRole = this.db.getUserById(userId)?.role ?? 'member';
+      const target = await resolveAgyTarget(cfg, this.agyRuntime, userId, undefined, {
+        preferDirectHttp: true,
+        userRole: callerRole,
+      });
       if (!target || target.kind !== 'http') {
         return { output: { ok: false, error: 'agy-remote HTTP upstream unreachable' }, isError: true };
       }
@@ -1457,8 +1619,8 @@ export class PluginEngine {
               name: `完成提醒 · ${created.title.slice(0, 40)}`,
               pluginId: AGY_REMOTE_PLUGIN_ID,
               conversationId: created.id,
-              projectId: created.projectId ?? '',
-              projectName: created.projectName ?? '',
+              projectId: created.projectId || undefined,
+              projectName: created.projectName || undefined,
               agentId: typeof args.notifyAgentId === 'string' ? args.notifyAgentId : undefined,
               agentName: typeof args.notifyAgentName === 'string' ? args.notifyAgentName : undefined,
               events: Array.isArray(args.notifyEvents) ? (args.notifyEvents as string[]) : ['task_done'],
@@ -1546,6 +1708,7 @@ export class PluginEngine {
     plugin: InstalledPluginRecord,
     agentId: string,
     args: Record<string, unknown>,
+    actorUserId?: string,
   ): Promise<{
     ok: boolean;
     statusCode?: number;
@@ -1556,13 +1719,16 @@ export class PluginEngine {
     error?: string;
   }> {
     const webhookId = typeof args.webhookId === 'string' ? args.webhookId.trim() : '';
-    let targetUrl = typeof args.url === 'string' ? args.url.trim() : '';
-    let secret = typeof plugin.config.secretToken === 'string' ? plugin.config.secretToken : '';
+    const requestedUrl = typeof args.url === 'string' ? args.url.trim() : '';
+    let targetUrl = '';
+    let secret = '';
     const eventName = typeof args.event === 'string' && args.event.trim() ? args.event.trim() : 'plugin.webhook';
     const payloadObj =
       args.payload && typeof args.payload === 'object' && !Array.isArray(args.payload)
         ? (args.payload as Record<string, unknown>)
         : {};
+    const callerUser = actorUserId ? this.db.getUserById(actorUserId) : null;
+    const isAdmin = callerUser?.role === 'admin';
 
     let dbHook: Record<string, unknown> | undefined;
     if (webhookId) {
@@ -1572,25 +1738,46 @@ export class PluginEngine {
       if (!dbHook) {
         return { ok: false, webhookId, event: eventName, error: `Webhook not found: ${webhookId}` };
       }
+      const hookAgentId = dbHook.agent_id ? String(dbHook.agent_id) : null;
+      const hookOwnerId = dbHook.owner_user_id ? String(dbHook.owner_user_id) : null;
+      if (actorUserId) {
+        if (hookAgentId) {
+          const hookAgent = this.db.getAgentRecord(hookAgentId);
+          if (!hookAgent || hookAgent.ownerUserId !== actorUserId) {
+            return { ok: false, webhookId, event: eventName, error: 'Access denied to target webhook' };
+          }
+        } else if (hookOwnerId ? hookOwnerId !== actorUserId : !isAdmin) {
+          return { ok: false, webhookId, event: eventName, error: 'Access denied to target webhook' };
+        }
+      }
       if (!dbHook.enabled) {
         return { ok: false, webhookId, event: eventName, error: `Webhook is disabled: ${webhookId}` };
       }
-      if (!targetUrl && typeof dbHook.target_url === 'string') {
+      // Never allow caller-supplied URL override when referencing a DB webhook (prevents secret signing oracle)
+      if (requestedUrl && requestedUrl !== String(dbHook.target_url ?? '').trim()) {
+        return { ok: false, webhookId, event: eventName, error: 'Cannot override target URL for a registered webhookId' };
+      }
+      if (typeof dbHook.target_url === 'string') {
         targetUrl = dbHook.target_url.trim();
       }
-      if (!secret && typeof dbHook.secret === 'string') {
+      if (typeof dbHook.secret === 'string') {
         secret = dbHook.secret;
+      }
+    } else {
+      targetUrl = requestedUrl;
+      if (!targetUrl && isAdmin && typeof plugin.config.webhookUrl === 'string') {
+        targetUrl = plugin.config.webhookUrl.trim();
+      }
+      if (isAdmin && typeof plugin.config.secretToken === 'string') {
+        secret = plugin.config.secretToken;
       }
     }
 
-    if (!targetUrl && typeof plugin.config.webhookUrl === 'string') {
-      targetUrl = plugin.config.webhookUrl.trim();
-    }
     if (!targetUrl) {
       return { ok: false, event: eventName, error: 'No target webhook URL configured or provided' };
     }
 
-    const allowLocalhost = Boolean(plugin.config.allowLocalhost);
+    const allowLocalhost = Boolean(isAdmin && plugin.config.allowLocalhost);
     try {
       const parsed = await assertSafeFetchUrl(targetUrl, allowLocalhost);
       const bodyStr = JSON.stringify({
@@ -1746,8 +1933,9 @@ export class PluginEngine {
         };
       }
       if (actionId === 'toggle-caffeinate') {
+        const callerRole = userId ? (this.db.getUserById(userId)?.role ?? 'member') : 'member';
         const desired = typeof payload.enabled === 'boolean' ? payload.enabled : undefined;
-        const caff = await toggleAgyCaffeinate(plugin.config, desired, this.agyRuntime, userId, machineId);
+        const caff = await toggleAgyCaffeinate(plugin.config, desired, this.agyRuntime, userId, machineId, callerRole);
         return {
           ok: caff.ok,
           toast: caff.ok
@@ -1763,7 +1951,8 @@ export class PluginEngine {
         };
       }
       if (actionId === 'test-push') {
-        const pushRes = await testAgyPush(plugin.config, this.agyRuntime, userId, machineId);
+        const callerRole = userId ? (this.db.getUserById(userId)?.role ?? 'member') : 'member';
+        const pushRes = await testAgyPush(plugin.config, this.agyRuntime, userId, machineId, callerRole);
         return {
           ok: pushRes.ok,
           toast: pushRes.ok
@@ -1772,9 +1961,10 @@ export class PluginEngine {
           data: pushRes,
         };
       }
+      const callerRole = userId ? (this.db.getUserById(userId)?.role ?? 'member') : 'member';
       const [health, portsRes] = await Promise.all([
-        fetchAgyHealth(plugin.config, this.agyRuntime, userId, machineId),
-        discoverAgyLanPorts(plugin.config, this.agyRuntime, userId, machineId),
+        fetchAgyHealth(plugin.config, this.agyRuntime, userId, machineId, callerRole),
+        discoverAgyLanPorts(plugin.config, this.agyRuntime, userId, machineId, callerRole),
       ]);
       const transportLabel =
         health.transport === 'tailcat'
@@ -1825,18 +2015,28 @@ export class PluginEngine {
     }
 
     if (pluginId === 'markdown-exporter') {
-      const agent = this.db.getAgentRecord(agentId);
-      const botName = agent?.name ?? agentId;
+      const exportAgentId = input.agentId?.trim() || '';
+      if (!exportAgentId) {
+        throw badRequest('agentId is required for markdown-exporter');
+      }
+      const agent = this.db.getAgentRecord(exportAgentId);
+      if (!agent) {
+        throw notFound(`agent not found: ${exportAgentId}`);
+      }
+      if (userId && agent.ownerUserId !== userId) {
+        throw forbidden('access denied to target agent');
+      }
+      const botName = agent.name;
       const includeTimestamps = plugin.config.includeTimestamps !== false;
       const includeToolCalls = plugin.config.includeToolCalls !== false;
       const rows = this.db.db
         .prepare('SELECT kind, timestamp_ms, payload_json FROM transcript_entries WHERE agent_id = ? ORDER BY seq ASC')
-        .all(agentId) as { kind: string; timestamp_ms: number; payload_json: string }[];
+        .all(exportAgentId) as { kind: string; timestamp_ms: number; payload_json: string }[];
 
       const lines: string[] = [
         `# ${botName} Conversation Export`,
         '',
-        `- Agent ID: \`${agentId}\``,
+        `- Agent ID: \`${exportAgentId}\``,
         `- Entries: ${rows.length}`,
         `- Exported: ${new Date().toISOString()}`,
         '',
@@ -1887,7 +2087,7 @@ export class PluginEngine {
 
     if (pluginId === 'webhook-automator') {
       if (actionId === 'fire-webhook' || payload.url || payload.webhookId) {
-        const result = await this.fireWebhook(plugin, agentId, payload);
+        const result = await this.fireWebhook(plugin, agentId, payload, userId);
         return {
           ok: result.ok,
           toast: result.ok

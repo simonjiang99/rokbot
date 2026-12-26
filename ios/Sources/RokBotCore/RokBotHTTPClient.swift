@@ -867,10 +867,8 @@ public actor RokBotHTTPClient {
     }
 
     public static func validateUploadSize(filename: String, byteCount: Int) throws {
-        let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
-        let limit = videoExtensions.contains(ext) ? maxVideoUploadBytes : maxStandardUploadBytes
-        if byteCount > limit {
-            throw RokBotError.fileTooLarge(L10n.t("文件超过上传大小限制", "File exceeds upload limit"))
+        if byteCount < 0 {
+            throw RokBotError.invalidResponse("Invalid attachment size")
         }
     }
 
@@ -1158,17 +1156,22 @@ public actor RokBotHTTPClient {
         prompt: String,
         cron: String,
         triggerType: String = "cron",
-        enabled: Bool = true
+        enabled: Bool = true,
+        timeZone: String? = nil
     ) async throws -> JSONValue {
-        try await rpc("createAgentAutomation", args: .object([
+        var automation: [String: JSONValue] = [
+            "name": .string(name),
+            "triggerType": .string(triggerType),
+            "cron": .string(triggerType == "cron" ? cron : ""),
+            "prompt": .string(prompt),
+            "enabled": .bool(enabled),
+        ]
+        if let timeZone, !timeZone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            automation["timeZone"] = .string(timeZone)
+        }
+        return try await rpc("createAgentAutomation", args: .object([
             "id": .string(id),
-            "automation": .object([
-                "name": .string(name),
-                "triggerType": .string(triggerType),
-                "cron": .string(triggerType == "webhook" ? "" : cron),
-                "prompt": .string(prompt),
-                "enabled": .bool(enabled),
-            ]),
+            "automation": .object(automation),
         ]))
     }
 
@@ -1179,18 +1182,23 @@ public actor RokBotHTTPClient {
         prompt: String,
         cron: String,
         enabled: Bool,
-        triggerType: String = "cron"
+        triggerType: String = "cron",
+        timeZone: String? = nil
     ) async throws {
+        var automation: [String: JSONValue] = [
+            "id": .string(automationId),
+            "name": .string(name),
+            "triggerType": .string(triggerType),
+            "cron": .string(triggerType == "cron" ? cron : ""),
+            "prompt": .string(prompt),
+            "enabled": .bool(enabled),
+        ]
+        if let timeZone, !timeZone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            automation["timeZone"] = .string(timeZone)
+        }
         _ = try await rpc("updateAgentAutomation", args: .object([
             "id": .string(id),
-            "automation": .object([
-                "id": .string(automationId),
-                "name": .string(name),
-                "triggerType": .string(triggerType),
-                "cron": .string(triggerType == "webhook" ? "" : cron),
-                "prompt": .string(prompt),
-                "enabled": .bool(enabled),
-            ]),
+            "automation": .object(automation),
         ]))
     }
 
@@ -1485,8 +1493,7 @@ public actor RokBotHTTPClient {
             }
         }
         let rev = raw["reload"]?["revision"]?.string ?? "0"
-        let isMember = raw["scope"]?.string?.lowercased() == "member"
-        let canEdit = (raw["canConfigureModel"]?.bool ?? false) || isMember
+        let canEdit = raw["canConfigureModel"]?.bool ?? false
         return ModelSummaryResponse(
             ok: raw["ok"]?.bool ?? true,
             revision: rev,
@@ -1826,7 +1833,7 @@ public actor RokBotHTTPClient {
     }
 
     public func getProactiveSettings() async throws -> ProactiveSettingsBundle {
-        let json = try await getJSON("/local/proactive/settings")
+        let json = try await getJSON("/local/proactive/settings", retryOnceOnTransportReset: true)
         return ProactiveModelsParser.parseSettings(json)
     }
 
@@ -1840,7 +1847,7 @@ public actor RokBotHTTPClient {
         if let agentId, !agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             path += "&agentId=\(urlQueryValueEscaped(agentId.trimmingCharacters(in: .whitespacesAndNewlines)))"
         }
-        let json = try await getJSON(path)
+        let json = try await getJSON(path, retryOnceOnTransportReset: true)
         return ProactiveModelsParser.parseHistory(json)
     }
 
@@ -2288,6 +2295,25 @@ public actor RokBotHTTPClient {
 
     public func triggerCuaAction(computerId: String, action: [String: JSONValue]) async throws -> JSONValue {
         try await sendJSON("POST", path: "/local/computers/\(urlEscaped(computerId))/cua", body: .object(action))
+    }
+
+    public func setComputerControlEnabled(_ enabled: Bool) async throws -> JSONValue {
+        try await sendJSON("PATCH", path: "/local/computers/cua/settings", body: .object(["enabled": .bool(enabled)]))
+    }
+
+    public func updateComputer(computerId: String, cuaEnabled: Bool? = nil, label: String? = nil) async throws -> JSONValue {
+        var body: [String: JSONValue] = [:]
+        if let cuaEnabled { body["cuaEnabled"] = .bool(cuaEnabled) }
+        if let label { body["label"] = .string(label) }
+        return try await sendJSON("PATCH", path: "/local/computers/\(urlEscaped(computerId))", body: .object(body))
+    }
+
+    public func emergencyStopComputer(computerId: String, reason: String = "ios") async throws -> JSONValue {
+        try await sendJSON("POST", path: "/local/computers/\(urlEscaped(computerId))/cua/stop", body: .object(["reason": .string(reason)]))
+    }
+
+    public func resetComputerEmergencyStop(computerId: String) async throws -> JSONValue {
+        try await sendJSON("POST", path: "/local/computers/\(urlEscaped(computerId))/cua/reset-stop", body: .object([:]))
     }
 
     public func getAgentSkills(agentId: String) async throws -> [JSONValue] {

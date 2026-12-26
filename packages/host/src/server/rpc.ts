@@ -331,16 +331,25 @@ export class RpcRouter {
     switch (method) {
       /* ---------------------- Roster & Agents ---------------------- */
       case 'listAgents': {
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
+        }
         const recs = this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
         return recs.map((r) => this.deps.db.toAgentSummary(r, slim));
       }
 
       case 'countAgents': {
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
+        }
         return this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role).length;
       }
 
       case 'getAgent': {
         const id = str(args, 'id', method, { min: 1 });
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
+        }
         const rec = this.deps.auth.assertAgentAccess(auth, id);
         return this.deps.db.toAgentSummary(rec, slim);
       }
@@ -589,6 +598,9 @@ export class RpcRouter {
           const rec = this.deps.db.canUserAccessAgent(auth.user.id, auth.user.role, id);
           if (rec) accessible.push(id);
         }
+        for (const id of accessible) {
+          this.deps.kernel.interruptAgentRun(id);
+        }
         const deletedIds = this.deps.db.deleteAgents(accessible);
         for (const id of deletedIds) {
           this.deps.kernel.forgetOnboarding(id);
@@ -722,7 +734,7 @@ export class RpcRouter {
           }
         });
         tx();
-        this.deps.bus.publishAgentsSnapshot(auth.user.role === 'admin' ? undefined : auth.user.id);
+        this.deps.bus.publishAgentsSnapshot(auth.user.id);
         return { ok: true, cleared };
       }
 
@@ -755,63 +767,26 @@ export class RpcRouter {
 
       case 'searchFiles':
       case 'searchMedia': {
-        const query = (optStr(args, 'query', method) ?? '').toLowerCase();
+        const query = (optStr(args, 'query', method) ?? '').trim();
         const targetAgentId = optStr(args, 'agentId', method);
         const kindsFilter = args.kinds !== undefined ? new Set(strArray(args, 'kinds', method)) : null;
         const limit = Math.max(1, Math.min(200, optNum(args, 'limit', method) ?? 50));
-        const cursor = Number(optStr(args, 'cursor', method) ?? '0') || 0;
+        const cursor = Math.max(0, Number(optStr(args, 'cursor', method) ?? '0') || 0);
 
         const agents = targetAgentId
           ? [this.deps.auth.assertAgentAccess(auth, targetAgentId)]
           : this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
-        const allowedIds = new Set(agents.map((a) => a.id));
+        const { items: page, nextCursor } = this.deps.db.searchMediaEntries({
+          allowedAgentIds: agents.map((a) => a.id),
+          query,
+          kinds: kindsFilter,
+          limit,
+          cursorOffset: cursor,
+        });
 
-        const rows = this.deps.db.db
-          .prepare('SELECT * FROM attachments ORDER BY created_at_ms DESC')
-          .all() as Record<string, unknown>[];
-        const items: {
-          agentId: string;
-          entryId: string;
-          path: string;
-          fileName: string;
-          mimeType: string;
-          kind: string;
-          timestamp: number;
-          timestampMs: number;
-        }[] = [];
-
-        for (const r of rows) {
-          const agId = String(r.agent_id);
-          if (!allowedIds.has(agId)) continue;
-          const fileName = String(r.file_name);
-          const mimeType = String(r.mime_type);
-          const kind = mimeType.startsWith('image/')
-            ? 'image'
-            : mimeType.startsWith('video/')
-              ? 'video'
-              : mimeType.startsWith('audio/')
-                ? 'audio'
-                : 'file';
-          if (kindsFilter && !kindsFilter.has(kind)) continue;
-          if (query && !fileName.toLowerCase().includes(query)) continue;
-          const ts = Number(r.created_at_ms);
-          items.push({
-            agentId: agId,
-            entryId: String(r.id),
-            path: String(r.file_path),
-            fileName,
-            mimeType,
-            kind,
-            timestamp: ts,
-            timestampMs: ts,
-          });
-        }
-
-        const page = items.slice(cursor, cursor + limit);
-        const nextCursor = cursor + limit < items.length ? String(cursor + limit) : undefined;
         return {
           ok: true,
-          query,
+          query: query.toLowerCase(),
           items: page,
           matches: page,
           ...(nextCursor ? { nextCursor } : {}),
@@ -913,6 +888,9 @@ export class RpcRouter {
       case 'getAgentTranscriptPage':
       case 'openAgentTail': {
         const id = str(args, 'id', method, { min: 1 });
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
+        }
         const rec = this.deps.auth.assertAgentAccess(auth, id);
         const beforeSeq = optNum(args, 'beforeSeq', method);
         const limit = optNum(args, 'limit', method) ?? 500;
@@ -946,6 +924,9 @@ export class RpcRouter {
       case 'openAgentWindowed':
       case 'getAgentTranscriptWindow': {
         const id = str(args, 'id', method, { min: 1 });
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
+        }
         this.deps.auth.assertAgentAccess(auth, id);
         const beforeSeq = optNum(args, 'beforeSeq', method);
         const cap = isMobileClient(req, auth) ? 80 : 120;
@@ -1038,6 +1019,18 @@ export class RpcRouter {
         const agentId = optStr(args, 'agentId', method);
         if (agentId) this.deps.auth.assertAgentAccess(auth, agentId);
         const clientNonce = str(args, 'clientNonce', method, { min: 1 });
+        const nonceRow = this.deps.db.db
+          .prepare('SELECT agent_id, user_id FROM send_nonces WHERE client_nonce = ?')
+          .get(clientNonce) as { agent_id?: string; user_id?: string } | undefined;
+        if (!nonceRow || nonceRow.user_id !== auth.user.id) {
+          throw notFound(`unknown clientNonce: ${clientNonce}`);
+        }
+        if (agentId && nonceRow.agent_id !== agentId) {
+          throw notFound(`unknown clientNonce: ${clientNonce}`);
+        }
+        if (nonceRow.agent_id) {
+          this.deps.auth.assertAgentAccess(auth, nonceRow.agent_id);
+        }
         const st = this.deps.kernel.getPromptAcceptanceStatus(clientNonce);
         if (!st) throw notFound(`unknown clientNonce: ${clientNonce}`);
         return st;
@@ -1990,7 +1983,7 @@ export class RpcRouter {
       }
 
       case 'listAllAutomations': {
-        return this.deps.scheduler.listAll(auth.user.role === 'admin' ? undefined : auth.user.id);
+        return this.deps.scheduler.listAll(auth.user.id);
       }
 
       case 'createAgentAutomation': {
@@ -2139,9 +2132,16 @@ export class RpcRouter {
       case 'getAgentWorkflows': {
         const id = str(args, 'id', method, { min: 1 });
         this.deps.auth.assertAgentAccess(auth, id);
-        const rows = this.deps.db.db
-          .prepare('SELECT id, name, published_by_user_id FROM skills WHERE agent_id = ? OR agent_id IS NULL')
-          .all(id) as Record<string, unknown>[];
+        const rows =
+          auth.user.role === 'admin'
+            ? (this.deps.db.db
+                .prepare('SELECT id, name, published_by_user_id FROM skills WHERE agent_id = ? OR agent_id IS NULL')
+                .all(id) as Record<string, unknown>[])
+            : (this.deps.db.db
+                .prepare(
+                  'SELECT id, name, published_by_user_id FROM skills WHERE agent_id = ? OR (agent_id IS NULL AND (published = 1 OR published_by_user_id = ?))',
+                )
+                .all(id, auth.user.id) as Record<string, unknown>[]);
         return rows.map((r) => ({
           id: String(r.id),
           name: String(r.name),
@@ -2682,6 +2682,28 @@ export class RpcRouter {
           if (profileId !== null && !cfg.profiles.some((p) => p.id === profileId)) {
             throw badRequest(`unknown profileId: ${profileId}`);
           }
+          if (auth.user.role !== 'admin') {
+            const quota = this.deps.db.getUserQuota(auth.user.id);
+            if (!quota.enabled) {
+              throw forbidden('account model usage is disabled by administrator');
+            }
+            const checkProfileAllowed = (pid: string) => {
+              const prof = cfg.profiles.find((p) => p.id === pid);
+              if (!prof) return;
+              if (quota.allowedProfileIds && quota.allowedProfileIds.length > 0 && !quota.allowedProfileIds.includes(pid)) {
+                throw forbidden(`model profile "${pid}" is not permitted for this account`);
+              }
+              if (
+                quota.allowedProviderIds &&
+                quota.allowedProviderIds.length > 0 &&
+                !quota.allowedProviderIds.includes(prof.providerId)
+              ) {
+                throw forbidden(`model provider "${prof.providerId}" is not permitted for this account`);
+              }
+            };
+            if (profileId !== null) checkProfileAllowed(profileId);
+            for (const fb of fallbacks) checkProfileAllowed(fb.profileId);
+          }
           for (const fb of fallbacks) {
             if (!cfg.profiles.some((p) => p.id === fb.profileId)) {
               throw badRequest(`unknown fallback profileId: ${fb.profileId}`);
@@ -2875,6 +2897,9 @@ export class RpcRouter {
       };
     }
 
+    if (optStr(args, 'viewAsUserId', method)?.trim()) {
+      throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
+    }
     const agents = agentId
       ? [this.deps.auth.assertAgentAccess(auth, agentId)]
       : this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
@@ -2893,7 +2918,10 @@ export class RpcRouter {
             name: ag.name,
             title: ag.title,
             description: ag.description,
-            avatarUrl: ag.avatarPath && fs.existsSync(ag.avatarPath) ? `/avatars/${ag.id}?v=${ag.avatarVersion}` : null,
+            avatarUrl:
+              ag.avatarPath && fs.existsSync(ag.avatarPath)
+                ? `/avatars/${encodeURIComponent(ag.id)}?v=${ag.avatarVersion}&sig=${this.deps.db.signAvatarUrl(ag.id, ag.avatarVersion)}`
+                : null,
             avatarShape: ag.avatarShape,
             avatarColor: ag.avatarColor,
             avatarStyle: ag.avatarStyle ?? 'orb',

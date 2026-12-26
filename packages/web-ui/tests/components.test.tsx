@@ -82,6 +82,14 @@ describe('UI components', () => {
       initialized: true,
       authenticated: false,
       accounts: [],
+      activeAccount: {
+        id: 'acc-admin',
+        gatewayUrl: 'http://127.0.0.1:18990',
+        deviceId: 'dev-1',
+        label: 'Admin',
+        pairedAt: 1,
+        user: { id: 'u1', username: 'admin', displayName: 'Admin', role: 'admin' },
+      },
       lang: 'zh',
       appearance: 'light',
       hostSettings: { pinnedAgentIds: [], sidebarSections: [], notifications: { isEnabled: false } },
@@ -361,6 +369,7 @@ describe('UI components', () => {
     expect(screen.getByTestId('scenario-route-summarization')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-memoryExtraction')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-autoReview')).toBeInTheDocument();
+    expect(screen.getByTestId('scenario-route-decisionGate')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-subagent')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-automation')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-voiceCall')).toBeInTheDocument();
@@ -544,7 +553,7 @@ describe('UI components', () => {
     compactSpy.mockRestore();
   });
 
-  it('renders ConnectorsModal with default-enabled CUA card and category filters', async () => {
+  it('renders ConnectorsModal cleanly for MCP & OAuth apps without legacy cua-driver plugin card', async () => {
     const bot = makeAgent('bot-1', 'Coder');
     useRosterStore.setState({ agents: [bot], selectedAgentId: 'bot-1' });
     useUiStore.setState({ connectorsOpen: true, connectorsTab: 'catalog' });
@@ -563,9 +572,8 @@ describe('UI components', () => {
     render(<ConnectorsModal />);
 
     expect(screen.getByTestId('connectors-modal')).toBeInTheDocument();
-    expect(screen.getByTestId('connectors-cua-card')).toBeInTheDocument();
-    expect(screen.getByTestId('cua-driver-switch')).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByTestId('cua-browser-runtime-badge')).toBeInTheDocument();
+    expect(screen.queryByTestId('connectors-cua-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('connectors-tab-cua')).not.toBeInTheDocument();
     expect(screen.getByTestId('connector-card-mcp-filesystem')).toBeInTheDocument();
     expect(screen.getByTestId('connector-cat-office')).toBeInTheDocument();
 
@@ -957,10 +965,15 @@ describe('UI components', () => {
     expect(screen.getByTestId('settings-nav-account')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-models')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-autoreview')).toBeInTheDocument();
+    expect(screen.getByTestId('settings-group-models-safety').querySelector('[data-testid="settings-nav-vault"]')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-connectors')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-diagnostics')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-updates')).toBeInTheDocument();
     expect(screen.getByTestId('settings-pane-subtitle')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId('settings-nav-vault'));
+    expect(screen.getByTestId('settings-panel-vault')).toBeInTheDocument();
+    expect(screen.getByTestId('vault-secrets-panel')).toBeInTheDocument();
 
     await userEvent.click(screen.getByTestId('settings-nav-models'));
     await waitFor(() => expect(screen.getByTestId('models-default-route-select')).toBeInTheDocument());
@@ -995,6 +1008,7 @@ describe('UI components', () => {
     const { unmount: unmountMemberModal } = render(<SettingsModal />);
     expect(screen.queryByTestId('settings-nav-models')).not.toBeInTheDocument();
     expect(screen.queryByTestId('settings-nav-autoreview')).not.toBeInTheDocument();
+    expect(screen.getByTestId('settings-group-models-safety').querySelector('[data-testid="settings-nav-vault"]')).toBeInTheDocument();
     expect(screen.queryByTestId('settings-nav-diagnostics')).not.toBeInTheDocument();
     expect(screen.queryByTestId('settings-nav-migrate')).not.toBeInTheDocument();
     expect(screen.queryByTestId('settings-open-host-admin-btn')).not.toBeInTheDocument();

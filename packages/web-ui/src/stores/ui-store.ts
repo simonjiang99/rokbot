@@ -51,15 +51,17 @@ export interface StageItem {
   diffNew?: string;
 }
 
-export type ConnectorsTab = 'catalog' | 'cua' | 'accounts' | 'permissions';
+export type ConnectorsTab = 'catalog' | 'cua' | 'accounts' | 'permissions' | 'gateways';
 
 export type SettingsAnchor =
   | 'account'
+  | 'desktop-quick-access'
   | 'models'
   | 'usage'
   | 'appearance'
   | 'notifications'
   | 'autoreview'
+  | 'vault'
   | 'connectors'
   | 'coding-workbench'
   | 'suggestions'
@@ -74,6 +76,7 @@ export interface ToastItem {
   id: string;
   message: string;
   tone: 'info' | 'success' | 'warning' | 'danger';
+  action?: { label: string; onClick: () => void };
 }
 
 export interface LightboxImageItem {
@@ -129,6 +132,10 @@ export interface AppUpdateNotice {
 export interface WorkbenchTabParams {
   machineId?: string;
   conversationId?: string;
+  projectId?: string;
+  subPath?: string;
+  query?: Record<string, string>;
+  navNonce?: number;
   prompt?: string;
   promptNonce?: number;
 }
@@ -158,6 +165,8 @@ interface UiState {
   appUpdateNotice: AppUpdateNotice | null;
   settingsOpen: boolean;
   settingsSection: SettingsAnchor;
+  settingsHighlightId: string | null;
+  settingsHighlightSeq: number;
   usageFilterAgentId: string | null;
   connectorsOpen: boolean;
   connectorsTab: ConnectorsTab;
@@ -196,6 +205,8 @@ interface UiState {
   agentExchangeTarget: AgentExchangeTarget | null;
   activeContextEntryId: string | null;
   foreverBoxRevisionByAgent: Record<string, number>;
+  vncThumbnailByAgent: Record<string, { dataUrl: string; updatedAtMs: number }>;
+  vncExitShortcut: string;
   toolDrawerEntry: TolerantTranscriptEntry | null;
   toasts: ToastItem[];
 
@@ -223,7 +234,8 @@ interface UiState {
   bumpUpdatesRevision: () => void;
   setAppUpdateNotice: (notice: AppUpdateNotice | null) => void;
   dismissAppUpdateNotice: () => void;
-  openSettings: (section?: SettingsAnchor) => void;
+  openSettings: (section?: SettingsAnchor, highlightItemId?: string | null) => void;
+  clearSettingsHighlight: () => void;
   setUsageFilterAgentId: (agentId: string | null) => void;
   openFullUsage: (agentId?: string | null) => void;
   closeSettings: () => void;
@@ -266,9 +278,15 @@ interface UiState {
   closeAgentExchange: () => void;
   setActiveContextEntryId: (entryId: string | null) => void;
   bumpForeverBoxRevision: (agentId: string) => void;
+  setVncThumbnail: (agentId: string, dataUrl: string) => void;
+  setVncExitShortcut: (shortcut: string) => void;
   setToolDrawerEntry: (entry: TolerantTranscriptEntry | null) => void;
   dismissOverlaysForNavigation: () => void;
-  pushToast: (message: string, tone?: ToastItem['tone']) => void;
+  pushToast: (
+    message: string,
+    tone?: ToastItem['tone'],
+    opts?: { durationMs?: number; action?: { label: string; onClick: () => void } },
+  ) => void;
   dismissToast: (id: string) => void;
 }
 
@@ -305,6 +323,17 @@ function readStoredBotColorInChat(): boolean {
   }
 }
 
+const DEFAULT_VNC_EXIT_SHORTCUT = 'Ctrl+Shift+Escape';
+
+function readStoredVncExitShortcut(): string {
+  try {
+    const v = localStorage.getItem('rokbot.vncExitShortcut')?.trim();
+    return v || DEFAULT_VNC_EXIT_SHORTCUT;
+  } catch {
+    return DEFAULT_VNC_EXIT_SHORTCUT;
+  }
+}
+
 function readStoredSidebarCollapsed(): boolean {
   try {
     return localStorage.getItem('rokbot.sidebarCollapsed') === '1';
@@ -338,6 +367,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   appUpdateNotice: null,
   settingsOpen: false,
   settingsSection: 'account',
+  settingsHighlightId: null,
+  settingsHighlightSeq: 0,
   usageFilterAgentId: null,
   connectorsOpen: false,
   connectorsTab: 'catalog',
@@ -375,6 +406,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   agentExchangeTarget: null,
   activeContextEntryId: null,
   foreverBoxRevisionByAgent: {},
+  vncThumbnailByAgent: {},
+  vncExitShortcut: readStoredVncExitShortcut(),
   toolDrawerEntry: null,
   toasts: [],
 
@@ -386,10 +419,24 @@ export const useUiStore = create<UiState>((set, get) => ({
         ? s.mountedWorkbenchTabs
         : [...s.mountedWorkbenchTabs, tabId];
       const prevParams = s.workbenchParams[tabId] ?? {};
+      const hasNavUpdate =
+        params !== undefined &&
+        (params.conversationId !== undefined ||
+          params.projectId !== undefined ||
+          params.subPath !== undefined ||
+          params.query !== undefined);
       const nextParams: WorkbenchTabParams = {
         ...prevParams,
         ...(params?.machineId !== undefined ? { machineId: params.machineId } : {}),
-        ...(params?.conversationId !== undefined ? { conversationId: params.conversationId } : {}),
+        ...(params?.conversationId !== undefined
+          ? { conversationId: params.conversationId || undefined }
+          : {}),
+        ...(params?.projectId !== undefined
+          ? { projectId: params.projectId || undefined }
+          : {}),
+        ...(params?.subPath !== undefined ? { subPath: params.subPath || undefined } : {}),
+        ...(params?.query !== undefined ? { query: params.query } : {}),
+        ...(hasNavUpdate ? { navNonce: Date.now() } : {}),
         ...(params?.prompt !== undefined
           ? { prompt: params.prompt, promptNonce: Date.now() }
           : {}),
@@ -453,16 +500,31 @@ export const useUiStore = create<UiState>((set, get) => ({
     set((s) =>
       s.appUpdateNotice ? { appUpdateNotice: { ...s.appUpdateNotice, dismissed: true } } : s,
     ),
-  openSettings: (section = 'account') => set({ settingsOpen: true, settingsSection: section }),
+  openSettings: (section = 'account', highlightItemId = null) =>
+    set((s) => ({
+      settingsOpen: true,
+      settingsSection: section,
+      settingsHighlightId: highlightItemId || null,
+      ...(highlightItemId ? { settingsHighlightSeq: s.settingsHighlightSeq + 1 } : {}),
+    })),
+  clearSettingsHighlight: () => set({ settingsHighlightId: null }),
   setUsageFilterAgentId: (usageFilterAgentId) => set({ usageFilterAgentId }),
   openFullUsage: (agentId = null) =>
     set({
       usageFilterAgentId: agentId ?? null,
       settingsSection: 'usage',
+      settingsHighlightId: null,
       settingsOpen: true,
     }),
-  closeSettings: () => set({ settingsOpen: false }),
-  openConnectors: (tab = 'catalog') => set({ connectorsOpen: true, connectorsTab: tab }),
+  closeSettings: () => set({ settingsOpen: false, settingsHighlightId: null }),
+  openConnectors: (tab = 'catalog') =>
+    tab === 'cua'
+      ? set({
+          connectorsOpen: false,
+          settingsSection: 'computers',
+          settingsOpen: true,
+        })
+      : set({ connectorsOpen: true, connectorsTab: tab }),
   closeConnectors: () => set({ connectorsOpen: false }),
   setCuaStatus: (cuaStatus) => set({ cuaStatus }),
   setPendingConnectLink: (pendingConnectLink) => set({ pendingConnectLink }),
@@ -551,11 +613,30 @@ export const useUiStore = create<UiState>((set, get) => ({
         [agentId]: (s.foreverBoxRevisionByAgent[agentId] ?? 0) + 1,
       },
     })),
+  setVncThumbnail: (agentId, dataUrl) => {
+    if (!agentId || !dataUrl || !dataUrl.startsWith('data:image/')) return;
+    set((s) => ({
+      vncThumbnailByAgent: {
+        ...s.vncThumbnailByAgent,
+        [agentId]: { dataUrl, updatedAtMs: Date.now() },
+      },
+    }));
+  },
+  setVncExitShortcut: (shortcut) => {
+    const clean = shortcut.trim() || DEFAULT_VNC_EXIT_SHORTCUT;
+    try {
+      localStorage.setItem('rokbot.vncExitShortcut', clean);
+    } catch {
+      // ignore storage errors
+    }
+    set({ vncExitShortcut: clean });
+  },
   setToolDrawerEntry: (toolDrawerEntry) => set({ toolDrawerEntry }),
   dismissOverlaysForNavigation: () =>
     set({
       workspaceMode: 'chat',
       settingsOpen: false,
+      settingsHighlightId: null,
       connectorsOpen: false,
       notificationsOpen: false,
       lightbox: null,
@@ -577,7 +658,9 @@ export const useUiStore = create<UiState>((set, get) => ({
       hiddenDrawerOpen: false,
       toolDrawerEntry: null,
     }),
-  pushToast: (message, tone = 'info') => {
+  pushToast: (message, tone = 'info', opts) => {
+    const durationMs = opts?.durationMs && opts.durationMs > 0 ? opts.durationMs : 3500;
+    const action = opts?.action;
     const existing = get().toasts.find((t) => t.message === message && t.tone === tone);
     if (existing) {
       const oldTimer = toastTimers.get(existing.id);
@@ -585,22 +668,22 @@ export const useUiStore = create<UiState>((set, get) => ({
       const nextTimer = setTimeout(() => {
         toastTimers.delete(existing.id);
         set((s) => ({ toasts: s.toasts.filter((t) => t.id !== existing.id) }));
-      }, 3500);
+      }, durationMs);
       toastTimers.set(existing.id, nextTimer);
       set((s) => ({
         toasts: [
           ...s.toasts.filter((t) => t.id !== existing.id),
-          { id: existing.id, message, tone },
+          { id: existing.id, message, tone, ...(action ? { action } : {}) },
         ],
       }));
       return;
     }
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    set((s) => ({ toasts: [...s.toasts.slice(-4), { id, message, tone }] }));
+    set((s) => ({ toasts: [...s.toasts.slice(-4), { id, message, tone, ...(action ? { action } : {}) }] }));
     const timer = setTimeout(() => {
       toastTimers.delete(id);
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 3500);
+    }, durationMs);
     toastTimers.set(id, timer);
   },
   dismissToast: (id) => {

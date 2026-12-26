@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
@@ -9,6 +10,7 @@ import {
   type BotAvatarStyle,
   type HostSettings,
   type LastEntry,
+  type LocalToolPermission,
   type ModelRoutingConfig,
   type NotificationSound,
   type PushMessageContent,
@@ -16,7 +18,9 @@ import {
 } from '@rokbot/protocol';
 import { openSqlite } from './schema.js';
 import { SearchIndex } from './search.js';
-import { badRequest } from '../util/http.js';
+import { newToken } from '../util/ids.js';
+import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
+import { badRequest, forbidden } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 
 export type UserRole = 'admin' | 'member';
@@ -91,6 +95,7 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = {
   mcpBoxServers: [],
   autoReviewInstructions: { isEnabled: false, allowInstructions: [], blockInstructions: [] },
   localToolPermission: 'ask',
+  highRiskCommandApprovalEnabled: true,
   webauthnProxyEnabled: true,
   pinnedAgentIds: [],
   sidebarSections: [],
@@ -122,6 +127,46 @@ export const USER_SCOPED_SETTING_KEYS = new Set<string>([
   'mainAgentId',
 ]);
 
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isLocalToolPermission(value: unknown): value is LocalToolPermission {
+  return value === 'always' || value === 'ask' || value === 'never';
+}
+
+export function isValidMachinePermissionKey(key: string): boolean {
+  return key.length > 0 && key.length <= 128 && !FORBIDDEN_RECORD_KEYS.has(key);
+}
+
+export function sanitizeLocalToolPermissionMap(raw: unknown): Record<string, LocalToolPermission> {
+  const clean: Record<string, LocalToolPermission> = Object.create(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...clean };
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmed = key.trim();
+    if (isValidMachinePermissionKey(trimmed) && isLocalToolPermission(value)) {
+      clean[trimmed] = value;
+    }
+  }
+  return { ...clean };
+}
+
+export function resolveLocalToolPermission(
+  settings: Pick<HostSettings, 'localToolPermission' | 'localToolPermissionByMachineId'>,
+  machineIds?: string | readonly (string | undefined | null)[],
+): LocalToolPermission {
+  const byMachine = sanitizeLocalToolPermissionMap(settings.localToolPermissionByMachineId);
+  const candidates = Array.isArray(machineIds) ? machineIds : machineIds ? [machineIds] : [];
+  for (const rawId of candidates) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (isValidMachinePermissionKey(id) && Object.prototype.hasOwnProperty.call(byMachine, id)) {
+      const mode = byMachine[id];
+      if (isLocalToolPermission(mode)) {
+        return mode;
+      }
+    }
+  }
+  return isLocalToolPermission(settings.localToolPermission) ? settings.localToolPermission : 'ask';
+}
+
 const OFF_CHAT_PREFIXES = ['voice:', 'meeting:', 'meeting-request:'];
 
 function isChatEntry(entry: TolerantTranscriptEntry): boolean {
@@ -133,6 +178,121 @@ function isChatEntry(entry: TolerantTranscriptEntry): boolean {
     return true;
   }
   return entry.kind === 'send-message' || entry.kind === 'user-attachment';
+}
+
+const APPROVAL_SEND_MESSAGE_TYPES = new Set([
+  'auto-review-approval',
+  'local-tool-permission',
+  'connector-grant',
+  'device-action-approval',
+  'approval',
+  'approval-request',
+]);
+
+function isOffChatChannel(ch: unknown): boolean {
+  return typeof ch === 'string' && (ch === 'voice' || OFF_CHAT_PREFIXES.some((p) => ch.startsWith(p)));
+}
+
+function nonEmptyTrimmedString(v: unknown): string {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : '';
+}
+
+function extractBotReplyPreview(entry: TolerantTranscriptEntry): string | null {
+  if (!entry || typeof entry !== 'object') return null;
+  if ((entry as { branched?: boolean }).branched === true) return null;
+  if (entry.kind === 'send-message') {
+    const msg = (entry as { message?: Record<string, unknown> }).message ?? {};
+    const msgType = typeof msg.type === 'string' ? msg.type : '';
+    if (APPROVAL_SEND_MESSAGE_TYPES.has(msgType)) return null;
+    const ch = (typeof msg.channel === 'string' ? msg.channel : undefined) ?? (entry as { channel?: string }).channel;
+    if (msgType !== 'voice-call-receipt' && isOffChatChannel(ch)) return null;
+    if (msgType === 'voice-call-receipt') {
+      return (nonEmptyTrimmedString(msg.summary) || nonEmptyTrimmedString(msg.content) || '[Voice call]').slice(0, 200);
+    }
+    const atts = Array.isArray(msg.attachments) ? (msg.attachments as Record<string, unknown>[]) : [];
+    if (msgType === 'image' || atts.length > 0) {
+      const firstAtt = atts[0];
+      const firstKind = firstAtt
+        ? String(firstAtt.kind ?? extensionToKind(String(firstAtt.fileName ?? ''), String(firstAtt.mimeType ?? '')))
+        : 'image';
+      return (
+        stripThinkTagBlocks(nonEmptyTrimmedString(msg.content)).trim() ||
+        nonEmptyTrimmedString(msg.caption) ||
+        nonEmptyTrimmedString(firstAtt?.transcript) ||
+        `[${firstKind}]`
+      ).slice(0, 200);
+    }
+    const text = stripThinkTagBlocks(String(msg.content ?? msg.text ?? msg.title ?? '')).trim();
+    return text ? text.slice(0, 200) : null;
+  }
+  if (entry.kind === 'message') {
+    const role = (entry as { role?: string }).role;
+    if (role === 'user' || role === 'system') return null;
+    if ((entry as { toAgent?: unknown }).toAgent != null) return null;
+    if ((entry as { fromAgent?: unknown }).fromAgent != null) return null;
+    if (isOffChatChannel((entry as { channel?: string }).channel)) return null;
+    const text = stripThinkTagBlocks(String((entry as { content?: string }).content ?? '')).trim();
+    return text ? text.slice(0, 200) : null;
+  }
+  if (entry.kind === 'agent-message') {
+    const msg = (entry as { message?: Record<string, unknown> }).message;
+    const text = stripThinkTagBlocks(
+      String(msg?.content ?? msg?.text ?? (entry as { content?: string }).content ?? ''),
+    ).trim();
+    return text ? text.slice(0, 200) : null;
+  }
+  if (entry.kind === 'render-card') {
+    const rec = entry as { title?: unknown; summary?: unknown; subtitle?: unknown };
+    return (
+      nonEmptyTrimmedString(rec.title) ||
+      nonEmptyTrimmedString(rec.summary) ||
+      nonEmptyTrimmedString(rec.subtitle) ||
+      '[Card]'
+    ).slice(0, 200);
+  }
+  if (entry.kind === 'voice-call-receipt') {
+    const rec = entry as { summary?: unknown };
+    return (nonEmptyTrimmedString(rec.summary) || '[Voice call]').slice(0, 200);
+  }
+  return null;
+}
+
+function isVisibleBotChatEntry(entry: TolerantTranscriptEntry): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  if ((entry as { branched?: boolean }).branched === true) return false;
+  if (entry.kind === 'send-message') {
+    const msg = (entry as { message?: Record<string, unknown> }).message ?? {};
+    const msgType = typeof msg.type === 'string' ? msg.type : '';
+    const ch = (typeof msg.channel === 'string' ? msg.channel : undefined) ?? (entry as { channel?: string }).channel;
+    if (msgType !== 'voice-call-receipt' && isOffChatChannel(ch)) return false;
+    const atts = Array.isArray(msg.attachments) ? (msg.attachments as Record<string, unknown>[]) : [];
+    if (
+      APPROVAL_SEND_MESSAGE_TYPES.has(msgType) ||
+      msgType === 'voice-call-receipt' ||
+      msgType === 'image' ||
+      msgType === 'widget' ||
+      msgType === 'form' ||
+      atts.length > 0
+    ) {
+      return true;
+    }
+    return stripThinkTagBlocks(String(msg.content ?? msg.text ?? msg.title ?? '')).trim().length > 0;
+  }
+  if (entry.kind === 'message') {
+    const role = (entry as { role?: string }).role;
+    if (role === 'user' || role === 'system') return false;
+    if ((entry as { toAgent?: unknown }).toAgent != null) return false;
+    if ((entry as { fromAgent?: unknown }).fromAgent != null) return false;
+    if (isOffChatChannel((entry as { channel?: string }).channel)) return false;
+    return stripThinkTagBlocks(String((entry as { content?: string }).content ?? '')).trim().length > 0;
+  }
+  return (
+    entry.kind === 'agent-message' ||
+    entry.kind === 'voice-call-receipt' ||
+    entry.kind === 'approval' ||
+    entry.kind === 'form' ||
+    entry.kind === 'render-card'
+  );
 }
 
 function extensionToKind(name: string, mime?: string): string {
@@ -343,6 +503,67 @@ export interface LibraryDocRow {
   updatedAtMs: number;
 }
 
+function sanitizeTranscriptEntryForRead(entry: TolerantTranscriptEntry): TolerantTranscriptEntry {
+  if (!entry || typeof entry !== 'object') return entry;
+  if (entry.kind === 'send-message') {
+    const rec = entry as Record<string, unknown>;
+    const msg = rec.message as Record<string, unknown> | undefined;
+    if (!msg || typeof msg !== 'object') return entry;
+    let nextMsg: Record<string, unknown> | null = null;
+    for (const key of ['content', 'text'] as const) {
+      const val = msg[key];
+      if (typeof val === 'string' && val.includes('<')) {
+        const cleaned = stripThinkTagBlocks(val);
+        if (cleaned !== val) {
+          if (!nextMsg) nextMsg = { ...msg };
+          nextMsg[key] = cleaned;
+        }
+      }
+    }
+    return nextMsg ? ({ ...rec, message: nextMsg } as TolerantTranscriptEntry) : entry;
+  }
+  if (entry.kind === 'message') {
+    const rec = entry as Record<string, unknown>;
+    if (rec.role !== 'assistant') return entry;
+    const content = rec.content;
+    if (typeof content === 'string' && content.includes('<')) {
+      const cleaned = stripThinkTagBlocks(content);
+      if (cleaned !== content) return { ...rec, content: cleaned } as TolerantTranscriptEntry;
+    }
+    return entry;
+  }
+  if (entry.kind === 'agent-message') {
+    const rec = entry as Record<string, unknown>;
+    let nextRec: Record<string, unknown> | null = null;
+    if (typeof rec.content === 'string' && rec.content.includes('<')) {
+      const cleaned = stripThinkTagBlocks(rec.content);
+      if (cleaned !== rec.content) {
+        nextRec = { ...rec, content: cleaned };
+      }
+    }
+    const msg = rec.message as Record<string, unknown> | undefined;
+    if (msg && typeof msg === 'object') {
+      let nextMsg: Record<string, unknown> | null = null;
+      for (const key of ['content', 'text'] as const) {
+        const val = msg[key];
+        if (typeof val === 'string' && val.includes('<')) {
+          const cleaned = stripThinkTagBlocks(val);
+          if (cleaned !== val) {
+            if (!nextMsg) nextMsg = { ...msg };
+            nextMsg[key] = cleaned;
+          }
+        }
+      }
+      if (nextMsg) {
+        if (!nextRec) nextRec = { ...rec };
+        nextRec.message = nextMsg;
+      }
+    }
+    return (nextRec ?? entry) as TolerantTranscriptEntry;
+  }
+  return entry;
+}
+
 function extractSearchableText(entry: TolerantTranscriptEntry): { text: string; role: 'user' | 'assistant' } | null {
   if (!entry || typeof entry !== 'object') return null;
   if ((entry as { branched?: boolean }).branched === true) return null;
@@ -351,7 +572,8 @@ function extractSearchableText(entry: TolerantTranscriptEntry): { text: string; 
     if (typeof ch === 'string' && OFF_CHAT_PREFIXES.some((p) => ch.startsWith(p))) return null;
     const roleRaw = (entry as { role?: string }).role;
     if (roleRaw === 'system') return null;
-    const text = String((entry as { content?: string }).content ?? '');
+    const rawText = String((entry as { content?: string }).content ?? '');
+    const text = roleRaw === 'assistant' ? stripThinkTagBlocks(rawText) : rawText;
     return text.trim() ? { text, role: roleRaw === 'user' ? 'user' : 'assistant' } : null;
   }
   if (entry.kind === 'send-message') {
@@ -362,7 +584,10 @@ function extractSearchableText(entry: TolerantTranscriptEntry): { text: string; 
     const parts: string[] = [];
     for (const key of ['content', 'text', 'title', 'caption'] as const) {
       const val = msg[key];
-      if (typeof val === 'string' && val.trim()) parts.push(val.trim());
+      if (typeof val === 'string' && val.trim()) {
+        const cleaned = key === 'content' || key === 'text' ? stripThinkTagBlocks(val).trim() : val.trim();
+        if (cleaned) parts.push(cleaned);
+      }
     }
     const combined = parts.join(' ').trim();
     return combined ? { text: combined, role: 'assistant' } : null;
@@ -377,7 +602,8 @@ function extractSearchableText(entry: TolerantTranscriptEntry): { text: string; 
           : typeof msg?.text === 'string'
             ? msg.text
             : '';
-    return raw.trim() ? { text: raw, role: 'assistant' } : null;
+    const cleaned = stripThinkTagBlocks(raw);
+    return cleaned.trim() ? { text: cleaned, role: 'assistant' } : null;
   }
   if (entry.kind === 'user-attachment') {
     const fn = String((entry as { file_name?: string }).file_name ?? '').trim();
@@ -519,6 +745,7 @@ export class HostDatabase {
       'CREATE INDEX IF NOT EXISTS idx_webhooks_agent_enabled ON webhooks(agent_id, enabled)',
       'CREATE INDEX IF NOT EXISTS idx_plugins_enabled ON plugins(enabled)',
       'CREATE INDEX IF NOT EXISTS idx_transcript_agent_ts ON transcript_entries(agent_id, timestamp_ms)',
+      'CREATE INDEX IF NOT EXISTS idx_transcript_agent_branched_kind_seq ON transcript_entries(agent_id, branched, kind, seq DESC)',
     ];
     for (const ddl of indexStatements) {
       try {
@@ -602,23 +829,14 @@ export class HostDatabase {
         );
     }
 
-    const existingCua = this.db.prepare('SELECT id FROM plugins WHERE id = ?').get('cua-driver');
-    if (!existingCua) {
-      this.db
-        .prepare(
-          `INSERT INTO plugins (
-             id, machine_id, name, description, icon, category, version,
-             experimental, third_party, removable, enabled, available, running,
-             has_ui, ui_json, capabilities_json, created_at_ms
-           ) VALUES (?, 'local', ?, ?, 'monitor', 'automation', '1.0.0', 0, 0, 0, 1, 1, 1, 0, NULL, ?, ?)`,
-        )
-        .run(
-          'cua-driver',
-          'CUA 图形驱动 / CUA GUI Driver',
-          'Built-in cleanroom Desktop CUA GUI automation, screen capture, input, and accessibility driver',
-          JSON.stringify(['cua', 'screen', 'input', 'accessibility']),
-          now,
-        );
+    const existingComputerControl = this.getJsonScope<{ enabled?: boolean }>('computer_control', {});
+    if (typeof existingComputerControl?.enabled !== 'boolean') {
+      const legacyCua = this.db.prepare('SELECT enabled FROM plugins WHERE id = ?').get('cua-driver') as
+        | { enabled: number }
+        | undefined;
+      this.setJsonScope('computer_control', {
+        enabled: legacyCua ? Boolean(legacyCua.enabled) : true,
+      });
     }
   }
 
@@ -868,21 +1086,58 @@ export class HostDatabase {
     return r ? this.mapAgentRecord(r) : null;
   }
 
-  listAgentRecordsForUser(userId: string, role: UserRole): AgentRecord[] {
-    const rows =
-      role === 'admin'
-        ? (this.db.prepare('SELECT * FROM agents ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[])
-        : (this.db
-            .prepare('SELECT * FROM agents WHERE owner_user_id = ? ORDER BY updated_at_ms DESC')
-            .all(userId) as Record<string, unknown>[]);
+  private getAvatarSecret(): string {
+    const cur = this.getJsonScope<{ key?: string }>('avatar_ticket_secret', {});
+    if (cur?.key && cur.key.length >= 16) return cur.key;
+    const key = newToken();
+    this.setJsonScope('avatar_ticket_secret', { key });
+    return key;
+  }
+
+  signAvatarUrl(agentId: string, version: number | string): string {
+    return createHmac('sha256', this.getAvatarSecret())
+      .update(`${agentId}|${String(version)}`)
+      .digest('hex')
+      .slice(0, 32);
+  }
+
+  verifyAvatarSig(agentId: string, version: number | string | null | undefined, sig: string | null | undefined): boolean {
+    if (!sig || version === null || version === undefined || version === '') return false;
+    const expected = this.signAvatarUrl(agentId, version);
+    if (sig.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < expected.length; i++) {
+      diff |= sig.charCodeAt(i) ^ expected.charCodeAt(i);
+    }
+    return diff === 0;
+  }
+
+  listOwnedAgentRecords(userId: string): AgentRecord[] {
+    if (!userId) return [];
+    const rows = this.db
+      .prepare('SELECT * FROM agents WHERE owner_user_id = ? ORDER BY updated_at_ms DESC')
+      .all(userId) as Record<string, unknown>[];
     return rows.map((r) => this.mapAgentRecord(r));
   }
 
-  canUserAccessAgent(userId: string, role: UserRole, agentId: string): AgentRecord | null {
+  listAllAgentRecords(filter?: { ownerUserId?: string }): AgentRecord[] {
+    const rows = filter?.ownerUserId
+      ? (this.db
+          .prepare('SELECT * FROM agents WHERE owner_user_id = ? ORDER BY updated_at_ms DESC')
+          .all(filter.ownerUserId) as Record<string, unknown>[])
+      : (this.db.prepare('SELECT * FROM agents ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[]);
+    return rows.map((r) => this.mapAgentRecord(r));
+  }
+
+  listAgentRecordsForUser(userId: string, _role: UserRole): AgentRecord[] {
+    // Strictly owner-scoped: even admins cannot read other users' Bots.
+    return this.listOwnedAgentRecords(userId);
+  }
+
+  canUserAccessAgent(userId: string, _role: UserRole, agentId: string): AgentRecord | null {
     const rec = this.getAgentRecord(agentId);
     if (!rec) return null;
-    if (role !== 'admin' && rec.ownerUserId !== userId) return null;
-    return rec;
+    return rec.ownerUserId === userId ? rec : null;
   }
 
   insertAgent(rec: AgentRecord, memberIds: string[] = []): void {
@@ -989,7 +1244,11 @@ export class HostDatabase {
 
   setActiveAgent(id: string): void {
     const tx = this.db.transaction(() => {
-      this.db.prepare('UPDATE agents SET is_active = 0').run();
+      const row = this.db.prepare('SELECT owner_user_id FROM agents WHERE id = ?').get(id) as
+        | { owner_user_id?: string }
+        | undefined;
+      if (!row?.owner_user_id) return;
+      this.db.prepare('UPDATE agents SET is_active = 0 WHERE owner_user_id = ?').run(row.owner_user_id);
       this.db.prepare('UPDATE agents SET is_active = 1 WHERE id = ?').run(id);
     });
     tx();
@@ -1052,16 +1311,27 @@ export class HostDatabase {
     let lastMessageId: string | null = null;
     let lastMessagePreview: string | null = null;
     let lastMessageAuthorId: string | null = null;
+    let lastMessagePreviewSource: 'user' | 'assistant' | null = null;
     let lastMessageAt: number | null = null;
 
     if (newestChat) {
       lastMessageAt = newestChat.timestampMs ?? null;
       lastMessageId = newestChat.id ?? null;
-      const author = (newestChat as { author?: { id?: string } }).author;
-      lastMessageAuthorId = typeof author?.id === 'string' && author.id.length > 0 ? author.id : null;
+      const isUserChat =
+        newestChat.kind === 'user-attachment' ||
+        (newestChat.kind === 'message' && (newestChat as { role?: string }).role === 'user');
+      if (isUserChat) {
+        lastMessageAuthorId = 'user';
+        lastMessagePreviewSource = 'user';
+      } else {
+        const author = (newestChat as { author?: { id?: string } }).author;
+        lastMessageAuthorId = typeof author?.id === 'string' && author.id.length > 0 ? author.id : null;
+        lastMessagePreviewSource = 'assistant';
+      }
 
       if (newestChat.kind === 'message') {
-        const text = String((newestChat as { content?: string }).content ?? '');
+        const rawText = String((newestChat as { content?: string }).content ?? '');
+        const text = isUserChat ? rawText : stripThinkTagBlocks(rawText);
         lastEntry = { kind: 'text', text };
         lastMessagePreview = text.slice(0, 200);
       } else if (newestChat.kind === 'send-message') {
@@ -1080,13 +1350,13 @@ export class HostDatabase {
           lastEntry = { kind: 'attachment', count: total, kinds };
           const nonEmptyStr = (v: unknown): string => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : '');
           const previewText =
-            nonEmptyStr(msg.content) ||
+            stripThinkTagBlocks(nonEmptyStr(msg.content)) ||
             nonEmptyStr(msg.caption) ||
             nonEmptyStr(atts[0]?.transcript) ||
             `[${kinds[0]?.kind ?? 'attachment'}]`;
           lastMessagePreview = previewText.slice(0, 200);
         } else {
-          const text = String(msg.content ?? msg.text ?? msg.title ?? '');
+          const text = stripThinkTagBlocks(String(msg.content ?? msg.text ?? msg.title ?? ''));
           lastEntry = { kind: 'text', text };
           lastMessagePreview = text.slice(0, 200);
         }
@@ -1179,6 +1449,8 @@ export class HostDatabase {
       }
     }
 
+    const ownerUser = rec.ownerUserId ? this.getUserById(rec.ownerUserId) : null;
+    const avatarSig = hasAvatarFile ? this.signAvatarUrl(rec.id, rec.avatarVersion) : '';
     return {
       id: rec.id,
       name: rec.name,
@@ -1186,8 +1458,10 @@ export class HostDatabase {
       description: rec.description,
       instructions: rec.instructions ?? '',
       role: rec.role,
+      ownerUserId: rec.ownerUserId,
+      ...(ownerUser ? { ownerUsername: ownerUser.username, ownerDisplayName: ownerUser.displayName } : {}),
       avatarDataUrl,
-      avatarUrl: hasAvatarFile ? `/avatars/${rec.id}?v=${rec.avatarVersion}` : null,
+      avatarUrl: hasAvatarFile ? `/avatars/${encodeURIComponent(rec.id)}?v=${rec.avatarVersion}&sig=${avatarSig}` : null,
       avatarVersion: hasAvatarFile ? rec.avatarVersion : null,
       avatarShape: rec.avatarShape,
       avatarColor: rec.avatarColor,
@@ -1202,7 +1476,7 @@ export class HostDatabase {
       lastEntry,
       lastMessageId,
       lastMessagePreview,
-      lastMessagePreviewSource: null,
+      lastMessagePreviewSource,
       lastMessageAuthorId,
       lastMessageAt,
       pushMessageContent,
@@ -1362,6 +1636,68 @@ export class HostDatabase {
     return row.m + 1;
   }
 
+  getLatestVisibleBotEntryTimestampMsAfterSeq(agentId: string, afterSeq: number): number | null {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json, timestamp_ms FROM transcript_entries
+         WHERE agent_id = ? AND seq > ? AND branched = 0
+         ORDER BY seq DESC LIMIT 200`,
+      )
+      .all(agentId, afterSeq) as Array<{ payload_json: string; timestamp_ms: number }>;
+    for (const row of rows) {
+      const parsed = safeJsonParse<TolerantTranscriptEntry | null>(row.payload_json, null);
+      if (parsed && isVisibleBotChatEntry(parsed)) {
+        return typeof parsed.timestampMs === 'number' && Number.isFinite(parsed.timestampMs)
+          ? parsed.timestampMs
+          : Number(row.timestamp_ms ?? 0);
+      }
+    }
+    return null;
+  }
+
+  getLatestVisibleBotReplyAfterSeq(
+    agentId: string,
+    afterSeq: number,
+  ): { timestampMs: number; preview: string } | null {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json, timestamp_ms FROM transcript_entries
+         WHERE agent_id = ? AND seq > ? AND branched = 0
+         ORDER BY seq DESC LIMIT 200`,
+      )
+      .all(agentId, afterSeq) as Array<{ payload_json: string; timestamp_ms: number }>;
+    for (const row of rows) {
+      const parsed = safeJsonParse<TolerantTranscriptEntry | null>(row.payload_json, null);
+      if (!parsed) continue;
+      const preview = extractBotReplyPreview(parsed);
+      if (preview !== null) {
+        const timestampMs =
+          typeof parsed.timestampMs === 'number' && Number.isFinite(parsed.timestampMs)
+            ? parsed.timestampMs
+            : Number(row.timestamp_ms ?? 0);
+        return { timestampMs, preview };
+      }
+    }
+    return null;
+  }
+
+  /** Who posted what (`send-message`) after `afterSeq`, oldest first. `text` is empty for cards and files. */
+  listBotPostsAfterSeq(agentId: string, afterSeq: number): Array<{ authorId: string | null; text: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM transcript_entries
+         WHERE agent_id = ? AND seq > ? AND branched = 0 AND kind = 'send-message'
+         ORDER BY seq`,
+      )
+      .all(agentId, afterSeq) as Array<{ payload_json: string }>;
+    return rows.map((row) => {
+      const post = safeJsonParse<{ author?: { id?: unknown }; message?: { content?: unknown } }>(row.payload_json, {});
+      const authorId = post.author?.id;
+      const text = post.message?.content;
+      return { authorId: typeof authorId === 'string' ? authorId : null, text: typeof text === 'string' ? text : '' };
+    });
+  }
+
   appendTranscriptEntry(agentId: string, entry: TolerantTranscriptEntry): TolerantTranscriptEntry {
     const tx = this.db.transaction(() => {
       const seq = typeof entry.seq === 'number' && entry.seq > 0 ? entry.seq : this.nextSeq(agentId);
@@ -1455,7 +1791,7 @@ export class HostDatabase {
     const hasMore = rows.length > capped;
     const sliced = hasMore ? rows.slice(0, capped) : rows;
     sliced.reverse(); // ascending by seq
-    const entries = sliced.map((r) => JSON.parse(r.payload_json) as TolerantTranscriptEntry);
+    const entries = sliced.map((r) => sanitizeTranscriptEntryForRead(JSON.parse(r.payload_json) as TolerantTranscriptEntry));
     const nextBeforeSeq = hasMore && entries.length > 0 ? entries[0]!.seq : undefined;
     return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
   }
@@ -1608,7 +1944,7 @@ export class HostDatabase {
         const isErr = r.payload_json.includes('"status":"error"');
         if (!isErr && r.seq !== latestTurnRowSeq) continue;
       }
-      entries.push(JSON.parse(r.payload_json) as TolerantTranscriptEntry);
+      entries.push(sanitizeTranscriptEntryForRead(JSON.parse(r.payload_json) as TolerantTranscriptEntry));
     }
 
     return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
@@ -1749,6 +2085,105 @@ export class HostDatabase {
     });
   }
 
+  searchMediaEntries(params: {
+    allowedAgentIds: string[];
+    query?: string;
+    kinds?: Set<string> | null;
+    limit: number;
+    cursorOffset: number;
+  }) {
+    return this.search.searchMedia(params);
+  }
+
+  listCanvasAnnotations(canvasId: string): Array<{
+    id: string;
+    canvasId: string;
+    userId: string;
+    xPct: number;
+    yPct: number;
+    selector: string;
+    comment: string;
+    status: 'open' | 'resolved';
+    createdAtMs: number;
+  }> {
+    const rows = this.db
+      .prepare('SELECT * FROM canvas_annotations WHERE canvas_id = ? ORDER BY created_at_ms ASC')
+      .all(canvasId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      canvasId: String(r.canvas_id),
+      userId: String(r.user_id),
+      xPct: Number(r.x_pct),
+      yPct: Number(r.y_pct),
+      selector: String(r.selector ?? ''),
+      comment: String(r.comment ?? ''),
+      status: r.status === 'resolved' ? 'resolved' : 'open',
+      createdAtMs: Number(r.created_at_ms),
+    }));
+  }
+
+  createCanvasAnnotation(input: {
+    canvasId: string;
+    userId: string;
+    xPct: number;
+    yPct: number;
+    selector?: string;
+    comment: string;
+  }) {
+    const id = `cann-${uuid().slice(0, 12)}`;
+    const now = Date.now();
+    const xPct = Math.max(0, Math.min(100, Number(input.xPct)));
+    const yPct = Math.max(0, Math.min(100, Number(input.yPct)));
+    const selector = String(input.selector ?? '').slice(0, 240);
+    const comment = String(input.comment ?? '').trim().slice(0, 2000);
+    this.db
+      .prepare(
+        `INSERT INTO canvas_annotations (id, canvas_id, user_id, x_pct, y_pct, selector, comment, status, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+      )
+      .run(id, input.canvasId, input.userId, xPct, yPct, selector, comment, now);
+    return {
+      id,
+      canvasId: input.canvasId,
+      userId: input.userId,
+      xPct,
+      yPct,
+      selector,
+      comment,
+      status: 'open' as const,
+      createdAtMs: now,
+    };
+  }
+
+  updateCanvasAnnotationStatus(canvasId: string, annotationId: string, status: 'open' | 'resolved') {
+    const res = this.db
+      .prepare('UPDATE canvas_annotations SET status = ? WHERE canvas_id = ? AND id = ?')
+      .run(status, canvasId, annotationId);
+    if (res.changes === 0) return null;
+    const r = this.db
+      .prepare('SELECT * FROM canvas_annotations WHERE canvas_id = ? AND id = ?')
+      .get(canvasId, annotationId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      canvasId: String(r.canvas_id),
+      userId: String(r.user_id),
+      xPct: Number(r.x_pct),
+      yPct: Number(r.y_pct),
+      selector: String(r.selector ?? ''),
+      comment: String(r.comment ?? ''),
+      status: (r.status === 'resolved' ? 'resolved' : 'open') as 'open' | 'resolved',
+      createdAtMs: Number(r.created_at_ms),
+    };
+  }
+
+  deleteCanvasAnnotation(canvasId: string, annotationId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM canvas_annotations WHERE canvas_id = ? AND id = ?')
+      .run(canvasId, annotationId);
+    return res.changes > 0;
+  }
+
   clearTranscript(agentId: string): void {
     this.db.prepare('DELETE FROM transcript_entries WHERE agent_id = ?').run(agentId);
     this.search.removeAgent(agentId);
@@ -1778,6 +2213,7 @@ export class HostDatabase {
       allowInstructions: Array.isArray(rawAuto?.allowInstructions) ? rawAuto.allowInstructions.map(String) : [],
       blockInstructions: Array.isArray(rawAuto?.blockInstructions) ? rawAuto.blockInstructions.map(String) : [],
     };
+    merged.highRiskCommandApprovalEnabled = globalSettings.highRiskCommandApprovalEnabled !== false;
     if (!Array.isArray(merged.pinnedAgentIds)) {
       merged.pinnedAgentIds = [];
     }
@@ -1793,6 +2229,26 @@ export class HostDatabase {
     if (!Array.isArray(merged.collapsedSectionIds)) {
       merged.collapsedSectionIds = [];
     }
+    if (merged.localToolPermissionByMachineId !== undefined) {
+      const sanitized = sanitizeLocalToolPermissionMap(merged.localToolPermissionByMachineId);
+      const user = this.getUserById(userId);
+      if (user && user.role !== 'admin') {
+        const ownedRows = this.db
+          .prepare('SELECT id FROM registered_computers WHERE user_id = ?')
+          .all(userId) as Array<{ id: string }>;
+        const ownedIds = new Set(ownedRows.map((r) => r.id));
+        const scoped: Record<string, LocalToolPermission> = {};
+        for (const [mid, mode] of Object.entries(sanitized)) {
+          if (ownedIds.has(mid)) {
+            scoped[mid] = mode;
+          }
+        }
+        merged.localToolPermissionByMachineId = scoped;
+      } else {
+        merged.localToolPermissionByMachineId = sanitized;
+      }
+    }
+    delete (merged as Record<string, unknown>).localToolPermissionMachineId;
     return merged;
   }
 
@@ -1812,9 +2268,17 @@ export class HostDatabase {
 
     let globalDirty = false;
     let userDirty = false;
+    let memberOwnedMachineUpdated = false;
+    const hasMachineIdParam = patch.localToolPermissionMachineId !== undefined;
+    const rawMachineId =
+      typeof patch.localToolPermissionMachineId === 'string' ? patch.localToolPermissionMachineId.trim() : '';
+    if (hasMachineIdParam && (!rawMachineId || !isValidMachinePermissionKey(rawMachineId))) {
+      throw badRequest('localToolPermissionMachineId is invalid');
+    }
+    const targetMachineId = rawMachineId;
 
     for (const [k, v] of Object.entries(patch)) {
-      if (v === undefined) continue;
+      if (v === undefined || k === 'localToolPermissionMachineId') continue;
       if (USER_SCOPED_SETTING_KEYS.has(k)) {
         if (k === 'sidebarSections') {
           userSettings[k] = normalizeSidebarSections(v, { strictLength: true });
@@ -1839,9 +2303,74 @@ export class HostDatabase {
         userDirty = true;
         fields.push(k);
       } else if (role === 'admin') {
+        if (k === 'highRiskCommandApprovalEnabled' && typeof v !== 'boolean') {
+          throw badRequest('highRiskCommandApprovalEnabled must be a boolean');
+        }
+        if (k === 'localToolPermission') {
+          if (!isLocalToolPermission(v)) {
+            throw badRequest('localToolPermission must be one of: always, ask, never');
+          }
+          delete globalSettings.localToolPermissionMachineId;
+          if (targetMachineId) {
+            globalSettings.localToolPermissionByMachineId = {
+              ...sanitizeLocalToolPermissionMap(globalSettings.localToolPermissionByMachineId),
+              [targetMachineId]: v,
+            };
+            globalDirty = true;
+            fields.push('localToolPermissionByMachineId');
+          } else {
+            globalSettings.localToolPermission = v;
+            globalDirty = true;
+            fields.push('localToolPermission');
+          }
+          continue;
+        }
+        if (k === 'localToolPermissionByMachineId') {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) {
+            throw badRequest('localToolPermissionByMachineId must be an object');
+          }
+          const entries = Object.entries(v as Record<string, unknown>);
+          if (entries.length > 500) {
+            throw badRequest('localToolPermissionByMachineId has too many entries');
+          }
+          const validated: Record<string, LocalToolPermission> = {};
+          for (const [mk, mv] of entries) {
+            const trimmedKey = mk.trim();
+            if (!isValidMachinePermissionKey(trimmedKey)) {
+              throw badRequest(`Invalid machineId in localToolPermissionByMachineId: ${mk}`);
+            }
+            if (!isLocalToolPermission(mv)) {
+              throw badRequest(`Invalid permission for machineId ${trimmedKey}`);
+            }
+            validated[trimmedKey] = mv;
+          }
+          delete globalSettings.localToolPermissionMachineId;
+          globalSettings.localToolPermissionByMachineId = validated;
+          globalDirty = true;
+          fields.push('localToolPermissionByMachineId');
+          continue;
+        }
         globalSettings[k] = v;
         globalDirty = true;
         fields.push(k);
+      } else if (k === 'localToolPermission' && targetMachineId) {
+        if (!isLocalToolPermission(v)) {
+          throw badRequest('localToolPermission must be one of: always, ask, never');
+        }
+        const owned = this.db
+          .prepare('SELECT user_id FROM registered_computers WHERE id = ?')
+          .get(targetMachineId) as { user_id: string | null } | undefined;
+        if (!owned || owned.user_id !== userId) {
+          throw forbidden(`Access denied to computer ${targetMachineId}`);
+        }
+        delete globalSettings.localToolPermissionMachineId;
+        globalSettings.localToolPermissionByMachineId = {
+          ...sanitizeLocalToolPermissionMap(globalSettings.localToolPermissionByMachineId),
+          [targetMachineId]: v,
+        };
+        globalDirty = true;
+        memberOwnedMachineUpdated = true;
+        fields.push('localToolPermissionByMachineId');
       }
     }
 
@@ -1860,7 +2389,11 @@ export class HostDatabase {
         .run(`user:${userId}`, JSON.stringify(userSettings), now);
     }
 
-    return { settings: this.getHostSettings(userId), fields, userScopedOnly: userDirty && !globalDirty };
+    return {
+      settings: this.getHostSettings(userId),
+      fields,
+      userScopedOnly: (userDirty || memberOwnedMachineUpdated) && role !== 'admin' ? true : userDirty && !globalDirty,
+    };
   }
 
   /* ---------------------------- Agent Tasks & Progress ---------------------------- */
@@ -2339,8 +2872,12 @@ export class HostDatabase {
     return path.join(this.agentsDir, agentId, 'memory', 'profile.md');
   }
 
-  getUserMemoryPath(): string {
-    return path.join(this.userMemoryDir, 'profile.md');
+  getUserMemoryPath(userId?: string): string {
+    if (!userId) {
+      return path.join(this.userMemoryDir, 'profile.md');
+    }
+    const safeUserId = userId.replace(/[^A-Za-z0-9._-]/g, '_');
+    return path.join(this.userMemoryDir, `${safeUserId}.md`);
   }
 
   getAgentMemory(agentId: string): { agentId: string; content: string; updatedAtMs: number } {
@@ -2384,7 +2921,7 @@ export class HostDatabase {
     if (row) {
       return { userId, content: row.content, updatedAtMs: Number(row.updated_at_ms) };
     }
-    const diskPath = this.getUserMemoryPath();
+    const diskPath = this.getUserMemoryPath(userId);
     if (fs.existsSync(diskPath)) {
       try {
         const content = fs.readFileSync(diskPath, 'utf8');
@@ -2392,6 +2929,20 @@ export class HostDatabase {
         return { userId, content, updatedAtMs: Math.round(st.mtimeMs) };
       } catch {
         // ignore disk read errors
+      }
+    }
+    // Legacy global profile.md fallback is strictly limited to the primary admin account (never members).
+    const firstAdmin = this.getFirstAdminUser();
+    if (firstAdmin && firstAdmin.id === userId) {
+      const legacyPath = path.join(this.userMemoryDir, 'profile.md');
+      if (fs.existsSync(legacyPath)) {
+        try {
+          const content = fs.readFileSync(legacyPath, 'utf8');
+          const st = fs.statSync(legacyPath);
+          return { userId, content, updatedAtMs: Math.round(st.mtimeMs) };
+        } catch {
+          // ignore
+        }
       }
     }
     return { userId, content: '', updatedAtMs: 0 };
@@ -2405,7 +2956,7 @@ export class HostDatabase {
          ON CONFLICT(user_id) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms`,
       )
       .run(userId, content, now);
-    const diskPath = this.getUserMemoryPath();
+    const diskPath = this.getUserMemoryPath(userId);
     fs.mkdirSync(path.dirname(diskPath), { recursive: true });
     fs.writeFileSync(diskPath, content, 'utf8');
     return { userId, content, updatedAtMs: now };
@@ -2789,5 +3340,153 @@ export class HostDatabase {
       })(),
       createdAtMs: Number(r.created_at_ms),
     }));
+  }
+
+  /* ------------------------------ User Quotas ------------------------------ */
+
+  getUserQuota(userId: string): {
+    userId: string;
+    enabled: boolean;
+    allowedProfileIds: string[] | null;
+    allowedProviderIds: string[] | null;
+    dailySpendLimitUsd: number | null;
+    monthlySpendLimitUsd: number | null;
+    dailyTokenLimit: number | null;
+    concurrencyLimit: number | null;
+    mediaRpmLimit: number | null;
+    updatedAtMs: number;
+  } {
+    const row = this.db
+      .prepare('SELECT * FROM user_quotas WHERE user_id = ?')
+      .get(userId) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        userId,
+        enabled: true,
+        allowedProfileIds: null,
+        allowedProviderIds: null,
+        dailySpendLimitUsd: null,
+        monthlySpendLimitUsd: null,
+        dailyTokenLimit: null,
+        concurrencyLimit: null,
+        mediaRpmLimit: null,
+        updatedAtMs: 0,
+      };
+    }
+    const parseOptArr = (raw: unknown): string[] | null => {
+      if (typeof raw !== 'string' || !raw.trim()) return null;
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map(String) : null;
+      } catch {
+        return null;
+      }
+    };
+    const parseOptNum = (raw: unknown): number | null =>
+      typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+    return {
+      userId,
+      enabled: row.enabled !== 0,
+      allowedProfileIds: parseOptArr(row.allowed_profile_ids_json),
+      allowedProviderIds: parseOptArr(row.allowed_provider_ids_json),
+      dailySpendLimitUsd: parseOptNum(row.daily_spend_limit_usd),
+      monthlySpendLimitUsd: parseOptNum(row.monthly_spend_limit_usd),
+      dailyTokenLimit: parseOptNum(row.daily_token_limit),
+      concurrencyLimit: parseOptNum(row.concurrency_limit),
+      mediaRpmLimit: parseOptNum(row.media_rpm_limit),
+      updatedAtMs: Number(row.updated_at_ms ?? 0),
+    };
+  }
+
+  setUserQuota(
+    userId: string,
+    patch: {
+      enabled?: boolean;
+      allowedProfileIds?: string[] | null;
+      allowedProviderIds?: string[] | null;
+      dailySpendLimitUsd?: number | null;
+      monthlySpendLimitUsd?: number | null;
+      dailyTokenLimit?: number | null;
+      concurrencyLimit?: number | null;
+      mediaRpmLimit?: number | null;
+    },
+  ) {
+    const cur = this.getUserQuota(userId);
+    const now = Date.now();
+    const next = {
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+      allowedProfileIds:
+        patch.allowedProfileIds !== undefined ? patch.allowedProfileIds : cur.allowedProfileIds,
+      allowedProviderIds:
+        patch.allowedProviderIds !== undefined ? patch.allowedProviderIds : cur.allowedProviderIds,
+      dailySpendLimitUsd:
+        patch.dailySpendLimitUsd !== undefined ? patch.dailySpendLimitUsd : cur.dailySpendLimitUsd,
+      monthlySpendLimitUsd:
+        patch.monthlySpendLimitUsd !== undefined ? patch.monthlySpendLimitUsd : cur.monthlySpendLimitUsd,
+      dailyTokenLimit:
+        patch.dailyTokenLimit !== undefined ? patch.dailyTokenLimit : cur.dailyTokenLimit,
+      concurrencyLimit:
+        patch.concurrencyLimit !== undefined ? patch.concurrencyLimit : cur.concurrencyLimit,
+      mediaRpmLimit:
+        patch.mediaRpmLimit !== undefined ? patch.mediaRpmLimit : cur.mediaRpmLimit,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO user_quotas (
+           user_id, enabled, allowed_profile_ids_json, allowed_provider_ids_json,
+           daily_spend_limit_usd, monthly_spend_limit_usd, daily_token_limit,
+           concurrency_limit, media_rpm_limit, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           enabled = excluded.enabled,
+           allowed_profile_ids_json = excluded.allowed_profile_ids_json,
+           allowed_provider_ids_json = excluded.allowed_provider_ids_json,
+           daily_spend_limit_usd = excluded.daily_spend_limit_usd,
+           monthly_spend_limit_usd = excluded.monthly_spend_limit_usd,
+           daily_token_limit = excluded.daily_token_limit,
+           concurrency_limit = excluded.concurrency_limit,
+           media_rpm_limit = excluded.media_rpm_limit,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        userId,
+        next.enabled ? 1 : 0,
+        next.allowedProfileIds !== null ? JSON.stringify(next.allowedProfileIds) : null,
+        next.allowedProviderIds !== null ? JSON.stringify(next.allowedProviderIds) : null,
+        next.dailySpendLimitUsd,
+        next.monthlySpendLimitUsd,
+        next.dailyTokenLimit,
+        next.concurrencyLimit,
+        next.mediaRpmLimit,
+        now,
+      );
+    return this.getUserQuota(userId);
+  }
+
+  getUserSpendAndTokens(userId: string, sinceMs: number): { spendUsd: number; totalTokens: number } {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS spend_usd,
+           COALESCE(SUM(input_tokens + output_tokens + cached_tokens + reasoning_tokens), 0) AS total_tokens
+         FROM token_usage_events
+         WHERE user_id = ? AND created_at_ms >= ?`,
+      )
+      .get(userId, sinceMs) as { spend_usd?: number; total_tokens?: number } | undefined;
+    return {
+      spendUsd: Number(row?.spend_usd ?? 0),
+      totalTokens: Number(row?.total_tokens ?? 0),
+    };
+  }
+
+  getProviderSpendUsd(providerId: string, sinceMs: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS spend_usd
+         FROM token_usage_events
+         WHERE provider_id = ? AND created_at_ms >= ?`,
+      )
+      .get(providerId, sinceMs) as { spend_usd?: number } | undefined;
+    return Number(row?.spend_usd ?? 0);
   }
 }

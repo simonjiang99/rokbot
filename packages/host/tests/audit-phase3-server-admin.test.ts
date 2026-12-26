@@ -183,23 +183,22 @@ describe('Phase 3 audit regressions: server hardening, auth/IDOR, OAuth, and Adm
 
   it('updates OAuth credentials in place on refreshAccountToken without duplicating accounts', async () => {
     const { server, admin } = await bootServer();
-    const tokenSrv = http.createServer((req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ access_token: 'refreshed-tok', refresh_token: 'ref-2', expires_in: 7200 }));
-    });
-    await new Promise<void>((r) => tokenSrv.listen(0, '127.0.0.1', () => r()));
-    cleanups.push(() => new Promise<void>((r) => tokenSrv.close(() => r())));
-    const tokPort = (tokenSrv.address() as { port: number }).port;
-
     server.connectors.installConnector({ id: 'gh-oauth', name: 'GH OAuth', kind: 'oauth' });
     const created = server.connectors.addAccount('gh-oauth', {
       label: 'Work Account',
       accessToken: 'initial-tok',
       refreshToken: 'ref-1',
-      extraCredentials: { tokenUrl: `http://127.0.0.1:${tokPort}/token`, clientId: 'cid-1' },
+      extraCredentials: { tokenUrl: 'https://oauth.example.com/token', clientId: 'cid-1' },
     });
 
-    const mgr = new OAuthPkceManager(server.db, server.connectors);
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ access_token: 'refreshed-tok', refresh_token: 'ref-2', expires_in: 7200 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    const mgr = new OAuthPkceManager(server.db, server.connectors, mockFetch, async () => [
+      { address: '93.184.216.34' },
+    ]);
     expect(() =>
       mgr.startAuthorization({
         userId: admin.id,
@@ -216,6 +215,7 @@ describe('Phase 3 audit regressions: server hardening, auth/IDOR, OAuth, and Adm
     const creds = server.connectors.getAccountCredentials(created.id);
     expect(creds.accessToken).toBe('refreshed-tok');
     expect(creds.refreshToken).toBe('ref-2');
+    void http;
   });
 
   it('supports /admin/api/agents/:id/vnc-ticket and /admin/api/proactive/settings flat+nested schemas', async () => {
@@ -262,5 +262,59 @@ describe('Phase 3 audit regressions: server hardening, auth/IDOR, OAuth, and Adm
     expect(flatJson.settings.quietHours.start).toBe('23:15');
     expect(flatJson.settings.minIntervalMinutes).toBe(120);
     expect(flatJson.settings.maxDailyPerBot).toBe(2);
+  });
+
+  it('passes authenticated admin context and OAuth manager to /admin/api/connectors/*', async () => {
+    const { server, adminCookie } = await bootServer();
+
+    const catalogRes = await fetch(`${server.url}/admin/api/connectors/catalog`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(catalogRes.status).toBe(200);
+    const catalogJson = (await catalogRes.json()) as { items: Array<{ id: string }> };
+    expect(catalogJson.items.some((item) => item.id === 'mcp-git')).toBe(true);
+    expect(catalogJson.items.some((item) => item.id === 'mcp-filesystem')).toBe(true);
+
+    const installRes = await fetch(`${server.url}/admin/api/connectors`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json', 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({
+        id: 'mcp-git',
+        catalogId: 'mcp-git',
+        name: 'Git 仓库 MCP',
+        kind: 'mcp-stdio',
+        category: 'local',
+        enabled: true,
+      }),
+    });
+    expect(installRes.status).toBe(201);
+    const installJson = (await installRes.json()) as { ok: boolean; connector: { id: string; enabled: boolean } };
+    expect(installJson.ok).toBe(true);
+    expect(installJson.connector.id).toBe('mcp-git');
+    expect(installJson.connector.enabled).toBe(true);
+
+    const exportRes = await fetch(`${server.url}/admin/api/connectors/export`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(exportRes.status).toBe(200);
+
+    const oauthRes = await fetch(`${server.url}/admin/api/connectors/gmail/authorize`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json', 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        clientId: 'test-client-id',
+      }),
+    });
+    expect(oauthRes.status).toBe(200);
+    const oauthJson = (await oauthRes.json()) as { ok: boolean; authorizeUrl: string };
+    expect(oauthJson.ok).toBe(true);
+    expect(oauthJson.authorizeUrl).toContain('accounts.google.com');
+
+    const delRes = await fetch(`${server.url}/admin/api/connectors/mcp-git`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie, 'x-rokbot-csrf': '1' },
+    });
+    expect(delRes.status).toBe(200);
   });
 });

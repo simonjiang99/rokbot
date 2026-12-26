@@ -18,6 +18,109 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.2.0',
+    date: '2026-12-27',
+    highlightsZh: [
+      'Host v0.2.0 原生多模态识图门控与「语音与媒体」多接入重构：支持原生视觉的模型直接识图，自动隐藏冗余外部识图工具；每项语音与媒体能力均支持主选 / 次选 / 备用多接入配置、故障自动切换与折叠卡片一键切换。',
+      '全新 Native CUA v2、Canvas 批注能力与全局设置模糊搜索；桌面端 Spotlight 浮窗全面升级，支持指点屏幕对话、语音通话与快捷入口。',
+      '新增 OAuth 2.1 DCR / Composio 与对话内连接器授权卡片、Decision 模型与自适应路由、7 档可视化 Routine 定时任务编排，并加固 Tailcat 节点就绪与故障切换及客户端自动更新体验。',
+    ],
+    highlightsEn: [
+      'Host v0.2.0 introduces native multimodal vision gating (vision-capable models inspect images directly while redundant external vision tools are hidden automatically) and redesigns Voice & Media with multi-connection primary/secondary/backup failover and collapsible quick-switch cards.',
+      'Ships Native CUA v2, Canvas annotations, and fuzzy Settings search, plus an upgraded Desktop Spotlight floating experience with Point-and-Chat, Voice Call, and quick access.',
+      'Adds OAuth 2.1 DCR / Composio and in-chat connector authorization cards, Decision model & adaptive routing, a visual 7-tier Routine scheduler, and hardened Tailcat peer readiness/failover and updater flows.',
+    ],
+    items: [
+      {
+        zh: 'Host v0.2.0 原生多模态识图门控与「语音与媒体」多接入重构：支持原生视觉的模型直接识图，自动隐藏冗余外部识图工具；每项语音与媒体能力均支持主选 / 次选 / 备用多接入配置、故障自动切换与折叠卡片一键切换。',
+        en: 'Host v0.2.0 introduces native multimodal vision gating (vision-capable models inspect images directly while redundant external vision tools are hidden automatically) and redesigns Voice & Media with multi-connection primary/secondary/backup failover and collapsible quick-switch cards.',
+        platforms: ['all'],
+      },
+      {
+        zh: '全新 Native CUA v2、Canvas 批注能力与全局设置模糊搜索，大幅提升复杂任务交互效率。',
+        en: 'Ships Native CUA v2, Canvas annotations, and fuzzy Settings search for smoother multi-step workflows.',
+        platforms: ['all'],
+      },
+      {
+        zh: '桌面端 Spotlight 浮窗全面升级，支持指点屏幕对话、语音通话与快捷入口，并完善客户端自动更新体验。',
+        en: 'Upgraded Desktop Spotlight floating experience with Point-and-Chat, Voice Call, and quick access, along with improved in-app auto-update flows.',
+        platforms: ['desktop'],
+      },
+      {
+        zh: '新增 OAuth 2.1 DCR / Composio 与对话内连接器授权卡片、Decision 模型与自适应路由、7 档可视化 Routine 定时任务编排，并加固 Tailcat 节点就绪与故障切换稳定性。',
+        en: 'Adds OAuth 2.1 DCR / Composio and in-chat connector authorization cards, Decision model & adaptive routing, a visual 7-tier Routine scheduler, and hardened Tailcat peer readiness/failover.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
+    version: '0.1.31',
+    date: '2026-12-26',
+    highlightsZh: [
+      'Host v0.1.24 多租户权限与隔离体系全面重构：严守数据面与控制面分离（管理员日常聊天默认仅展示自己的 Bot，新增只读租户视角切换器）、Fail-Closed 权限模型、全链路 SSRF/本地 MCP/插件/CUA/Canvas/Box/记忆隔离、每用户配额与高风险命令审批防绕过。',
+      '移除聊天文件 25 MB / 200 MB 上传上限：Host 改为分片流式落盘校验与 Box 流式同步，各客户端同步放开大文件聊天上传。',
+      '全端权限门控与账号切换缓存清理机制对齐，确保多租户切换与受限角色访问行为一致。',
+    ],
+    highlightsEn: [
+      'Host v0.1.24 overhauls multi-tenant permissions and isolation: strict data-plane vs. control-plane split (admins see only their own Bots by default with an optional read-only tenant inspection switcher), fail-closed authorization, full SSRF/local-MCP/plugin/CUA/Canvas/Box/memory isolation, per-user quotas, and non-bypassable high-risk shell guardrails for members.',
+      'Removed the 25 MB / 200 MB chat file upload limits: Host now commits chunked uploads via streaming disk writes and streams Box attachment sync, unlocking large chat file uploads across all clients.',
+      'Aligned fail-closed role checks and account-switch cache purging across clients for consistent multi-tenant isolation.',
+    ],
+    items: [
+      {
+        zh: 'Host v0.1.24 多租户权限与隔离体系全面重构：严守数据面与控制面分离（管理员日常聊天默认仅展示自己的 Bot，新增只读租户视角切换器）、Fail-Closed 权限模型、全链路 SSRF/本地 MCP/插件/CUA/Canvas/Box/记忆隔离、每用户配额与高风险命令审批防绕过。',
+        en: 'Host v0.1.24 overhauls multi-tenant permissions and isolation: strict data-plane vs. control-plane split (admins see only their own Bots by default with an optional read-only tenant inspection switcher), fail-closed authorization, full SSRF/local-MCP/plugin/CUA/Canvas/Box/memory isolation, per-user quotas, and non-bypassable high-risk shell guardrails for members.',
+        platforms: ['all'],
+      },
+      {
+        zh: '移除聊天文件 25 MB / 200 MB 上传上限：Host 改为分片流式落盘校验与 Box 流式同步，各客户端同步放开大文件聊天上传。',
+        en: 'Removed the 25 MB / 200 MB chat file upload limits: Host now commits chunked uploads via streaming disk writes and streams Box attachment sync, unlocking large chat file uploads across all clients.',
+        platforms: ['all'],
+      },
+      {
+        zh: '全端权限门控与账号切换缓存清理机制对齐，确保多租户切换与受限角色访问行为一致。',
+        en: 'Aligned fail-closed role checks and account-switch cache purging across clients for consistent multi-tenant isolation.',
+        platforms: ['all'],
+      },
+      {
+        zh: '移动端浏览器视频查看（LightboxModal）支持双指缩放、拖拽平移与双击复位。',
+        en: 'Mobile Web video viewer (LightboxModal) now supports pinch-to-zoom, pan, and double-tap reset.',
+        platforms: ['web'],
+      },
+    ],
+  },
+  {
+    version: '0.1.30',
+    date: '2026-12-26',
+    highlightsZh: [
+      'Host v0.1.23 修复 agy-remote 完成/等待审批触发器在 Tunnel 模式及带 projectId/projectName 过滤时无法触发的问题（#347），并补齐事件元数据与触发器可观测性日志；支持在发起任务与发消息工具中附带图片附件。',
+      'Host v0.1.23 新增可选 voiceCall 场景路由（轻量语音 sidecar，#340），优化 widget/表单选择回传标签与 reasoning 标签隔离（#345），Routine cron 时区默认跟随 userTimeZone 并支持 schema 推送 URL 键（#339），支持热插拔 manifest 声明的插件 Deep Link。',
+      '修复运行中或已读会话出现幻影未读蓝点的问题，并重设计模型选择体验（官方厂商图标与可折叠 Provider 列表）。',
+    ],
+    highlightsEn: [
+      'Host v0.1.23 fixes agy-remote task_done/waiting_for_user triggers over WS tunnels (#347) with projectId/projectName enrichment and trigger observability logging, and adds image attachment support for agy-remote task/message tools.',
+      'Host v0.1.23 adds optional voiceCall scenario routing with a lightweight voice sidecar (#340), formats widget/form selection follow-ups with labels while isolating reasoning tags (#345), defaults routine cron timeZone to userTimeZone and supports schema push URL keys (#339), and supports hot-pluggable manifest-declared plugin deep links.',
+      'Fixed phantom unread blue dots for running and already-read chats, and refreshed the model picker experience with official vendor icons and collapsible provider lists.',
+    ],
+    items: [
+      {
+        zh: 'Host v0.1.23 修复 agy-remote 完成/等待审批触发器在 Tunnel 模式及带 projectId/projectName 过滤时无法触发的问题（#347），并补齐事件元数据与触发器可观测性日志；支持在发起任务与发消息工具中附带图片附件。',
+        en: 'Host v0.1.23 fixes agy-remote task_done/waiting_for_user triggers over WS tunnels (#347) with projectId/projectName enrichment and trigger observability logging, and adds image attachment support for agy-remote task/message tools.',
+        platforms: ['all'],
+      },
+      {
+        zh: 'Host v0.1.23 新增可选 voiceCall 场景路由（轻量语音 sidecar，#340），优化 widget/表单选择回传标签与 reasoning 标签隔离（#345），Routine cron 时区默认跟随 userTimeZone 并支持 schema 推送 URL 键（#339），支持热插拔 manifest 声明的插件 Deep Link。',
+        en: 'Host v0.1.23 adds optional voiceCall scenario routing with a lightweight voice sidecar (#340), formats widget/form selection follow-ups with labels while isolating reasoning tags (#345), defaults routine cron timeZone to userTimeZone and supports schema push URL keys (#339), and supports hot-pluggable manifest-declared plugin deep links.',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复运行中或已读会话出现幻影未读蓝点的问题，并重设计模型选择体验（官方厂商图标与可折叠 Provider 列表）。',
+        en: 'Fixed phantom unread blue dots for running and already-read chats, and refreshed the model picker experience with official vendor icons and collapsible provider lists.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
     version: '0.1.29',
     date: '2026-12-26',
     highlightsZh: [

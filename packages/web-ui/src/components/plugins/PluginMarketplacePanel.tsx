@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { ConnectorAccount, InstalledConnector } from '@rokbot/protocol';
 import { bi, type Lang } from '@/lib/i18n';
+import { isAdminAccount } from '@/lib/permissions';
 import { launchOAuthPopupFlow } from '@/lib/oauth-flow';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
@@ -76,13 +77,15 @@ function labelOf(v: I18nText | string | undefined, lang: Lang): string {
 
 export const PluginMarketplacePanel: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
+  const activeAccount = useSessionStore((s) => s.activeAccount);
+  const isAdmin = isAdminAccount(activeAccount);
   const appearance = useSessionStore((s) => s.appearance);
   const pushToast = useUiStore((s) => s.pushToast);
   const setPluginStudioOpen = useUiStore((s) => s.setPluginStudioOpen);
   const bumpPluginRuntimeRevision = useUiStore((s) => s.bumpPluginRuntimeRevision);
   const pluginRuntimeRevision = useUiStore((s) => s.pluginRuntimeRevision);
   const setPluginDrawer = useUiStore((s) => s.setPluginDrawer);
-  const openConnectors = useUiStore((s) => s.openConnectors);
+  const openSettings = useUiStore((s) => s.openSettings);
   const cuaStatus = useUiStore((s) => s.cuaStatus);
 
   const [viewMode, setViewMode] = useState<'discover' | 'yours'>('discover');
@@ -327,12 +330,14 @@ export const PluginMarketplacePanel: React.FC = () => {
       if (authUrl) {
         const popupRes = await launchOAuthPopupFlow(authUrl, state);
         if (popupRes.status === 'completed') {
-          await api.connectConnectorAccount(connectorId, {
-            label: `${name} Account`,
-            ...(popupRes.payload?.code ? { code: popupRes.payload.code } : {}),
-            ...(popupRes.payload?.state ? { state: popupRes.payload.state } : {}),
-            ...(popupRes.payload?.rawUrl ? { callbackUrl: popupRes.payload.rawUrl } : {}),
-          });
+          if (!popupRes.payload?.accountId && popupRes.payload?.code) {
+            await api.connectConnectorAccount(connectorId, {
+              label: `${name} Account`,
+              code: popupRes.payload.code,
+              ...(popupRes.payload?.state ? { state: popupRes.payload.state } : {}),
+              ...(popupRes.payload?.rawUrl ? { callbackUrl: popupRes.payload.rawUrl } : {}),
+            });
+          }
           load();
           pushDedupedToast(bi(`已授权连接 ${name}`, `Connected ${name}`, lang), 'success');
           return;
@@ -392,7 +397,9 @@ export const PluginMarketplacePanel: React.FC = () => {
     try {
       await api.connectConnectorAccount(connectorId, {
         label: `${name} Account`,
-        ...(manualOAuthToken.trim() ? { token: manualOAuthToken.trim() } : { mode: 'manual' }),
+        ...(manualOAuthToken.trim()
+          ? { token: manualOAuthToken.trim(), accessToken: manualOAuthToken.trim() }
+          : { mode: 'manual' }),
       });
       setManualOAuthTarget(null);
       setManualOAuthToken('');
@@ -733,28 +740,30 @@ export const PluginMarketplacePanel: React.FC = () => {
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <RokBotSwitch
-                        size="sm"
-                        checked={rec.enabled}
-                        disabled={busyId === rec.id}
-                        onChange={(checked) => void handleToggle(rec.id, checked)}
-                      />
-                      <button
-                        type="button"
-                        data-testid={`yours-uninstall-${rec.id}`}
-                        disabled={busyId === rec.id}
-                        onClick={() =>
-                          setUninstallTarget({
-                            id: rec.id,
-                            title: labelOf(rec.nameI18n ?? rec.name, lang),
-                          })
-                        }
-                        className="w-7 h-7 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    {isAdmin && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <RokBotSwitch
+                          size="sm"
+                          checked={rec.enabled}
+                          disabled={busyId === rec.id}
+                          onChange={(checked) => void handleToggle(rec.id, checked)}
+                        />
+                        <button
+                          type="button"
+                          data-testid={`yours-uninstall-${rec.id}`}
+                          disabled={busyId === rec.id}
+                          onClick={() =>
+                            setUninstallTarget({
+                              id: rec.id,
+                              title: labelOf(rec.nameI18n ?? rec.name, lang),
+                            })
+                          }
+                          className="w-7 h-7 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -789,27 +798,29 @@ export const PluginMarketplacePanel: React.FC = () => {
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <RokBotSwitch
-                        size="sm"
-                        checked={rec.enabled}
-                        disabled={busyId === rec.id}
-                        onChange={(checked) => void handleToggle(rec.id, checked)}
-                      />
-                      <button
-                        type="button"
-                        disabled={busyId === rec.id}
-                        onClick={() =>
-                          setUninstallTarget({
-                            id: rec.id,
-                            title: labelOf(rec.nameI18n ?? rec.name, lang),
-                          })
-                        }
-                        className="w-7 h-7 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    {isAdmin && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <RokBotSwitch
+                          size="sm"
+                          checked={rec.enabled}
+                          disabled={busyId === rec.id}
+                          onChange={(checked) => void handleToggle(rec.id, checked)}
+                        />
+                        <button
+                          type="button"
+                          disabled={busyId === rec.id}
+                          onClick={() =>
+                            setUninstallTarget({
+                              id: rec.id,
+                              title: labelOf(rec.nameI18n ?? rec.name, lang),
+                            })
+                          }
+                          className="w-7 h-7 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -857,7 +868,7 @@ export const PluginMarketplacePanel: React.FC = () => {
             )}
           </section>
 
-          {/* Section 5: CUA & Runtime Capabilities */}
+          {/* Section 5: Native Computer Control & Runtime Capabilities */}
           <section
             data-testid="yours-section-runtime"
             className="p-4 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-3"
@@ -865,17 +876,17 @@ export const PluginMarketplacePanel: React.FC = () => {
             <div className="min-w-0">
               <div className="text-[12px] font-semibold text-[var(--rok-text-secondary)] flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5 text-[var(--rok-text-primary)]" />
-                <span>{bi('5. 桌面 CUA 与扩展运行时', '5. CUA & Runtime Extensions', lang)}</span>
+                <span>{bi('5. 原生电脑控制与扩展运行时', '5. Native Computer Control & Runtime', lang)}</span>
               </div>
               <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
                 {cuaStatus?.enabled === false
-                  ? bi('CUA 图形驱动已暂停', 'CUA driver paused', lang)
-                  : bi('CUA 图形驱动与插件沙箱运行中', 'CUA driver & plugin sandbox active', lang)}
+                  ? bi('电脑控制已暂停', 'Computer control paused', lang)
+                  : bi('原生电脑控制与插件沙箱运行中', 'Native computer control & plugin sandbox active', lang)}
               </div>
             </div>
             <button
               type="button"
-              onClick={() => openConnectors('cua')}
+              onClick={() => openSettings('computers')}
               className="h-8 px-3 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <Plug className="w-3.5 h-3.5" />
@@ -928,31 +939,35 @@ export const PluginMarketplacePanel: React.FC = () => {
                       <span>{bi('面板', 'UI', lang)}</span>
                     </button>
                   )}
-                  <RokBotSwitch
-                    size="sm"
-                    testId={`plugin-toggle-${rec.id}`}
-                    disabled={busyId === rec.id}
-                    checked={rec.enabled}
-                    onChange={(checked) => void handleToggle(rec.id, checked)}
-                  />
-                  <button
-                    type="button"
-                    data-testid={`plugin-uninstall-${rec.id}`}
-                    disabled={busyId === rec.id}
-                    onClick={() =>
-                      setUninstallTarget({
-                        id: rec.id,
-                        title: labelOf(rec.nameI18n ?? rec.name, lang),
-                      })
-                    }
-                    className="w-7 h-7 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
-                  >
-                    {busyId === rec.id && busyAction === 'uninstall' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Trash2 className="w-3.5 h-3.5" />
-                    )}
-                  </button>
+                  {isAdmin && (
+                    <>
+                      <RokBotSwitch
+                        size="sm"
+                        testId={`plugin-toggle-${rec.id}`}
+                        disabled={busyId === rec.id}
+                        checked={rec.enabled}
+                        onChange={(checked) => void handleToggle(rec.id, checked)}
+                      />
+                      <button
+                        type="button"
+                        data-testid={`plugin-uninstall-${rec.id}`}
+                        disabled={busyId === rec.id}
+                        onClick={() =>
+                          setUninstallTarget({
+                            id: rec.id,
+                            title: labelOf(rec.nameI18n ?? rec.name, lang),
+                          })
+                        }
+                        className="w-7 h-7 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
+                      >
+                        {busyId === rec.id && busyAction === 'uninstall' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             ))}
@@ -1073,21 +1088,27 @@ export const PluginMarketplacePanel: React.FC = () => {
                         )
                       )}
                       {!isInstalled ? (
-                        <button
-                          type="button"
-                          data-testid={`plugin-install-${item.id}`}
-                          disabled={busyId === item.id}
-                          onClick={() => void handleInstall(item.id)}
-                          className="h-7 px-2.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                        >
-                          {busyId === item.id && busyAction === 'install' && (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          )}
-                          <span>{bi('安装', 'Install', lang)}</span>
-                        </button>
+                        isAdmin ? (
+                          <button
+                            type="button"
+                            data-testid={`plugin-install-${item.id}`}
+                            disabled={busyId === item.id}
+                            onClick={() => void handleInstall(item.id)}
+                            className="h-7 px-2.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            {busyId === item.id && busyAction === 'install' && (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            )}
+                            <span>{bi('安装', 'Install', lang)}</span>
+                          </button>
+                        ) : (
+                          <span className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] text-[10.5px] font-medium inline-flex items-center">
+                            {bi('仅管理员可安装', 'Admin only', lang)}
+                          </span>
+                        )
                       ) : (
                         <>
-                          {item.updateAvailable && (
+                          {isAdmin && item.updateAvailable && (
                             <button
                               type="button"
                               data-testid={`plugin-upgrade-${item.id}`}
@@ -1098,16 +1119,18 @@ export const PluginMarketplacePanel: React.FC = () => {
                               <span>{bi(`升级 v${item.version}`, `Update v${item.version}`, lang)}</span>
                             </button>
                           )}
-                          <button
-                            type="button"
-                            data-testid={`plugin-reload-${item.id}`}
-                            disabled={busyId === item.id}
-                            onClick={() => void handleReload(item.id)}
-                            className="h-7 px-2 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[10.5px] font-medium cursor-pointer disabled:opacity-50"
-                            title={bi('热重载', 'Reload', lang)}
-                          >
-                            {bi('重载', 'Reload', lang)}
-                          </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              data-testid={`plugin-reload-${item.id}`}
+                              disabled={busyId === item.id}
+                              onClick={() => void handleReload(item.id)}
+                              className="h-7 px-2 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[10.5px] font-medium cursor-pointer disabled:opacity-50"
+                              title={bi('热重载', 'Reload', lang)}
+                            >
+                              {bi('重载', 'Reload', lang)}
+                            </button>
+                          )}
                           {item.hasUi && isEnabled && (
                             <button
                               type="button"
@@ -1119,7 +1142,7 @@ export const PluginMarketplacePanel: React.FC = () => {
                               <span>{bi('面板', 'UI', lang)}</span>
                             </button>
                           )}
-                          {schema.length > 0 && (
+                          {isAdmin && schema.length > 0 && (
                             <button
                               type="button"
                               data-testid={`plugin-config-btn-${item.id}`}
@@ -1139,31 +1162,35 @@ export const PluginMarketplacePanel: React.FC = () => {
                               <Settings2 className="w-3 h-3" />
                             </button>
                           )}
-                          <RokBotSwitch
-                            size="sm"
-                            testId={`plugin-toggle-${item.id}`}
-                            disabled={busyId === item.id}
-                            checked={isEnabled}
-                            onChange={(checked) => void handleToggle(item.id, checked)}
-                          />
-                          <button
-                            type="button"
-                            data-testid={`plugin-uninstall-${item.id}`}
-                            disabled={busyId === item.id}
-                            onClick={() => setUninstallTarget({ id: item.id, title })}
-                            className="w-6 h-6 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
-                            title={
-                              item.overridingBuiltin || installedRec?.overridingBuiltin
-                                ? bi('恢复内置', 'Revert Built-in', lang)
-                                : bi('卸载', 'Uninstall', lang)
-                            }
-                          >
+                          {isAdmin && (
+                            <>
+                              <RokBotSwitch
+                                size="sm"
+                                testId={`plugin-toggle-${item.id}`}
+                                disabled={busyId === item.id}
+                                checked={isEnabled}
+                                onChange={(checked) => void handleToggle(item.id, checked)}
+                              />
+                              <button
+                                type="button"
+                                data-testid={`plugin-uninstall-${item.id}`}
+                                disabled={busyId === item.id}
+                                onClick={() => setUninstallTarget({ id: item.id, title })}
+                                className="w-6 h-6 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                title={
+                                  item.overridingBuiltin || installedRec?.overridingBuiltin
+                                    ? bi('恢复内置', 'Revert Built-in', lang)
+                                    : bi('卸载', 'Uninstall', lang)
+                                }
+                              >
                             {busyId === item.id && busyAction === 'uninstall' ? (
                               <Loader2 className="w-3 h-3 animate-spin" />
                             ) : (
                               <Trash2 className="w-3 h-3" />
                             )}
                           </button>
+                            </>
+                          )}
                         </>
                       )}
                     </div>

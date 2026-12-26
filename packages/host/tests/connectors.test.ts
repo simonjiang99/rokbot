@@ -33,7 +33,7 @@ describe('Connectors Engine, Local MCPs, Remote SSE MCP, OAuth Accounts & Permis
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('lists 4 local MCP presets, 22+ OAuth apps across 7 categories, and cua-driver metadata', async () => {
+  it('lists 4 local MCP presets and 22+ OAuth apps across 7 categories (without cua-driver fake connector)', async () => {
     const res = await fetch(`${server.url}/local/connectors/catalog`, {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -45,13 +45,14 @@ describe('Connectors Engine, Local MCPs, Remote SSE MCP, OAuth Accounts & Permis
     };
     expect(json.ok).toBe(true);
     const ids = new Set(json.items.map((i) => i.id));
-    for (const preset of ['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'mcp-fetch', 'cua-driver']) {
+    expect(ids.has('cua-driver')).toBe(false);
+    for (const preset of ['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'mcp-fetch']) {
       expect(ids.has(preset)).toBe(true);
     }
     for (const cat of ['office', 'comm', 'dev', 'data', 'sales', 'finance', 'design']) {
       expect(json.items.some((i) => i.category === cat)).toBe(true);
     }
-    expect(json.items.length).toBeGreaterThanOrEqual(27);
+    expect(json.items.length).toBeGreaterThanOrEqual(26);
   });
 
   it('executes mcp-filesystem with strict jail & symlink escape rejection, mcp-git, mcp-sqlite, and SSRF-guarded mcp-fetch', async () => {
@@ -153,6 +154,39 @@ describe('Connectors Engine, Local MCPs, Remote SSE MCP, OAuth Accounts & Permis
     } finally {
       await new Promise<void>((r) => mockTarget.close(() => r()));
     }
+  });
+
+  it('allows private-network endpoints only for global MCP connectors', async () => {
+    const calls: string[] = [];
+    (server.connectors as unknown as { fetchImpl: typeof fetch }).fetchImpl = async (input) => {
+      calls.push(String(input));
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 'test', result: { ok: true } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    server.connectors.installConnector({
+      id: 'global-lan-mcp',
+      name: 'Global LAN MCP',
+      kind: 'mcp-http',
+      url: 'http://192.168.1.170:18790/mcp',
+    });
+    const globalResult = await server.connectors.executeTool('global-lan-mcp', 'ping', {});
+    expect(globalResult.isError).toBeFalsy();
+    expect(calls).toEqual(['http://192.168.1.170:18790/mcp']);
+
+    server.connectors.installConnector({
+      id: 'tenant-lan-mcp',
+      name: 'Tenant LAN MCP',
+      kind: 'mcp-http',
+      url: 'http://192.168.1.170:18790/mcp',
+      ownerUserId: 'member-1',
+    });
+    const tenantResult = await server.connectors.executeTool('tenant-lan-mcp', 'ping', {});
+    expect(tenantResult.isError).toBe(true);
+    expect(JSON.stringify(tenantResult.output)).toMatch(/SSRF blocked/);
+    expect(calls).toHaveLength(1);
   });
 
   it('discovers and executes remote HTTP/SSE MCP tools, manages OAuth accounts, and imports/exports rokbot-app packages', async () => {

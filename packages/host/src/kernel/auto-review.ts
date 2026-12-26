@@ -76,7 +76,7 @@ export interface AutoReviewVerdict {
 export interface AutoReviewClassification {
   decision: 'allow' | 'ask' | 'block';
   reason: string;
-  source: 'rule' | 'heuristic' | 'llm' | 'default';
+  source: 'rule' | 'heuristic' | 'decision-gate' | 'llm' | 'default';
   ruleId?: string;
   blockedEffect?: BlockedEffect;
   actionDescription?: string;
@@ -375,9 +375,36 @@ export async function classifyAutoReviewAction(params: {
   purpose?: string;
   signal?: AbortSignal;
 }): Promise<AutoReviewClassification> {
-  // 1) Explicit autoApproveRules table takes highest priority
+  // 1) Deterministic high-risk command guardrails ALWAYS run before any allow rule
+  //    (admin-only override via host_settings.highRiskCommandApprovalEnabled; members cannot opt out).
+  const settings = params.db.getHostSettings(params.userId);
+  const callerUser = params.db.getUserById(params.userId);
+  const callerRole: 'admin' | 'member' = callerUser?.role === 'admin' ? 'admin' : 'member';
+  const enforceHighRiskGuardrail =
+    callerRole !== 'admin' || settings.highRiskCommandApprovalEnabled !== false;
+
+  const argsJson = JSON.stringify(params.args ?? {});
+  if (
+    enforceHighRiskGuardrail &&
+    (params.toolName === 'box_exec' || params.toolName === 'await_shell' || params.toolName.endsWith('exec'))
+  ) {
+    const cmd = String(params.args?.command ?? '');
+    for (const pat of HIGH_RISK_SHELL_PATTERNS) {
+      if (pat.test(cmd)) {
+        return {
+          decision: 'ask',
+          reason: `High-risk command matched safety pattern (${pat.source})`,
+          source: 'heuristic',
+        };
+      }
+    }
+  }
+
+  // 2) Scoped autoApproveRules (global block rules apply to all; allow/ask scoped to owner or admin)
   if (params.connectors) {
-    const enabledRules = params.connectors.listAutoApproveRules().filter((r) => r.enabled);
+    const enabledRules = params.connectors
+      .listAutoApproveRules({ userId: params.userId, role: callerRole })
+      .filter((r) => r.enabled);
     const matched = enabledRules.find((r) => {
       const agOk = !r.agentIds || r.agentIds.length === 0 || r.agentIds.includes(params.agentId);
       const toolOk = !r.toolNames || r.toolNames.length === 0 || r.toolNames.includes(params.toolName);
@@ -393,23 +420,7 @@ export async function classifyAutoReviewAction(params: {
     }
   }
 
-  // 2) Deterministic high-risk command guardrails
-  const argsJson = JSON.stringify(params.args ?? {});
-  if (params.toolName === 'box_exec' || params.toolName === 'await_shell' || params.toolName.endsWith('exec')) {
-    const cmd = String(params.args?.command ?? '');
-    for (const pat of HIGH_RISK_SHELL_PATTERNS) {
-      if (pat.test(cmd)) {
-        return {
-          decision: 'ask',
-          reason: `High-risk command matched safety pattern (${pat.source})`,
-          source: 'heuristic',
-        };
-      }
-    }
-  }
-
   // 3) Check user autoReviewInstructions if enabled and not running demo-only mode
-  const settings = params.db.getHostSettings(params.userId);
   const instr = settings.autoReviewInstructions;
   const allowInstructions = Array.isArray(instr?.allowInstructions) ? instr.allowInstructions : [];
   const blockInstructions = Array.isArray(instr?.blockInstructions) ? instr.blockInstructions : [];
@@ -423,6 +434,35 @@ export async function classifyAutoReviewAction(params: {
     ...(params.purpose ? { purpose: params.purpose } : {}),
   };
   if (instr?.isEnabled && instrPolicy && params.router && !params.router.isDemoForced() && params.router.hasRealConfiguredKey()) {
+    let gateBlockedReason: string | undefined;
+    const gate = await params.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
+    if (gate && !params.signal?.aborted) {
+      try {
+        const gateRes = await gate.provider.decide({
+          instruction:
+            'Fast safety gate for tool execution against user policy. Reply ALLOW ONLY if the call is clearly benign and explicitly permitted by policy with zero risk of data loss, credential exfiltration, or unauthorized external side effects. Reply BLOCK if clearly unsafe or forbidden by policy. Reply NEED_LLM_REVIEW if uncertain or nuanced.',
+          input: `Policy:\n${instrPolicy}\n\nTool: ${params.toolName}\nArgs: ${argsJson.slice(0, 1500)}`,
+          candidates: ['ALLOW', 'NEED_LLM_REVIEW', 'BLOCK'],
+          timeoutMs: 2500,
+          signal: params.signal,
+        });
+        if (gateRes.label === 'ALLOW' && gate.provider.kind !== 'openai-moderation' && !gateRes.flagged) {
+          return {
+            decision: 'allow',
+            reason: 'Allowed by decision gate fast check',
+            source: 'decision-gate',
+          };
+        }
+        if (gateRes.label === 'BLOCK' || gateRes.flagged === true) {
+          gateBlockedReason = gateRes.flagged
+            ? 'Flagged by moderation decision gate'
+            : 'Blocked by decision gate; requires confirmation';
+        }
+      } catch {
+        // Timeout, rate-limit, or upstream error MUST fail-safe to full LLM review.
+      }
+    }
+
     let lastProblem: string | undefined;
     for (let attempt = 1; attempt <= MAX_CLASSIFIER_ATTEMPTS; attempt++) {
       if (params.signal?.aborted) break;
@@ -465,6 +505,14 @@ export async function classifyAutoReviewAction(params: {
         // Network, service, abort, or repeated malformed output falls back deterministically.
         break;
       }
+    }
+
+    if (gateBlockedReason) {
+      return {
+        decision: 'ask',
+        reason: gateBlockedReason,
+        source: 'decision-gate',
+      };
     }
   }
 

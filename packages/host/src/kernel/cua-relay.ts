@@ -4,6 +4,7 @@ import type {
   CuaPermissionStatus,
   RegisteredDesktopComputer,
 } from '@rokbot/protocol';
+import { HOST_LOCAL_COMPUTER_ID } from '../box/host-cua-driver.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
@@ -59,6 +60,7 @@ export interface ExtendedDesktopComputer extends RegisteredDesktopComputer {
 }
 
 const COMPUTER_ONLINE_TTL_MS = 95_000;
+export const HOST_CUA_APPROVAL_PREFIX = 'rokbot-host-approval:';
 
 function compareSemverBasic(a: string, b: string): number {
   const clean = (v: string) =>
@@ -78,18 +80,137 @@ function compareSemverBasic(a: string, b: string): number {
   return 0;
 }
 
+export interface HostCuaProvider {
+  isAvailable(): boolean;
+  getComputerDescriptor(): ExtendedDesktopComputer | null;
+  execute(action: string, args: Record<string, unknown>, timeoutMs: number): Promise<CuaActionResult>;
+  emergencyStop?(reason?: string): void;
+  resetEmergencyStop?(): void;
+}
+
 export class CuaRelay {
   private readonly pendingByComputer = new Map<string, PendingCuaCommand[]>();
   private readonly inflightByRequestId = new Map<string, InFlightCommand>();
+  private hostCuaProvider: HostCuaProvider | null = null;
 
   constructor(private readonly db: HostDatabase) {}
 
-  isCuaPluginEnabled(): boolean {
+  setHostCuaProvider(provider: HostCuaProvider | null): void {
+    this.hostCuaProvider = provider;
+  }
+
+  isHostCuaAvailable(): boolean {
+    return Boolean(this.hostCuaProvider?.isAvailable());
+  }
+
+  getHostComputer(): ExtendedDesktopComputer | null {
+    if (!this.hostCuaProvider?.isAvailable()) return null;
+    return this.hostCuaProvider.getComputerDescriptor();
+  }
+
+  isComputerControlEnabled(): boolean {
+    const scope = this.db.getJsonScope<{ enabled?: boolean }>('computer_control', {});
+    if (typeof scope?.enabled === 'boolean') {
+      return scope.enabled;
+    }
     const row = this.db.db.prepare('SELECT enabled FROM plugins WHERE id = ?').get('cua-driver') as
       | { enabled: number }
       | undefined;
-    // Default enabled if row missing
+    // Default enabled if neither scope nor legacy row exists
     return row ? Boolean(row.enabled) : true;
+  }
+
+  /** Backward-compatible alias for `isComputerControlEnabled()`. */
+  isCuaPluginEnabled(): boolean {
+    return this.isComputerControlEnabled();
+  }
+
+  setComputerControlEnabled(enabled: boolean): boolean {
+    const next = Boolean(enabled);
+    this.db.setJsonScope('computer_control', { enabled: next });
+    // Mirror into legacy plugins row if present in upgraded DBs.
+    try {
+      this.db.db
+        .prepare('UPDATE plugins SET enabled = ?, running = ?, updated_at_ms = ? WHERE id = ?')
+        .run(next ? 1 : 0, next ? 1 : 0, Date.now(), 'cua-driver');
+    } catch {
+      // ignore if table/column differs
+    }
+    return next;
+  }
+
+  emergencyStopComputer(computerId: string, reason?: string): { ok: true; computerId: string; stopped: true } {
+    if (computerId === HOST_LOCAL_COMPUTER_ID) {
+      this.hostCuaProvider?.emergencyStop?.(reason);
+      return { ok: true, computerId, stopped: true };
+    }
+    // Cancel queued & in-flight commands for this paired desktop computer.
+    const queue = this.pendingByComputer.get(computerId) ?? [];
+    for (const cmd of queue) {
+      const inflight = this.inflightByRequestId.get(cmd.requestId);
+      if (inflight) {
+        clearTimeout(inflight.timer);
+        this.inflightByRequestId.delete(cmd.requestId);
+        inflight.resolve({
+          ok: false,
+          action: cmd.action,
+          error: reason ? `Emergency stop triggered: ${reason}` : 'Emergency stop triggered',
+        });
+      }
+    }
+    for (const [reqId, inflight] of this.inflightByRequestId.entries()) {
+      if (inflight.command.computerId === computerId) {
+        clearTimeout(inflight.timer);
+        this.inflightByRequestId.delete(reqId);
+        inflight.resolve({
+          ok: false,
+          action: inflight.command.action,
+          error: reason ? `Emergency stop triggered: ${reason}` : 'Emergency stop triggered',
+        });
+      }
+    }
+    const now = Date.now();
+    const stopCmd: PendingCuaCommand = {
+      requestId: `cua-stop-${uuid().slice(0, 12)}`,
+      computerId,
+      action: 'cua_emergency_stop',
+      args: { reason: reason || 'remote-stop' },
+      createdAtMs: now,
+      expiresAtMs: now + 30_000,
+    };
+    this.pendingByComputer.set(computerId, [stopCmd]);
+    try {
+      this.db.db.prepare('UPDATE registered_computers SET cua_ready = 0 WHERE id = ?').run(computerId);
+    } catch {
+      // ignore
+    }
+    return { ok: true, computerId, stopped: true };
+  }
+
+  resetEmergencyStopComputer(computerId: string): { ok: true; computerId: string; stopped: false } {
+    if (computerId === HOST_LOCAL_COMPUTER_ID) {
+      this.hostCuaProvider?.resetEmergencyStop?.();
+      return { ok: true, computerId, stopped: false };
+    }
+    const now = Date.now();
+    const resetCmd: PendingCuaCommand = {
+      requestId: `cua-reset-${uuid().slice(0, 12)}`,
+      computerId,
+      action: 'cua_reset_emergency_stop',
+      args: {},
+      createdAtMs: now,
+      expiresAtMs: now + 30_000,
+    };
+    const existing = this.pendingByComputer.get(computerId) ?? [];
+    this.pendingByComputer.set(computerId, [...existing, resetCmd]);
+    try {
+      this.db.db
+        .prepare('UPDATE registered_computers SET cua_ready = CASE WHEN cua_enabled = 1 AND connected = 1 THEN 1 ELSE 0 END WHERE id = ?')
+        .run(computerId);
+    } catch {
+      // ignore
+    }
+    return { ok: true, computerId, stopped: false };
   }
 
   registerComputer(
@@ -116,8 +237,15 @@ export class CuaRelay {
     const now = Date.now();
     const id = (input.id?.trim() || `desk-${uuid().slice(0, 10)}`).replace(/[^A-Za-z0-9._-]/g, '-');
     const existing = this.getComputer(id);
-    if (existing && userId && existing.userId && existing.userId !== userId) {
-      throw new HttpError(403, `computer ID "${id}" is owned by another user`);
+    if (existing && userId) {
+      const callerUser = this.db.getUserById(userId);
+      const isAdmin = callerUser?.role === 'admin';
+      if (!isAdmin && (!existing.userId || existing.userId !== userId)) {
+        throw new HttpError(403, `computer ID "${id}" is not owned by you`);
+      }
+      if (isAdmin && existing.userId && existing.userId !== userId) {
+        throw new HttpError(403, `computer ID "${id}" is owned by another user`);
+      }
     }
     const label = input.label?.trim() || input.hostname?.trim() || existing?.label || 'Desktop Computer';
     const platform = input.platform?.trim() || existing?.platform || process.platform;
@@ -227,28 +355,50 @@ export class CuaRelay {
         ? (this.db.db
             .prepare('SELECT * FROM registered_computers WHERE user_id = ? ORDER BY last_seen_at_ms DESC')
             .all(userId) as Record<string, unknown>[])
-        : (this.db.db
-            .prepare('SELECT * FROM registered_computers ORDER BY last_seen_at_ms DESC')
-            .all() as Record<string, unknown>[]);
+        : userId && role === 'admin'
+          ? (this.db.db
+              .prepare('SELECT * FROM registered_computers WHERE user_id = ? OR user_id IS NULL ORDER BY last_seen_at_ms DESC')
+              .all(userId) as Record<string, unknown>[])
+          : (this.db.db
+              .prepare('SELECT * FROM registered_computers ORDER BY last_seen_at_ms DESC')
+              .all() as Record<string, unknown>[]);
     return rows.map((r) => this.mapComputer(r));
+  }
+
+  listComputersWithHost(userId?: string, role?: 'admin' | 'member'): ExtendedDesktopComputer[] {
+    const registered = this.listComputers(userId, role);
+    if (role !== 'member') {
+      const hostComp = this.getHostComputer();
+      if (hostComp && !registered.some((c) => c.id === hostComp.id)) {
+        return [...registered, hostComp];
+      }
+    }
+    return registered;
   }
 
   getComputer(id: string): ExtendedDesktopComputer | null {
     const r = this.db.db.prepare('SELECT * FROM registered_computers WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
-    return r ? this.mapComputer(r) : null;
+    if (r) return this.mapComputer(r);
+    if (id === HOST_LOCAL_COMPUTER_ID && this.hostCuaProvider?.isAvailable()) {
+      return this.hostCuaProvider.getComputerDescriptor();
+    }
+    return null;
   }
 
   resolveTargetComputer(preferredId?: string, userId?: string, role?: 'admin' | 'member'): ExtendedDesktopComputer | null {
     if (preferredId && preferredId !== 'local' && preferredId !== 'local-virtual') {
       const comp = this.getComputer(preferredId);
       if (!comp) return null;
-      if (userId && role !== 'admin' && comp.userId && comp.userId !== userId) return null;
+      if (userId && (!comp.userId || comp.userId !== userId)) {
+        if (role !== 'admin' || (comp.userId && comp.userId !== userId)) return null;
+      }
       return comp;
     }
     const all = this.listComputers(userId, role);
-    return all.find((c) => c.connected && c.cuaEnabled) ?? all[0] ?? null;
+    const connectedCua = all.filter((c) => c.connected && c.cuaEnabled).sort((a, b) => a.id.localeCompare(b.id));
+    return connectedCua[0] ?? all[0] ?? null;
   }
 
   private mapComputer(r: Record<string, unknown>): ExtendedDesktopComputer {
@@ -417,29 +567,75 @@ export class CuaRelay {
     return this.getComputer(computerId)!;
   }
 
-  dispatchCommand(
+  async dispatchCommand(
     computerId: string,
     action: string,
     args: Record<string, unknown> = {},
     timeoutMs = 15_000,
-    caller?: { userId?: string; role?: 'admin' | 'member' },
+    caller?: { userId?: string; role?: 'admin' | 'member'; hostApproved?: boolean },
   ): Promise<CuaActionResult> {
-    if (!this.isCuaPluginEnabled()) {
-      throw new HttpError(403, 'cua-driver plugin is disabled');
+    if (!this.isComputerControlEnabled()) {
+      throw new HttpError(403, 'Computer control (CUA) is disabled');
+    }
+    const effectiveTimeout = Math.max(50, Math.min(120_000, timeoutMs));
+    const { approvalId: _untrustedApprovalId, ...sanitizedArgs } = args;
+
+    if (computerId === HOST_LOCAL_COMPUTER_ID) {
+      if (caller?.userId && caller.role !== 'admin') {
+        throw new HttpError(403, 'Access denied: host-local CUA requires admin');
+      }
+      if (!this.hostCuaProvider?.isAvailable()) {
+        return {
+          ok: false,
+          action,
+          error: 'Host-local CUA is unavailable (requires boxMode=host with hostGuiEnabled=true and GUI support)',
+        };
+      }
+      return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout);
+    }
+
+    const isImplicitDefault = !computerId || computerId === 'local' || computerId === 'local-virtual';
+    if (isImplicitDefault) {
+      const onlineCua = this.listComputers(caller?.userId, caller?.role)
+        .filter((c) => c.online && c.cuaEnabled)
+        .sort((a, b) => a.id.localeCompare(b.id));
+      if (onlineCua.length > 1) {
+        const computers = onlineCua.map((c) => ({
+          id: c.id,
+          label: c.label,
+          platform: c.platform,
+          ...(c.hostname ? { hostname: c.hostname } : {}),
+        }));
+        const summary = computers.map((c) => `${c.id} (${c.label}, ${c.platform})`).join(', ');
+        return {
+          ok: false,
+          action,
+          error: `Multiple CUA-enabled desktop computers are online (${summary}); please specify computerId explicitly.`,
+          metadata: { ambiguousTarget: true, computers },
+        };
+      }
     }
     const target = this.resolveTargetComputer(computerId, caller?.userId, caller?.role);
     if (!target) {
+      if (isImplicitDefault && this.hostCuaProvider?.isAvailable()) {
+        if (caller?.userId && caller.role !== 'admin') {
+          throw new HttpError(403, 'Access denied: host-local CUA requires admin');
+        }
+        return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout);
+      }
       if (computerId === 'local' || computerId === 'local-virtual') {
-        return Promise.resolve({
+        return {
           ok: false,
           action,
           error: 'No CUA-enabled desktop computer is currently connected',
-        });
+        };
       }
       throw new HttpError(404, `computer not found: ${computerId}`);
     }
-    if (caller?.userId && caller.role !== 'admin' && target.userId && target.userId !== caller.userId) {
-      throw new HttpError(403, `Access denied to computer ${target.id}`);
+    if (caller?.userId && (!target.userId || target.userId !== caller.userId)) {
+      if (caller.role !== 'admin' || (target.userId && target.userId !== caller.userId)) {
+        throw new HttpError(403, `Access denied to computer ${target.id}`);
+      }
     }
     if (!target.cuaEnabled) {
       throw new HttpError(403, `CUA is disabled on computer ${target.id}`);
@@ -447,17 +643,19 @@ export class CuaRelay {
 
     const requestId = `cua-${uuid().slice(0, 12)}`;
     const now = Date.now();
-    const effectiveTimeout = Math.max(50, Math.min(120_000, timeoutMs));
+    const dispatchedArgs = caller?.hostApproved
+      ? { ...sanitizedArgs, approvalId: `${HOST_CUA_APPROVAL_PREFIX}${uuid()}` }
+      : sanitizedArgs;
     const cmd: PendingCuaCommand = {
       requestId,
       computerId: target.id,
       action,
-      args,
+      args: dispatchedArgs,
       createdAtMs: now,
       expiresAtMs: now + effectiveTimeout,
     };
 
-    return new Promise<CuaActionResult>((resolve) => {
+    return await new Promise<CuaActionResult>((resolve) => {
       const timer = setTimeout(() => {
         this.inflightByRequestId.delete(requestId);
         const queue = this.pendingByComputer.get(target.id);

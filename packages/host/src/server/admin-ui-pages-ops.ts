@@ -902,6 +902,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<td>' + switchHtml('', Boolean(c.cuaEnabled), 'data-toggle-comp-cua="' + esc(c.id) + '"') + '</td>' +
         '<td>' + dispCount + ' ' + t('块屏幕', 'display(s)') + '</td>' +
         '<td><div class="row" style="gap:6px">' +
+        (c.connected ? '<button type="button" class="btn btn-danger btn-xs" data-stop-comp-cua="' + esc(c.id) + '">' + t('急停', 'Stop') + '</button>' : '') +
         '<button type="button" class="btn btn-secondary btn-xs" data-rename-comp="' + esc(c.id) + '">' + t('重命名', 'Rename') + '</button>' +
         '<button type="button" class="btn btn-danger btn-xs" data-del-comp="' + esc(c.id) + '">' + t('移除', 'Remove') + '</button>' +
         '</div></td>' +
@@ -1126,6 +1127,19 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         try {
           await api('/computers/' + encodeURIComponent(cid), { method: 'PATCH', body: JSON.stringify({ cuaEnabled: checked }) });
           toast(checked ? t('节点 CUA 已开启', 'Node CUA enabled') : t('节点 CUA 已暂停', 'Node CUA disabled'), 'success');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+      };
+    }
+
+    var compStopBtns = document.querySelectorAll('[data-stop-comp-cua]');
+    for (var cs = 0; cs < compStopBtns.length; cs++) {
+      compStopBtns[cs].onclick = async function () {
+        var cid = this.getAttribute('data-stop-comp-cua');
+        try {
+          await api('/computers/' + encodeURIComponent(cid) + '/cua/stop', { method: 'POST', body: JSON.stringify({ reason: 'Admin UI emergency stop' }) });
+          toast(t('已发送紧急停止指令', 'Emergency stop sent'), 'success');
           await loadExecution();
           renderPartial();
         } catch (e) { toast(e.message, 'danger'); }
@@ -1572,14 +1586,67 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         if (!tc) return '';
         var tcLink = state.tailcatLink || '';
         var tcReady = tc.state === 'ready';
-        var tcBadgeCls = tcReady ? 'badge-success' : (tc.state === 'reconnecting' || tc.state === 'error' ? 'badge-danger' : 'badge-warning');
-        var tcStateLabel = tcReady ? t('已就绪', 'Ready') : (tc.state === 'disabled' ? t('已停用', 'Disabled') : (tc.state === 'unavailable' ? t('未安装', 'Unavailable') : (tc.state === 'reconnecting' ? t('重连中 / 心跳超时', 'Reconnecting') : String(tc.state || 'connecting'))));
+        var tcReason = String(tc.reason || '');
+        var tcBadgeCls = 'badge-warning';
+        var tcStateLabel = t('连接中', 'Connecting');
+        if (tcReady) {
+          tcBadgeCls = 'badge-success';
+          tcStateLabel = t('已就绪', 'Ready');
+        } else if (tc.state === 'disabled') {
+          tcBadgeCls = 'badge-warning';
+          tcStateLabel = t('已停用', 'Disabled');
+        } else if (tcReason === 'missing_binary') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('缺少 helper 二进制', 'Missing Helper Binary');
+        } else if (tcReason === 'external_dir_missing') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('外部状态目录不可用', 'External Dir Missing');
+        } else if (tcReason === 'external_status_missing') {
+          tcBadgeCls = 'badge-warning';
+          tcStateLabel = t('外部节点未启动', 'External Node Not Started');
+        } else if (tcReason === 'external_heartbeat_stale') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('外部心跳超时', 'Heartbeat Stale');
+        } else if (tcReason === 'relay_unavailable') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('中继连接失败', 'Relay Unavailable');
+        } else if (tcReason === 'helper_error' || tc.state === 'error') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('运行异常', 'Helper Error');
+        } else if (tc.state === 'unavailable') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('不可用', 'Unavailable');
+        } else if (tc.state === 'reconnecting') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('重连中', 'Reconnecting');
+        }
         var tcModeBadge = tc.external
           ? '<span class="badge badge-info">' + t('外部宿主机托管', 'External Node') + '</span>'
           : '<span class="badge">' + t('内嵌模式', 'Embedded') + '</span>';
         var epList = Array.isArray(tc.endpoints) && tc.endpoints.length > 0
           ? '<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">' + tc.endpoints.slice(0, 8).map(function (ep) { return '<span class="badge mono" style="font-size:11px" data-private>' + esc(ep) + '</span>'; }).join('') + '</div>'
           : '';
+        var tcHintHtml = '';
+        if (tcReason === 'missing_binary') {
+          tcHintHtml = '<div style="margin-top:6px;font-size:11.5px;color:var(--text-secondary);line-height:1.5">' +
+            t('内置模式：请将二进制挂载到 ', 'Embedded: mount binary to ') + '<code class="mono">/usr/local/bin/rokbot-tailcat</code>' +
+            t(' 或设置 ', ' or set ') + '<code class="mono">ROKBOT_TAILCAT_BIN</code>' +
+            t('；外置模式：在宿主机执行 ', '; External: run ') + '<code class="mono">npx rokbot tailcat install && npx rokbot tailcat start</code>' +
+            t(' 并挂载 ', ' and mount ') + '<code class="mono">~/rokbot-tailcat/public:/tailcat-public:ro</code>' +
+            '</div>';
+        } else if (tcReason === 'external_dir_missing' || tcReason === 'external_status_missing') {
+          tcHintHtml = '<div style="margin-top:6px;font-size:11.5px;color:var(--text-secondary);line-height:1.5">' +
+            t('目录：', 'Directory: ') + '<code class="mono">' + esc(tc.externalDir || '/tailcat-public') + '</code> · ' +
+            t('请确认 Docker 卷挂载 ', 'Verify Docker mount ') + '<code class="mono">~/rokbot-tailcat/public:/tailcat-public:ro</code>' +
+            t(' 并在宿主机执行 ', ' and run ') + '<code class="mono">rokbot tailcat status</code> / <code class="mono">start</code>' +
+            '</div>';
+        } else if (tcReason === 'relay_unavailable') {
+          tcHintHtml = '<div style="margin-top:6px;font-size:11.5px;color:var(--text-secondary);line-height:1.5">' +
+            t('提示：当前网络若无法连接默认 DERP 中继，可在下方填写可用 Relay（如 ', 'Tip: if the default DERP relay is unreachable, set a custom Relay such as ') +
+            '<code class="mono">tc304a.ipn.dev</code>' +
+            t('）或自定义 HTTPS DERP Map URL。', ' or a custom HTTPS DERP Map URL.') +
+            '</div>';
+        }
         var linkBlock = tcLink
           ? '<div class="grid-2" style="gap:16px;align-items:center;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">' +
             '<div>' +
@@ -1593,25 +1660,40 @@ export const ADMIN_UI_PAGES_OPS_JS = `
             epList +
             (tc.netcheck ? '<div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:6px;word-break:break-all">' + esc(tc.netcheck) + '</div>' : '') +
             '</div>' +
-            '<div style="display:flex;flex-direction:column;align-items:center;gap:6px"><div class="qr-box">' + opsRenderQrSafe(tcLink, hostOrigin, 132) + '</div><span style="font-size:11.5px;color:var(--text-secondary)">' + t('扫码通过 Tailcat 直连', 'Scan for Tailcat P2P') + '</span></div>' +
+            '<div style="display:flex;flex-direction:column;align-items:center;gap:6px"><div class="qr-box">' + opsRenderQrSafe(tcLink, '', 168) + '</div><span style="font-size:11.5px;color:var(--text-secondary)">' + t('扫码通过 Tailcat 直连', 'Scan for Tailcat P2P') + '</span></div>' +
             '</div>'
-          : (tc.error ? '<div style="margin-top:10px;padding:9px 11px;border-radius:10px;background:var(--warning-bg);color:var(--warning);font-size:12px">' + esc(tc.error) + '</div>' : '');
-        var ctrlBlock = tc.external
-          ? '<div style="margin-top:10px;font-size:12px;color:var(--text-secondary);line-height:1.5">' +
-            t('当前为宿主机外部 Tailcat 托管模式（推荐用于 macOS / Docker，获得稳定 EIM UDP 打洞）。请在宿主机终端使用 ', 'Managed externally on the host machine for optimal UDP hole-punching. Use ') +
-            '<code class="mono">rokbot tailcat status / probe / config / rotate</code>' +
-            t(' 进行管理。', ' to manage relay, identity & diagnostics.') +
-            '</div>'
-          : '<div class="grid-2" style="gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">' +
-            '<div class="field-group" style="margin-bottom:0"><label class="field-label">' + t('自定义 Relay (可选，host[:port])', 'Custom Relay (optional)') + '</label><input class="input mono" id="tailcatRelayInput" value="' + esc(tc.relay || '') + '" placeholder="derp.example.com:443" /></div>' +
-            '<div class="field-group" style="margin-bottom:0"><label class="field-label">' + t('自定义 DERP Map URL (HTTPS，可选)', 'Custom DERP Map URL (HTTPS)') + '</label><input class="input mono" id="tailcatDerpInput" value="' + esc(tc.derpMapURL || '') + '" placeholder="https://..." /></div>' +
-            '</div>' +
-            '<div class="row" style="justify-content:space-between;align-items:center;margin-top:10px;gap:8px;flex-wrap:wrap">' +
-            '<span style="font-size:11.5px;color:var(--text-muted)">' + t('提示：macOS / Docker 部署建议在宿主机运行 ', 'Tip: on macOS/Docker run ') + '<code class="mono">rokbot tailcat install</code>' + t(' 启用外部直连节点。', ' for host-native NAT traversal.') + '</span>' +
-            '<div class="row" style="gap:6px">' +
-            '<button type="button" class="btn btn-secondary btn-xs" id="tailcatRotateBtn">' + t('轮换链接', 'Rotate') + '</button>' +
-            '<button type="button" class="btn btn-sm" id="tailcatSaveBtn">' + t('保存配置', 'Save') + '</button>' +
-            '</div></div>';
+          : (tc.error || tcHintHtml ? '<div style="margin-top:10px;padding:9px 11px;border-radius:10px;background:var(--warning-bg);color:var(--warning);font-size:12px">' + (tc.error ? esc(tc.error) : '') + tcHintHtml + '</div>' : '');
+        var disabledBinNote = (!tc.external && tc.state === 'disabled' && !tc.binaryAvailable)
+          ? '<div style="margin-top:8px;font-size:11.5px;color:var(--text-muted)">' + t('提示：当前未检测到 rokbot-tailcat 二进制文件，启用前请先挂载或安装 helper。', 'Note: no rokbot-tailcat binary detected yet; mount or install the helper before enabling.') + '</div>'
+          : '';
+        var canEditRelay = !tc.external || Boolean(tc.relayEditable);
+        var hasCustomRelay = Boolean((tc.relay && String(tc.relay).trim()) || (tc.derpMapURL && String(tc.derpMapURL).trim()));
+        var relaySummaryText = hasCustomRelay
+          ? (t('当前中继：自定义 ', 'Current relay: Custom ') + (tc.relay || tc.derpMapURL))
+          : t('当前中继：默认 Tailscale DERP 中继', 'Current relay: Default Tailscale DERP');
+        var relayStatusLine = '<div style="margin-top:10px;font-size:12px;color:var(--text-secondary)">' + esc(relaySummaryText) + '</div>';
+        var disabledAttr = canEditRelay ? '' : ' disabled';
+        var ctrlBlock =
+          disabledBinNote +
+          '<div class="grid-2" style="gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">' +
+          '<div class="field-group" style="margin-bottom:0"><label class="field-label">' + t('自定义中继服务 Relay (可选，host[:port])', 'Custom Relay (optional, host[:port])') + '</label><input class="input mono" id="tailcatRelayInput" value="' + esc(tc.relay || '') + '" placeholder="' + esc(t('留空使用默认 DERP，如 derp.example.com:443', 'Leave blank for default DERP, e.g. derp.example.com:443')) + '"' + disabledAttr + ' /></div>' +
+          '<div class="field-group" style="margin-bottom:0"><label class="field-label">' + t('自定义 DERP Map URL (HTTPS，可选)', 'Custom DERP Map URL (HTTPS, optional)') + '</label><input class="input mono" id="tailcatDerpInput" value="' + esc(tc.derpMapURL || '') + '" placeholder="https://..."' + disabledAttr + ' /></div>' +
+          '</div>' +
+          (canEditRelay
+            ? '<div class="row" style="justify-content:space-between;align-items:center;margin-top:10px;gap:8px;flex-wrap:wrap">' +
+              '<span style="font-size:11.5px;color:var(--text-muted)">' + t('两项留空即使用默认 Tailscale DERP 中继；保存后将自动重启 Tailcat 节点。', 'Leave both blank to use the default Tailscale DERP map; saving automatically restarts the Tailcat node.') + '</span>' +
+              '<div class="row" style="gap:6px">' +
+              (hasCustomRelay ? '<button type="button" class="btn btn-secondary btn-xs" id="tailcatClearRelayBtn">' + t('清空自定义中继', 'Clear Relay') + '</button>' : '') +
+              '<button type="button" class="btn btn-secondary btn-xs" id="tailcatRotateBtn">' + t('轮换链接', 'Rotate') + '</button>' +
+              '<button type="button" class="btn btn-sm" id="tailcatSaveBtn">' + t('保存配置', 'Save') + '</button>' +
+              '</div></div>'
+            : '<div style="margin-top:10px;font-size:12px;color:var(--text-secondary);line-height:1.5">' +
+              t('当前为只读挂载的外部 Tailcat 节点，请在宿主机终端执行 ', 'Read-only external Tailcat mount. Run on the host: ') +
+              '<code class="mono">rokbot tailcat config --relay &lt;host:port&gt;</code>' +
+              t(' 或 ', ' or ') +
+              '<code class="mono">rokbot tailcat config --relay ""</code>' +
+              t(' 管理中继配置。', ' to manage the relay.') +
+              '</div>');
         return (
           '<div class="card" id="tailcatNetworkCard" style="margin-bottom:16px">' +
           '<div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
@@ -1625,6 +1707,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
           switchHtml('tailcatEnabledToggle', Boolean(tc.enabled)) +
           '<button type="button" class="btn btn-ghost btn-xs" id="tailcatRefreshBtn">' + t('刷新', 'Refresh') + '</button>' +
           '</div></div>' +
+          relayStatusLine +
           linkBlock +
           ctrlBlock +
           '</div>'
@@ -1714,6 +1797,24 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         await loadDevices();
         renderPartial();
       } catch (e) { toast(e.message, 'danger'); tcSave.disabled = false; }
+    };
+    var tcClearRelay = document.getElementById('tailcatClearRelayBtn');
+    if (tcClearRelay) tcClearRelay.onclick = async function () {
+      var enEl = document.getElementById('tailcatEnabledToggle');
+      tcClearRelay.disabled = true;
+      try {
+        await api('/network', {
+          method: 'PUT',
+          body: JSON.stringify({
+            enabled: enEl ? Boolean(enEl.checked) : true,
+            relay: '',
+            derpMapURL: ''
+          })
+        });
+        toast(t('已清空自定义中继，切换为默认 DERP', 'Custom relay cleared; switched to default DERP'), 'success');
+        await loadDevices();
+        renderPartial();
+      } catch (e) { toast(e.message, 'danger'); tcClearRelay.disabled = false; }
     };
     var tcRotate = document.getElementById('tailcatRotateBtn');
     if (tcRotate) tcRotate.onclick = function () {
@@ -1970,9 +2071,13 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       '<div class="card" style="padding:16px">' +
       '<div class="row" style="justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">' +
       '<div class="row" style="gap:8px;align-items:center"><strong style="font-size:14.5px">' + t('Box 云电脑镜像', 'Box Runtime Image') + '</strong>' +
-      (boxOv.updateAvailable ? '<span class="badge badge-info">' + t('可更新', 'Update') + '</span>' : '<span class="badge badge-success">' + t('已同步', 'Synced') + '</span>') +
+      (boxOv.updateAvailable
+        ? '<span class="badge badge-info">' + t('可更新', 'Update') + '</span>'
+        : (boxOv.digestCheckUnavailable
+          ? '<span class="badge">' + t('未校验 Digest', 'Unverified') + '</span>'
+          : '<span class="badge badge-success">' + t('已同步', 'Synced') + '</span>')) +
       '</div>' +
-      '<span class="mono" style="font-size:12px;color:var(--text-secondary)">' + esc(boxOv.containerName || '-') + '</span>' +
+      '<span class="mono" style="font-size:12px;color:var(--text-secondary)">' + esc(boxOv.containerName || (boxOv.currentImageVersion ? ('v' + String(boxOv.currentImageVersion).replace(/^v/i, '')) : '-')) + '</span>' +
       '</div>' +
       '<div class="mono" style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
       esc(boxOv.currentImage || boxOv.configuredImage || t('点击检查上游镜像变更', 'Click to check upstream image')) +
@@ -2809,7 +2914,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<button type="button" class="btn btn-sm" id="saveTenantSettingsBtn">' + t('保存', 'Save') + '</button>' +
         '</div>' +
         '<div class="grid-2">' +
-        '<div class="field-group"><label class="field-label">' + t('默认时区 (IANA)', 'Default Timezone') + '</label><input class="input" id="tsTimeZone" value="' + esc(ts.timeZone || 'UTC') + '" placeholder="Asia/Shanghai / UTC" /></div>' +
+        '<div class="field-group"><label class="field-label">' + t('默认时区 (IANA)', 'Default Timezone') + '</label><input class="input" id="tsTimeZone" value="' + esc(ts.userTimeZone || ts.timeZone || 'Asia/Shanghai') + '" placeholder="Asia/Shanghai / UTC" /></div>' +
         '<div class="field-group"><label class="field-label">' + t('本地工具权限策略', 'Local Tool Permission') + '</label><select class="select" id="tsLocalToolPerm">' +
         '<option value="ask"' + ((ts.localToolPermission || 'ask') === 'ask' ? ' selected' : '') + '>' + t('每次询问 (ask)', 'Ask (ask)') + '</option>' +
         '<option value="always"' + (ts.localToolPermission === 'always' ? ' selected' : '') + '>' + t('始终允许 (always)', 'Always (always)') + '</option>' +
@@ -2822,6 +2927,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<div class="field-group" style="display:flex;flex-direction:column;justify-content:center;gap:10px">' +
         '<div class="row">' + switchHtml('tsNotifEnabled', tsNotif.isEnabled !== false) + '<span style="font-size:13px">' + t('默认开启桌面/主机通知', 'Enable notifications by default') + '</span></div>' +
         '<div class="row">' + switchHtml('tsSuggEnabled', tsSugg.enabled !== false) + '<span style="font-size:13px">' + t('默认开启输入建议与补全', 'Enable input suggestions & completion') + '</span></div>' +
+        '<div class="row">' + switchHtml('tsHighRiskApproval', ts.highRiskCommandApprovalEnabled !== false) + '<span style="font-size:13px">' + t('高危命令二次审批（仅管理员可关闭）', 'High-risk command approval (admin-only override)') + '</span></div>' +
         '</div>' +
         '</div>' +
         '</div>' +
@@ -3072,9 +3178,12 @@ export const ADMIN_UI_PAGES_OPS_JS = `
 
     var saveTsBtn = document.getElementById('saveTenantSettingsBtn');
     if (saveTsBtn) saveTsBtn.onclick = async function () {
+      var tzVal = (document.getElementById('tsTimeZone').value || 'Asia/Shanghai').trim();
       var patch = {
-        timeZone: (document.getElementById('tsTimeZone').value || 'UTC').trim(),
+        userTimeZone: tzVal,
+        timeZone: tzVal,
         localToolPermission: document.getElementById('tsLocalToolPerm').value,
+        highRiskCommandApprovalEnabled: Boolean(document.getElementById('tsHighRiskApproval').checked),
         notifications: {
           isEnabled: Boolean(document.getElementById('tsNotifEnabled').checked),
           frequency: document.getElementById('tsNotifFreq').value

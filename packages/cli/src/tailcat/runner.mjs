@@ -88,6 +88,8 @@ const writeStatus = (st) => {
     target: resolvedTarget,
     accepted: Number(st.accepted || 0),
     forwarded: Number(st.forwarded || 0),
+    relay: stored.relay || '',
+    derpMapURL: stored.derpMapURL || '',
     error: st.error ? redact(String(st.error)) : '',
     publicKey: String(st.publicKey || ''),
     endpoints,
@@ -112,7 +114,9 @@ readline.createInterface({ input: child.stdout }).on('line', (line) => {
     return;
   }
   if (value.error) {
-    log(`helper error: ${redact(String(value.error))}`);
+    const errMsg = redact(String(value.error));
+    log(`helper error: ${errMsg}`);
+    writeStatus({ state: 'error', listening: false, error: errMsg });
     return;
   }
   if (value.ready) {
@@ -179,6 +183,13 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
     }, 5_000).unref();
   });
 }
+
+child.on('error', (err) => {
+  const errMsg = redact(String(err?.message || err));
+  log(`helper spawn error: ${errMsg}`);
+  writeStatus({ state: 'error', listening: false, error: errMsg });
+  process.exit(1);
+});
 
 child.on('exit', (code, signal) => {
   log(`helper exited code=${code} signal=${signal}`);

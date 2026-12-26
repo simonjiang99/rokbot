@@ -33,6 +33,7 @@ export interface ModelRefSpec {
   reasoning?: number;
   contextWindowTokens?: number;
   maxOutputTokens?: number;
+  inputModalities?: string[];
   source?: 'models.dev' | 'builtin';
 }
 
@@ -495,12 +496,17 @@ export function parseModelsDevPayload(json: unknown): {
         id?: unknown;
         cost?: Record<string, unknown>;
         limit?: Record<string, unknown>;
+        modalities?: { input?: unknown; output?: unknown };
       };
       const mid = (typeof mObj.id === 'string' && mObj.id.trim() ? mObj.id.trim() : modKey).toLowerCase();
       if (!mid) continue;
 
       const cost = mObj.cost && typeof mObj.cost === 'object' ? mObj.cost : undefined;
       const limit = mObj.limit && typeof mObj.limit === 'object' ? mObj.limit : undefined;
+      const rawInputMods = mObj.modalities && Array.isArray(mObj.modalities.input) ? mObj.modalities.input : undefined;
+      const inputModalities = rawInputMods
+        ? [...new Set(rawInputMods.filter((x): x is string => typeof x === 'string').map((x) => x.trim().toLowerCase()).filter(Boolean))]
+        : undefined;
 
       const input = cost ? asNonNegFinite(cost.input) : undefined;
       const output = cost ? asNonNegFinite(cost.output) : undefined;
@@ -514,7 +520,7 @@ export function parseModelsDevPayload(json: unknown): {
       const maxOutputTokens =
         Number.isFinite(outRaw) && outRaw >= 256 && outRaw <= 10_000_000 ? Math.round(outRaw) : undefined;
 
-      if (input === undefined && output === undefined && contextWindowTokens === undefined) {
+      if (input === undefined && output === undefined && contextWindowTokens === undefined && (!inputModalities || inputModalities.length === 0)) {
         continue;
       }
 
@@ -528,6 +534,7 @@ export function parseModelsDevPayload(json: unknown): {
         ...(reasoning !== undefined ? { reasoning } : {}),
         ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
         ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+        ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
         source: 'models.dev',
       };
 
@@ -629,6 +636,26 @@ export async function syncModelsDevCatalog(
   }
 }
 
+const syncedCatalogIndexCache = new WeakMap<SyncedModelEntry[], Map<string, SyncedModelEntry>>();
+
+function findSyncedModelById(
+  list: SyncedModelEntry[],
+  rawLower: string,
+): SyncedModelEntry | undefined {
+  let idx = syncedCatalogIndexCache.get(list);
+  if (!idx || idx.size !== list.length) {
+    idx = new Map<string, SyncedModelEntry>();
+    for (const entry of list) {
+      if (entry && typeof entry.id === 'string') {
+        const key = entry.id.toLowerCase();
+        if (!idx.has(key)) idx.set(key, entry);
+      }
+    }
+    syncedCatalogIndexCache.set(list, idx);
+  }
+  return idx.get(rawLower);
+}
+
 export function resolveModelReference(
   modelId: string,
   opts: {
@@ -636,11 +663,13 @@ export function resolveModelReference(
     providerId?: string;
     provider?: Pick<ModelProvider, 'id' | 'modelPricing' | 'oauthProviderId' | 'baseUrl'>;
     syncedCatalogs?: Record<string, { models?: SyncedModelEntry[] }>;
+    mdCache?: CompactModelsDevCache | null;
   } = {},
 ): {
   pricing?: ModelPricingPerMillion;
   contextWindowTokens?: number;
   maxOutputTokens?: number;
+  inputModalities?: string[];
   source?: 'custom' | 'openrouter' | 'models.dev' | 'builtin';
 } {
   const raw = String(modelId ?? '').trim();
@@ -655,6 +684,7 @@ export function resolveModelReference(
     : undefined;
   let contextWindowTokens: number | undefined;
   let maxOutputTokens: number | undefined;
+  let inputModalities: string[] | undefined;
   let source: 'custom' | 'openrouter' | 'models.dev' | 'builtin' | undefined = pricing ? 'custom' : undefined;
 
   // 2. Synced catalog entry (e.g. OpenRouter live pricing + context length)
@@ -662,7 +692,7 @@ export function resolveModelReference(
   const syncedList = pId && opts.syncedCatalogs?.[pId]?.models;
   if (Array.isArray(syncedList) && syncedList.length > 0) {
     const rawLower = raw.toLowerCase();
-    const matched = syncedList.find((m) => m.id.toLowerCase() === rawLower);
+    const matched = findSyncedModelById(syncedList, rawLower);
     if (matched) {
       if (!pricing && matched.costPerMillion) {
         pricing = { ...matched.costPerMillion };
@@ -684,6 +714,9 @@ export function resolveModelReference(
       if (typeof matched.maxOutputTokens === 'number' && matched.maxOutputTokens > 0) {
         maxOutputTokens = matched.maxOutputTokens;
       }
+      if (Array.isArray(matched.inputModalities) && matched.inputModalities.length > 0) {
+        inputModalities = [...matched.inputModalities];
+      }
     }
   }
 
@@ -696,8 +729,8 @@ export function resolveModelReference(
   const candidates = normalizePricingModelCandidates(raw);
 
   // 3. Cached models.dev catalog
-  const mdCache = loadModelsDevCache(opts.dataDir);
-  if (mdCache && (!pricing || !contextWindowTokens || !maxOutputTokens)) {
+  const mdCache = opts.mdCache !== undefined ? opts.mdCache : loadModelsDevCache(opts.dataDir);
+  if (mdCache && (!pricing || !contextWindowTokens || !maxOutputTokens || !inputModalities)) {
     const providerHint = inferModelsDevProviderHint(opts.provider);
     const tryKeys = providerHint
       ? [...candidates.map((c) => `${providerHint}/${c}`), ...candidates]
@@ -719,7 +752,10 @@ export function resolveModelReference(
       }
       if (!contextWindowTokens && hit.contextWindowTokens) contextWindowTokens = hit.contextWindowTokens;
       if (!maxOutputTokens && hit.maxOutputTokens) maxOutputTokens = hit.maxOutputTokens;
-      if (pricing && contextWindowTokens && maxOutputTokens) break;
+      if (!inputModalities && Array.isArray(hit.inputModalities) && hit.inputModalities.length > 0) {
+        inputModalities = [...hit.inputModalities];
+      }
+      if (pricing && contextWindowTokens && maxOutputTokens && inputModalities) break;
     }
   }
 
@@ -750,6 +786,7 @@ export function resolveModelReference(
     ...(pricing ? { pricing } : {}),
     ...(contextWindowTokens ? { contextWindowTokens } : {}),
     ...(maxOutputTokens ? { maxOutputTokens } : {}),
+    ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
     ...(source ? { source } : {}),
   };
 }
@@ -784,6 +821,7 @@ export function resolveModelPricing(
     providerId?: string;
     provider?: Pick<ModelProvider, 'id' | 'modelPricing' | 'oauthProviderId' | 'baseUrl'>;
     syncedCatalogs?: Record<string, { models?: SyncedModelEntry[] }>;
+    mdCache?: CompactModelsDevCache | null;
   } = {},
 ): ModelPricingPerMillion | undefined {
   if (opts.profilePricing && typeof opts.profilePricing.input === 'number' && typeof opts.profilePricing.output === 'number') {
@@ -908,6 +946,7 @@ export function buildUsagePricesMap(
         providerId: pr.providerId,
         provider: prov,
         syncedCatalogs,
+        mdCache,
       });
       if (!resolved) continue;
       const entry = toUsagePriceEntry(resolved);
@@ -923,6 +962,8 @@ export function buildUsagePricesMap(
   return out;
 }
 
+const lastExportedPricesJsonByDir = new Map<string, string>();
+
 export function exportUsagePricesFile(
   dataDir: string | undefined,
   config?: ModelRoutingConfig | null,
@@ -932,7 +973,15 @@ export function exportUsagePricesFile(
   try {
     const map = buildUsagePricesMap(dataDir, config, syncedCatalogs);
     const file = path.join(dataDir, USAGE_PRICES_FILE);
-    writeAtomicJsonFile(file, map, 0o600);
+    const serialized = JSON.stringify(map);
+    if (lastExportedPricesJsonByDir.get(dataDir) === serialized && fs.existsSync(file)) {
+      return file;
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, serialized, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    lastExportedPricesJsonByDir.set(dataDir, serialized);
     return file;
   } catch {
     return null;

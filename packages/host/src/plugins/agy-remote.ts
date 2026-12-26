@@ -8,6 +8,7 @@ import type { Duplex } from 'node:stream';
 import type { AuthContext } from '../auth/service.js';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
+import { isHttpsRequest } from '../util/http.js';
 import {
   AgyEmbeddedProxy,
   discoverAntigravityHub,
@@ -21,10 +22,15 @@ import {
   type AgyTunnelSession,
 } from './agy-tunnel.js';
 import {
-  getAllCascadeTrajectories,
+  assertConnectRpcResponse,
+  createHttpConnectRpc,
+  getAllCascadeTrajectoriesWithRpc,
   getAgyEnrichedStatus,
   isAllowedUpstreamUrl as isAllowedUpstreamUrlImpl,
+  resolveAgyConversationProjectMeta,
   type AgyCompactTask,
+  type AgyConnectRpcFn,
+  type AgyProjectInfo,
 } from './agy-remote-client.js';
 import type { PluginEngine } from './engine.js';
 import type { PluginTriggerEngine } from './triggers.js';
@@ -285,6 +291,7 @@ export function createAgyRuntimeContext(opts?: {
 export async function listAgyMachines(
   runtime: AgyRuntimeContext | undefined,
   userId?: string,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<AgyDiscoveredMachine[]> {
   if (!runtime) return [];
   const out: AgyDiscoveredMachine[] = [];
@@ -304,22 +311,24 @@ export async function listAgyMachines(
       caffeinate: m.caffeinate,
     });
   }
-  const localHub = discoverAntigravityHub();
-  if (localHub) {
-    out.push({
-      machineId: 'host-local',
-      label: 'Host 本机',
-      platform: process.platform,
-      hubOnline: true,
-      hubPid: localHub.pid,
-      hubPort: localHub.httpPort,
-      runningCount: 0,
-      tailcatLink: null,
-      lanUrl: null,
-      transport: 'local-hub',
-      isHostLocal: true,
-      caffeinate: runtime.localProxy.getCaffeinateStatus(),
-    });
+  if (userRole === 'admin') {
+    const localHub = discoverAntigravityHub();
+    if (localHub) {
+      out.push({
+        machineId: 'host-local',
+        label: 'Host 本机',
+        platform: process.platform,
+        hubOnline: true,
+        hubPid: localHub.pid,
+        hubPort: localHub.httpPort,
+        runningCount: 0,
+        tailcatLink: null,
+        lanUrl: null,
+        transport: 'local-hub',
+        isHostLocal: true,
+        caffeinate: runtime.localProxy.getCaffeinateStatus(),
+      });
+    }
   }
   return out;
 }
@@ -329,10 +338,13 @@ export async function resolveAgyTarget(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
-  opts?: { allowMachineFallback?: boolean; preferDirectHttp?: boolean },
+  opts?: { allowMachineFallback?: boolean; preferDirectHttp?: boolean; userRole?: 'admin' | 'member' },
 ): Promise<AgyResolvedTarget | null> {
+  const userRole: 'admin' | 'member' = opts?.userRole ?? (userId ? 'member' : 'admin');
+  const isAdmin = userRole === 'admin';
   const configuredRaw = typeof config.upstreamUrl === 'string' ? config.upstreamUrl.trim() : '';
   if (configuredRaw && configuredRaw.toLowerCase() !== 'auto') {
+    if (!isAdmin) return null;
     if (isTailcatLink(configuredRaw) && runtime) {
       const fwdUrl = await runtime.tailcatForwarder.resolve(configuredRaw);
       if (fwdUrl) {
@@ -347,6 +359,7 @@ export async function resolveAgyTarget(
   // Tier 2: Connected controlled desktop machines for this user
   if (runtime && userId) {
     if (preferredMachineId === 'host-local') {
+      if (!isAdmin) return null;
       const localUrl = await runtime.getLocalProxyUrl();
       if (localUrl) {
         return { kind: 'http', url: localUrl, transport: 'local-hub', machineId: 'host-local', label: 'Host 本机' };
@@ -384,6 +397,9 @@ export async function resolveAgyTarget(
       }
     }
   }
+
+  // Tiers 3 & 4 expose Host machine Antigravity Hub / local loopback proxy -> strictly admin-only
+  if (!isAdmin) return null;
 
   // Tier 3: Auto-discover Antigravity Desktop Hub directly on this Host machine
   if (runtime) {
@@ -434,9 +450,10 @@ export async function fetchAgyHealth(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<AgyRemoteHealth> {
-  const machines = await listAgyMachines(runtime, userId);
-  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId);
+  const machines = await listAgyMachines(runtime, userId, userRole);
+  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId, { userRole });
   if (!target) {
     return {
       online: false,
@@ -544,10 +561,14 @@ export async function toggleAgyCaffeinate(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<{ ok: boolean; enabled: boolean; pid: number | null; since: number | null; error?: string }> {
-  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId);
+  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId, { userRole });
   if (!target) {
     return { ok: false, enabled: false, pid: null, since: null, error: 'agy-remote unreachable' };
+  }
+  if (userRole !== 'admin' && (target.transport === 'local-hub' || target.transport === 'legacy-proxy')) {
+    return { ok: false, enabled: false, pid: null, since: null, error: 'admin permission required' };
   }
   try {
     let nextEnabled = enabled;
@@ -585,10 +606,14 @@ export async function discoverAgyLanPorts(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<{ ok: boolean; ports: AgyRemotePortEntry[]; error?: string }> {
-  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId);
+  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId, { userRole });
   if (!target) {
     return { ok: false, ports: [], error: 'agy-remote unreachable' };
+  }
+  if (userRole !== 'admin' && (target.transport === 'local-hub' || target.transport === 'legacy-proxy')) {
+    return { ok: false, ports: [], error: 'admin permission required' };
   }
   try {
     const res =
@@ -607,8 +632,9 @@ export async function testAgyPush(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
-  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId);
+  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId, { userRole });
   if (!target) {
     return { ok: false, error: 'agy-remote unreachable' };
   }
@@ -663,6 +689,34 @@ export function buildAgyMountShimScript(
 
   // Seed default language cookie and sync RokBot theme/lang query params + live postMessage updates
   var INIT_MACHINE = ${safeMachine};
+  var inIframe = false;
+  try { inIframe = window.self !== window.top; } catch (e) { inIframe = true; }
+  var isSecureOrLoopback =
+    location.protocol === 'https:' ||
+    location.hostname === '127.0.0.1' ||
+    location.hostname === 'localhost' ||
+    location.hostname === '[::1]';
+  var upgradeIframeCookie = function (raw) {
+    if (!inIframe || !isSecureOrLoopback || typeof raw !== 'string') return raw;
+    var s = raw.replace(/;\\s*SameSite=[^;]*/gi, '');
+    s += '; SameSite=None';
+    if (!/;\\s*Secure\\b/i.test(s)) s += '; Secure';
+    return s;
+  };
+  var cookieSameSite = (inIframe && isSecureOrLoopback) ? '; SameSite=None; Secure' : '; SameSite=Lax';
+  if (inIframe && isSecureOrLoopback) {
+    try {
+      var cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
+      if (cookieDesc && cookieDesc.get && cookieDesc.set && cookieDesc.configurable) {
+        Object.defineProperty(document, 'cookie', {
+          configurable: true,
+          enumerable: true,
+          get: function () { return cookieDesc.get.call(this); },
+          set: function (val) { return cookieDesc.set.call(this, upgradeIframeCookie(String(val))); }
+        });
+      }
+    } catch (e) {}
+  }
   try {
     var initParams = new URL(location.href).searchParams;
     INIT_MACHINE = initParams.get('machine') || INIT_MACHINE;
@@ -674,8 +728,8 @@ export function buildAgyMountShimScript(
     var initLang = initParams.get('lang');
     var effectiveLang = (initLang === 'en' || initLang === 'zh') ? initLang : DEFAULT_LANG;
     if (initLang === 'en' || initLang === 'zh' || !/(?:^|;\\s*)agy_lang=(?:en|zh)\\b/.test(document.cookie || '')) {
-      document.cookie = 'agy_lang=' + effectiveLang + '; Path=' + BASE + '; SameSite=Lax; Max-Age=31536000';
-      document.cookie = 'agy_lang=' + effectiveLang + '; Path=/; SameSite=Lax; Max-Age=31536000';
+      document.cookie = 'agy_lang=' + effectiveLang + '; Path=' + BASE + cookieSameSite + '; Max-Age=31536000';
+      document.cookie = 'agy_lang=' + effectiveLang + '; Path=/' + cookieSameSite + '; Max-Age=31536000';
     }
     window.addEventListener('message', function (ev) {
       var d = ev && ev.data;
@@ -685,8 +739,8 @@ export function buildAgyMountShimScript(
         document.documentElement.classList.toggle('dark', d.theme === 'dark');
       }
       if (d.lang === 'en' || d.lang === 'zh') {
-        document.cookie = 'agy_lang=' + d.lang + '; Path=' + BASE + '; SameSite=Lax; Max-Age=31536000';
-        document.cookie = 'agy_lang=' + d.lang + '; Path=/; SameSite=Lax; Max-Age=31536000';
+        document.cookie = 'agy_lang=' + d.lang + '; Path=' + BASE + cookieSameSite + '; Max-Age=31536000';
+        document.cookie = 'agy_lang=' + d.lang + '; Path=/' + cookieSameSite + '; Max-Age=31536000';
       }
     });
   } catch (e) {}
@@ -962,6 +1016,54 @@ export function buildAgyMountShimScript(
   } catch (e) {}
 
   try {
+    var origAnchorClick = window.HTMLAnchorElement && window.HTMLAnchorElement.prototype && window.HTMLAnchorElement.prototype.click;
+    if (origAnchorClick) {
+      window.HTMLAnchorElement.prototype.click = function () {
+        try {
+          var rawHref = this.getAttribute('href');
+          if (rawHref) {
+            var mappedHref = mapUrl(rawHref);
+            if (mappedHref && mappedHref !== rawHref) {
+              origSetAttr.call(this, 'href', mappedHref);
+            }
+          }
+        } catch (e) {}
+        return origAnchorClick.apply(this, arguments);
+      };
+    }
+    document.addEventListener('click', function (ev) {
+      try {
+        var target = ev.target;
+        var a = target && target.closest ? target.closest('a[href]') : null;
+        if (!a) return;
+        if (a.hasAttribute('download') || a.getAttribute('target') === '_blank') {
+          var rawHref = a.getAttribute('href');
+          if (rawHref) {
+            var mappedHref = mapUrl(rawHref);
+            if (mappedHref && mappedHref !== rawHref) {
+              origSetAttr.call(a, 'href', mappedHref);
+            }
+          }
+        }
+      } catch (e) {}
+    }, true);
+  } catch (e) {}
+
+  try {
+    if (navigator.sendBeacon) {
+      var origSendBeacon = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = function (url, data) {
+        try {
+          var mappedBeacon = typeof url === 'string' ? mapUrl(url) : null;
+          return origSendBeacon(mappedBeacon || url, data);
+        } catch (e) {
+          return origSendBeacon(url, data);
+        }
+      };
+    }
+  } catch (e) {}
+
+  try {
     document.addEventListener('submit', function (ev) {
       var form = ev.target;
       if (!form || form.tagName !== 'FORM') return;
@@ -1140,12 +1242,13 @@ function checkAgyAuth(
   url: URL,
   auth: AuthContext | null,
   deps: AgyRemoteHttpDeps,
-): { ok: true; userId: string; setCookieValue?: string } | { ok: false } {
+): { ok: true; userId: string; userRole: 'admin' | 'member'; setCookieValue?: string } | { ok: false } {
   if (auth) {
     const existingSess = verifyAgySessionCookie(deps.db, req.headers.cookie);
     return {
       ok: true,
       userId: auth.user.id,
+      userRole: auth.user.role,
       setCookieValue:
         existingSess && existingSess.userId === auth.user.id
           ? undefined
@@ -1156,16 +1259,21 @@ function checkAgyAuth(
   if (ticket) {
     const verified = deps.engine.verifyUiTicketDetails(AGY_REMOTE_PLUGIN_ID, ticket);
     if (verified) {
+      const user = deps.db.getUserById(verified.userId);
+      if (!user) return { ok: false };
       return {
         ok: true,
         userId: verified.userId,
+        userRole: user.role,
         setCookieValue: signSessionCookieValue(deps.db, verified.userId),
       };
     }
   }
   const sess = verifyAgySessionCookie(deps.db, req.headers.cookie);
   if (sess) {
-    return { ok: true, userId: sess.userId };
+    const user = deps.db.getUserById(sess.userId);
+    if (!user) return { ok: false };
+    return { ok: true, userId: sess.userId, userRole: user.role };
   }
   return { ok: false };
 }
@@ -1207,15 +1315,16 @@ export async function handleAgyRemoteHttp(
   }
 
   const cookiesToSet: string[] = [];
+  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
   if (authCheck.setCookieValue) {
     cookiesToSet.push(
-      `${AGY_REMOTE_SESSION_COOKIE}=${encodeURIComponent(authCheck.setCookieValue)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+      `${AGY_REMOTE_SESSION_COOKIE}=${encodeURIComponent(authCheck.setCookieValue)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureAttr}`,
     );
   }
   const queryMachine = url.searchParams.get('machine')?.trim() || null;
   if (queryMachine) {
     cookiesToSet.push(
-      `${AGY_REMOTE_MACHINE_COOKIE}=${encodeURIComponent(queryMachine)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+      `${AGY_REMOTE_MACHINE_COOKIE}=${encodeURIComponent(queryMachine)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureAttr}`,
     );
   }
   const refererMachine = getMachineFromReferer(req.headers.referer);
@@ -1234,7 +1343,22 @@ export async function handleAgyRemoteHttp(
 
   const target = await resolveAgyTarget(plugin.config, deps.runtime, authCheck.userId, preferredMachineId, {
     allowMachineFallback: !queryMachine,
+    userRole: authCheck.userRole,
   });
+  const reqSubPath = stripTicketFromPath(req.url || `${pathname}${url.search}`);
+  if (
+    target &&
+    authCheck.userRole !== 'admin' &&
+    (target.transport === 'local-hub' || target.transport === 'legacy-proxy') &&
+    (reqSubPath.startsWith('/__agy_lan/') ||
+      reqSubPath.startsWith('/__lan/') ||
+      reqSubPath.startsWith('/__agy_brain/') ||
+      reqSubPath.startsWith('/__agy_caffeinate'))
+  ) {
+    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: false, error: 'admin permission required for host-local proxy endpoint' }));
+    return true;
+  }
   if (!target) {
     const wantsHtml = String(req.headers.accept ?? '').includes('text/html');
     const headers: Record<string, string | string[]> = { 'Cache-Control': 'no-store' };
@@ -1262,6 +1386,12 @@ export async function handleAgyRemoteHttp(
       upstreamPath.startsWith('/__agy_manifest.webmanifest') ||
       String(req.headers.accept ?? '').includes('text/html'));
 
+  const isStreamingContentType = (ct: string): boolean =>
+    ct.includes('text/event-stream') ||
+    ct.includes('application/connect+') ||
+    ct.includes('application/grpc') ||
+    ct.includes('application/x-ndjson');
+
   if (target.kind === 'tunnel') {
     if (!deps.runtime) {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -1273,7 +1403,17 @@ export async function handleAgyRemoteHttp(
     delete fwdHeaders['authorization'];
     delete fwdHeaders['x-forwarded-host'];
     delete fwdHeaders['x-forwarded-proto'];
+    delete fwdHeaders['connection'];
+    delete fwdHeaders['keep-alive'];
+    delete fwdHeaders['transfer-encoding'];
+    delete fwdHeaders['upgrade'];
+    delete fwdHeaders['proxy-connection'];
     const reqBody = await readReqBodyBuffer(req);
+    if (reqBody.length > 0) {
+      fwdHeaders['content-length'] = String(reqBody.length);
+    } else {
+      delete fwdHeaders['content-length'];
+    }
     const sanitizeTunnelHeaders = (hdrs: Record<string, string | string[]>) => {
       const outHeaders: Record<string, string | string[]> = { ...hdrs };
       delete outHeaders['content-security-policy'];
@@ -1327,10 +1467,11 @@ export async function handleAgyRemoteHttp(
         sanitizeStreamHeaders: (_status, hdrs) => {
           const outHeaders = sanitizeTunnelHeaders(hdrs);
           const ct = String(hdrs['content-type'] ?? '').toLowerCase();
-          if (ct.includes('text/event-stream')) {
+          if (isStreamingContentType(ct)) {
             outHeaders['cache-control'] = 'no-cache, no-transform';
             outHeaders['x-accel-buffering'] = 'no';
             delete outHeaders['content-length'];
+            res.setTimeout?.(0);
           }
           return outHeaders;
         },
@@ -1355,6 +1496,7 @@ export async function handleAgyRemoteHttp(
               ? rewriteAgyHtml(text, AGY_REMOTE_MOUNT_PREFIX, defaultLang, effectiveMachineId)
               : rewriteManifestJson(text, AGY_REMOTE_MOUNT_PREFIX, effectiveMachineId);
             const buf = Buffer.from(next, 'utf8');
+            if (isHtml) outHeaders['cache-control'] = 'no-store';
             outHeaders['content-length'] = String(buf.length);
             delete outHeaders['transfer-encoding'];
             delete outHeaders['content-encoding'];
@@ -1475,6 +1617,7 @@ export async function handleAgyRemoteHttp(
               ? rewriteAgyHtml(rawText, AGY_REMOTE_MOUNT_PREFIX, defaultLang, effectiveMachineId)
               : rewriteManifestJson(rawText, AGY_REMOTE_MOUNT_PREFIX, effectiveMachineId);
             const buf = Buffer.from(rewritten, 'utf8');
+            if (isHtml) outHeaders['cache-control'] = 'no-store';
             outHeaders['content-length'] = String(buf.length);
             delete outHeaders['transfer-encoding'];
             delete outHeaders['content-encoding'];
@@ -1492,16 +1635,19 @@ export async function handleAgyRemoteHttp(
           return;
         }
 
-        if (ct.includes('text/event-stream')) {
+        const isStream = isStreamingContentType(ct);
+        if (isStream) {
           outHeaders['cache-control'] = 'no-cache, no-transform';
           outHeaders['x-accel-buffering'] = 'no';
+          res.setTimeout?.(0);
         }
         delete outHeaders['content-length'];
-        if (proxyRes.headers['content-length'] && !ct.includes('text/event-stream')) {
+        if (proxyRes.headers['content-length'] && !isStream) {
           outHeaders['content-length'] = proxyRes.headers['content-length'];
         }
         if (!res.headersSent) {
           res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+          if (isStream) res.flushHeaders?.();
         }
         proxyRes.pipe(res);
         proxyRes.on('end', resolve);
@@ -1558,6 +1704,7 @@ export async function handleAgyRemoteUpgrade(
   const preferredMachineId = queryMachine ?? refererMachine ?? getMachineCookie(req.headers.cookie);
   const target = await resolveAgyTarget(plugin.config, deps.runtime, authCheck.userId, preferredMachineId, {
     allowMachineFallback: !queryMachine,
+    userRole: authCheck.userRole,
   });
   if (!target) {
     socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
@@ -1612,21 +1759,58 @@ export async function handleAgyRemoteUpgrade(
     socket.destroy();
   });
   socket.on('error', () => backend.destroy());
+  backend.on('close', () => {
+    if (!socket.destroyed) socket.end();
+  });
+  socket.on('close', () => {
+    if (!backend.destroyed) backend.end();
+  });
   return true;
 }
 
+type AgyBridgeTarget =
+  | { kind: 'http'; key: string; url: string; ownerUserId?: string; machineId?: string }
+  | { kind: 'tunnel'; key: string; session: AgyTunnelSession; ownerUserId: string; machineId: string };
+
+function extractTrajectoryWorkspace(trajInfo: Record<string, unknown> | undefined): string {
+  if (!trajInfo || typeof trajInfo !== 'object') return '';
+  const workspaces = Array.isArray(trajInfo.workspaces)
+    ? (trajInfo.workspaces as Array<Record<string, unknown>>)
+    : [];
+  const raw = workspaces[0]?.workspaceFolderAbsoluteUri;
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  if (raw.startsWith('file://')) {
+    try {
+      return decodeURIComponent(new URL(raw).pathname);
+    } catch {
+      return raw.slice('file://'.length);
+    }
+  }
+  return raw;
+}
+
 /**
- * Optional SSE bridge forwarding `task_done` events from local agy-remote into
- * RokBot's native notifications feed & SSE bus.
+ * Optional SSE & trajectory polling bridge forwarding `task_done` / `waiting_for_user`
+ * events from local/remote agy-remote targets (HTTP or WS tunnel) into RokBot's
+ * notifications feed & PluginTriggerEngine.
  */
 export class AgyRemoteEventBridge {
   private stopped = true;
   private req: http.ClientRequest | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
-  private pollBusy = false;
-  private pollInitialized = false;
+  private pollPromise: Promise<void> | null = null;
+  private readonly pollIntervalMs: number;
+  private readonly initializedTargets = new Set<string>();
   private readonly trajStates = new Map<string, { status: string; runningSince: number; title: string }>();
+  private readonly tunnelSseControllers = new Map<string, AbortController>();
+  private readonly projectsCache = new Map<string, { ts: number; projects: AgyProjectInfo[] }>();
+  private readonly convMetaCache = new Map<
+    string,
+    { ts: number; projectId?: string; projectName?: string; title?: string; workspace?: string }
+  >();
+  private readonly warnLastAt = new Map<string, number>();
+  private readonly recentDispatchedEvents = new Map<string, number>();
   private backoffMs = 3_000;
 
   constructor(
@@ -1635,13 +1819,232 @@ export class AgyRemoteEventBridge {
     private readonly engine: PluginEngine,
     private readonly runtime?: AgyRuntimeContext,
     private readonly triggers?: PluginTriggerEngine,
+    opts?: { pollIntervalMs?: number },
   ) {
+    this.pollIntervalMs = Math.max(100, opts?.pollIntervalMs ?? 5_000);
     if (this.runtime) {
       this.runtime.tunnelHub.setTaskDoneHandler((userId, machineId, info) => {
-        this.broadcastTaskDone(info, machineId);
-        void this.emitToTriggers('task_done', info, userId);
+        const session = this.runtime?.tunnelHub.getSession(userId, machineId) ?? null;
+        const target: AgyBridgeTarget | null = session
+          ? {
+              kind: 'tunnel',
+              key: `tunnel:${userId}:${machineId}`,
+              session,
+              ownerUserId: userId,
+              machineId,
+            }
+          : null;
+        void this.dispatchEvent(target, 'task_done', { ...info }, { ownerUserId: userId, machineId, broadcast: true });
+      });
+      this.runtime.tunnelHub.setSessionConnectHandler((session) => {
+        if (this.stopped) return;
+        const plugin = this.engine.getInstalled(AGY_REMOTE_PLUGIN_ID);
+        if (!plugin || !plugin.enabled || plugin.config.forwardNotificationsToRokBot === false) return;
+        const configuredRaw = typeof plugin.config.upstreamUrl === 'string' ? plugin.config.upstreamUrl.trim() : '';
+        if (configuredRaw && configuredRaw.toLowerCase() !== 'auto') return;
+        this.ensureTunnelSse({
+          kind: 'tunnel',
+          key: `tunnel:${session.info.userId}:${session.info.machineId}`,
+          session,
+          ownerUserId: session.info.userId,
+          machineId: session.info.machineId,
+        });
       });
     }
+  }
+
+  private warnThrottled(key: string, message: string, err?: unknown, intervalMs = 60_000): void {
+    const now = Date.now();
+    const prev = this.warnLastAt.get(key) ?? 0;
+    if (now - prev < intervalMs) return;
+    this.warnLastAt.set(key, now);
+    const detail = err ? `: ${err instanceof Error ? err.message : String(err)}` : '';
+    console.warn(`[agy-remote] ${message}${detail}`);
+  }
+
+  private createRpcCaller(target: AgyBridgeTarget): AgyConnectRpcFn {
+    if (target.kind === 'http') {
+      return createHttpConnectRpc(target.url);
+    }
+    const tunnelHub = this.runtime?.tunnelHub;
+    if (!tunnelHub) {
+      return async () => {
+        throw new Error('AGY tunnel runtime unavailable');
+      };
+    }
+    return async (servicePath, payload = {}, timeoutMs = 8_000) => {
+      const res = await tunnelHub.fetchJson(
+        target.session,
+        'POST',
+        servicePath,
+        payload,
+        timeoutMs,
+        { 'connect-protocol-version': '1' },
+      );
+      return assertConnectRpcResponse(servicePath, res.status, res.data);
+    };
+  }
+
+  private async resolveBridgeTargets(config: Record<string, unknown>): Promise<AgyBridgeTarget[]> {
+    const configuredRaw = typeof config.upstreamUrl === 'string' ? config.upstreamUrl.trim() : '';
+    if (configuredRaw && configuredRaw.toLowerCase() !== 'auto') {
+      const target = await resolveAgyTarget(config, this.runtime);
+      if (target && target.kind === 'http') {
+        return [{ kind: 'http', key: `http:${target.url}`, url: target.url, machineId: target.machineId }];
+      }
+      return [];
+    }
+
+    const targets: AgyBridgeTarget[] = [];
+    if (this.runtime) {
+      for (const session of this.runtime.tunnelHub.listSessions()) {
+        targets.push({
+          kind: 'tunnel',
+          key: `tunnel:${session.info.userId}:${session.info.machineId}`,
+          session,
+          ownerUserId: session.info.userId,
+          machineId: session.info.machineId,
+        });
+      }
+      const localUrl = await this.runtime.getLocalProxyUrl().catch((err) => {
+        this.warnThrottled('resolve:local-proxy', 'getLocalProxyUrl failed', err);
+        return null;
+      });
+      if (localUrl) {
+        targets.push({ kind: 'http', key: `http:${localUrl}`, url: localUrl, machineId: 'host-local' });
+        return targets;
+      }
+    }
+
+    const legacyUrl = await resolveAgyUpstreamUrl(config).catch((err) => {
+      this.warnThrottled('resolve:legacy-url', 'resolveAgyUpstreamUrl failed', err);
+      return null;
+    });
+    if (legacyUrl) {
+      targets.push({ kind: 'http', key: `http:${legacyUrl}`, url: legacyUrl });
+    }
+    return targets;
+  }
+
+  private async enrichEventPayload(
+    target: AgyBridgeTarget | null,
+    rawInfo: Record<string, unknown>,
+    trajInfo?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const conversationId = String(rawInfo.conversationId ?? rawInfo.id ?? '').trim();
+    const trajMeta = (trajInfo?.metadata ?? {}) as Record<string, unknown>;
+    const initialProjectId =
+      (typeof rawInfo.projectId === 'string' ? rawInfo.projectId.trim() : '') ||
+      (typeof trajInfo?.projectId === 'string' ? trajInfo.projectId.trim() : '') ||
+      (typeof trajMeta.projectId === 'string' ? trajMeta.projectId.trim() : '');
+    const initialProjectName =
+      (typeof rawInfo.projectName === 'string' ? rawInfo.projectName.trim() : '') ||
+      (typeof trajInfo?.projectName === 'string' ? trajInfo.projectName.trim() : '');
+    const initialWorkspace =
+      (typeof rawInfo.workspace === 'string' ? rawInfo.workspace.trim() : '') ||
+      extractTrajectoryWorkspace(trajInfo);
+    const initialTitle = String(rawInfo.title ?? trajInfo?.summary ?? '').trim().slice(0, 100);
+
+    let projectId = initialProjectId;
+    let projectName = initialProjectName;
+    let title = initialTitle;
+    let workspace = initialWorkspace;
+
+    if (target && conversationId && (!projectId || !projectName)) {
+      const cacheKey = `${target.key}::${conversationId}`;
+      const now = Date.now();
+      const cached = this.convMetaCache.get(cacheKey);
+      if (cached && now - cached.ts < 60_000 && cached.projectId && cached.projectName) {
+        projectId = projectId || cached.projectId;
+        projectName = projectName || cached.projectName;
+        title = title || cached.title || '';
+        workspace = workspace || cached.workspace || '';
+      } else {
+        try {
+          const cachedProjects = this.projectsCache.get(target.key);
+          const projects = cachedProjects && now - cachedProjects.ts < 60_000 ? cachedProjects.projects : undefined;
+          const resolved = await resolveAgyConversationProjectMeta(this.createRpcCaller(target), {
+            conversationId,
+            title,
+            workspace,
+            projectId,
+            projectName,
+            projects,
+            mountPrefix: AGY_REMOTE_MOUNT_PREFIX,
+          });
+          if (resolved.projects) {
+            this.projectsCache.set(target.key, { ts: now, projects: resolved.projects });
+          }
+          projectId = resolved.projectId || projectId;
+          projectName = resolved.projectName || projectName;
+          title = resolved.title || title;
+          workspace = resolved.workspace || workspace;
+          if (projectId || projectName) {
+            this.convMetaCache.set(cacheKey, {
+              ts: now,
+              ...(projectId ? { projectId } : {}),
+              ...(projectName ? { projectName } : {}),
+              ...(title ? { title } : {}),
+              ...(workspace ? { workspace } : {}),
+            });
+          }
+        } catch (err) {
+          this.warnThrottled(
+            `meta:${target.key}:${conversationId}`,
+            `metadata enrichment failed for ${conversationId}`,
+            err,
+          );
+        }
+      }
+    }
+
+    return {
+      ...rawInfo,
+      ...(rawInfo.id !== undefined ? {} : conversationId ? { id: conversationId } : {}),
+      conversationId,
+      ...(title ? { title } : {}),
+      ...(projectId ? { projectId } : {}),
+      ...(projectName ? { projectName } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(target?.machineId && rawInfo.machineId === undefined ? { machineId: target.machineId } : {}),
+    };
+  }
+
+  private async dispatchEvent(
+    target: AgyBridgeTarget | null,
+    eventName: 'task_done' | 'waiting_for_user',
+    rawInfo: Record<string, unknown>,
+    opts: { ownerUserId?: string; machineId?: string; broadcast?: boolean; trajInfo?: Record<string, unknown> } = {},
+  ): Promise<void> {
+    const convKey = String(rawInfo.conversationId ?? rawInfo.id ?? '').trim();
+    if (convKey) {
+      const dedupeKey = `${target?.key ?? 'global'}:${eventName}:${convKey}`;
+      const now = Date.now();
+      const prevAt = this.recentDispatchedEvents.get(dedupeKey) ?? 0;
+      if (now - prevAt < 5_000) {
+        return;
+      }
+      this.recentDispatchedEvents.set(dedupeKey, now);
+      if (this.recentDispatchedEvents.size > 256) {
+        for (const [k, ts] of this.recentDispatchedEvents) {
+          if (now - ts >= 10_000) this.recentDispatchedEvents.delete(k);
+        }
+      }
+    }
+    const enriched = await this.enrichEventPayload(target, rawInfo, opts.trajInfo);
+    const machineId = opts.machineId ?? target?.machineId;
+    if (opts.broadcast && eventName === 'task_done') {
+      this.broadcastTaskDone(
+        enriched as { id?: string; title?: string; elapsedSec?: number },
+        machineId,
+        opts.ownerUserId ?? target?.ownerUserId,
+      );
+    }
+    const resolvedOwner =
+      opts.ownerUserId ??
+      target?.ownerUserId ??
+      ((this.db.db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at_ms ASC LIMIT 1").get() as { id?: string } | undefined)?.id);
+    await this.emitToTriggers(eventName, enriched, resolvedOwner);
   }
 
   private emitToTriggers(
@@ -1660,14 +2063,25 @@ export class AgyRemoteEventBridge {
           conversationId: String(info.conversationId ?? info.id ?? ''),
         },
       })
-      .catch(() => {});
+      .then((res) => {
+        if (res && res.ok === false) {
+          console.warn(`[agy-remote] trigger handleEvent returned ok=false (${eventName}): ${res.reason ?? 'unknown'}`);
+        }
+        return res;
+      })
+      .catch((err) => {
+        console.warn(
+          `[agy-remote] emitToTriggers failed (${eventName}, conv=${String(info.conversationId ?? info.id ?? '')}):`,
+          err instanceof Error ? err.message : String(err),
+        );
+      });
   }
 
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
     void this.connect();
-    this.pollTimer = setInterval(() => void this.pollTrajectories(), 5_000);
+    this.pollTimer = setInterval(() => void this.pollTrajectories(), this.pollIntervalMs);
     this.pollTimer.unref?.();
   }
 
@@ -1689,40 +2103,104 @@ export class AgyRemoteEventBridge {
       }
       this.req = null;
     }
+    for (const ctrl of this.tunnelSseControllers.values()) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.tunnelSseControllers.clear();
+  }
+
+  /** Run an immediate trajectory poll cycle (awaits any in-flight poll first). */
+  async pollNow(): Promise<void> {
+    if (this.pollPromise) {
+      await this.pollPromise.catch(() => undefined);
+    }
+    await this.pollTrajectories();
   }
 
   private async pollTrajectories(): Promise<void> {
-    if (this.stopped || this.pollBusy || !this.triggers) return;
-    const plugin = this.engine.getInstalled(AGY_REMOTE_PLUGIN_ID);
-    if (!plugin || !plugin.enabled || plugin.config.pollWaitingTasks === false) return;
-    const target = await resolveAgyTarget(plugin.config, this.runtime);
-    if (!target || target.kind !== 'http' || this.stopped) return;
-    this.pollBusy = true;
+    if (this.stopped || this.pollPromise || !this.triggers) return;
+    const run = this.runPollCycle();
+    this.pollPromise = run;
     try {
-      const trajMap = await getAllCascadeTrajectories(target.url, 4_000);
+      await run;
+    } finally {
+      if (this.pollPromise === run) this.pollPromise = null;
+    }
+  }
+
+  private async runPollCycle(): Promise<void> {
+    const plugin = this.engine.getInstalled(AGY_REMOTE_PLUGIN_ID);
+    if (!plugin || !plugin.enabled) return;
+
+    const targets = await this.resolveBridgeTargets(plugin.config);
+    if (this.stopped) return;
+
+    const activeKeys = new Set(targets.map((t) => t.key));
+    for (const key of [...this.initializedTargets]) {
+      if (!activeKeys.has(key)) {
+        this.initializedTargets.delete(key);
+        const prefix = `${key}::`;
+        for (const sk of [...this.trajStates.keys()]) {
+          if (sk.startsWith(prefix)) this.trajStates.delete(sk);
+        }
+      }
+    }
+
+    if (plugin.config.forwardNotificationsToRokBot !== false) {
+      this.syncTunnelSseConnections(targets);
+    } else {
+      for (const ctrl of this.tunnelSseControllers.values()) ctrl.abort();
+      this.tunnelSseControllers.clear();
+    }
+
+    if (plugin.config.pollWaitingTasks === false || targets.length === 0) return;
+
+    await Promise.allSettled(targets.map((target) => this.pollTargetTrajectories(target)));
+  }
+
+  private async pollTargetTrajectories(target: AgyBridgeTarget): Promise<void> {
+    if (this.stopped) return;
+    try {
+      const trajMap = await getAllCascadeTrajectoriesWithRpc(this.createRpcCaller(target), 4_000);
       const now = Date.now();
+      const targetInitialized = this.initializedTargets.has(target.key);
       for (const [id, info] of Object.entries(trajMap)) {
         if (!id || !info || typeof info !== 'object') continue;
         const status = String(info.status ?? 'CASCADE_RUN_STATUS_IDLE');
         const title = String(info.summary ?? '').trim().slice(0, 100);
-        const prev = this.trajStates.get(id);
+        const stateKey = `${target.key}::${id}`;
+        const prev = this.trajStates.get(stateKey);
         if (!prev) {
-          this.trajStates.set(id, {
+          this.trajStates.set(stateKey, {
             status,
             runningSince: status === 'CASCADE_RUN_STATUS_RUNNING' ? now : 0,
             title,
           });
           continue;
         }
-        if (this.pollInitialized) {
+        if (targetInitialized) {
           if (status === 'CASCADE_RUN_STATUS_WAITING_FOR_USER' && prev.status !== 'CASCADE_RUN_STATUS_WAITING_FOR_USER') {
-            void this.emitToTriggers('waiting_for_user', { id, conversationId: id, title: title || prev.title });
+            await this.dispatchEvent(
+              target,
+              'waiting_for_user',
+              { id, conversationId: id, title: title || prev.title },
+              { trajInfo: info },
+            );
           } else if (prev.status === 'CASCADE_RUN_STATUS_RUNNING' && status === 'CASCADE_RUN_STATUS_IDLE') {
             const elapsedSec = prev.runningSince ? Math.round((now - prev.runningSince) / 1000) : undefined;
-            void this.emitToTriggers('task_done', { id, conversationId: id, title: title || prev.title, elapsedSec });
+            await this.dispatchEvent(
+              target,
+              'task_done',
+              { id, conversationId: id, title: title || prev.title, elapsedSec },
+              { trajInfo: info },
+            );
           }
         }
-        this.trajStates.set(id, {
+        this.trajStates.set(stateKey, {
           status,
           runningSince:
             status === 'CASCADE_RUN_STATUS_RUNNING'
@@ -1733,16 +2211,19 @@ export class AgyRemoteEventBridge {
           title: title || prev.title,
         });
       }
-      this.pollInitialized = true;
-    } catch {
-      // transient offline
-    } finally {
-      this.pollBusy = false;
+      this.initializedTargets.add(target.key);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (target.kind === 'tunnel' && !target.session.info.hubOnline && /offline|503/i.test(msg)) {
+        return;
+      }
+      this.warnThrottled(`poll:${target.key}`, `pollTrajectories failed (${target.key})`, err);
     }
   }
 
   private scheduleReconnect(): void {
     if (this.stopped) return;
+    if (this.retryTimer) return;
     const delay = this.backoffMs;
     this.backoffMs = Math.min(30_000, Math.round(this.backoffMs * 1.6));
     this.retryTimer = setTimeout(() => {
@@ -1752,6 +2233,95 @@ export class AgyRemoteEventBridge {
     this.retryTimer.unref?.();
   }
 
+  private createSseChunkHandler(target: AgyBridgeTarget): (chunk: string | Buffer) => void {
+    let buf = '';
+    let eventName = '';
+    return (chunk: string | Buffer) => {
+      buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      let idx: number;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (!line) {
+          eventName = '';
+          continue;
+        }
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:') && (eventName === 'task_done' || eventName === 'waiting_for_user')) {
+          try {
+            const parsed = JSON.parse(line.slice(5).trim()) as Record<string, unknown>;
+            void this.dispatchEvent(target, eventName, parsed, { broadcast: true });
+          } catch (err) {
+            console.warn(
+              `[agy-remote] malformed SSE JSON (${target.key}, event=${eventName}):`,
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
+      }
+    };
+  }
+
+  private syncTunnelSseConnections(targets: AgyBridgeTarget[]): void {
+    const activeTunnelKeys = new Set<string>();
+    for (const t of targets) {
+      if (t.kind === 'tunnel') {
+        activeTunnelKeys.add(t.key);
+        this.ensureTunnelSse(t);
+      }
+    }
+    for (const [key, ctrl] of [...this.tunnelSseControllers.entries()]) {
+      if (!activeTunnelKeys.has(key)) {
+        this.tunnelSseControllers.delete(key);
+        ctrl.abort();
+      }
+    }
+  }
+
+  private ensureTunnelSse(target: Extract<AgyBridgeTarget, { kind: 'tunnel' }>): void {
+    if (this.stopped || !this.runtime) return;
+    if (this.tunnelSseControllers.has(target.key)) return;
+    if (target.session.ws.readyState !== target.session.ws.OPEN) return;
+
+    const ctrl = new AbortController();
+    this.tunnelSseControllers.set(target.key, ctrl);
+    const onChunkText = this.createSseChunkHandler(target);
+    let streamStatus = 200;
+
+    void this.runtime.tunnelHub
+      .proxyHttp(target.session, {
+        method: 'GET',
+        path: '/__agy_events',
+        headers: { accept: 'text/event-stream' },
+        signal: ctrl.signal,
+        onResponse: (status) => {
+          streamStatus = status;
+        },
+        onChunk: (chunk) => {
+          if (streamStatus === 200) onChunkText(chunk);
+        },
+      })
+      .then(() => {
+        if (streamStatus !== 200 && !ctrl.signal.aborted) {
+          this.warnThrottled(
+            `sse:${target.key}`,
+            `tunnel SSE /__agy_events returned HTTP ${streamStatus} (${target.key})`,
+          );
+        }
+      })
+      .catch((err) => {
+        if (!ctrl.signal.aborted && !this.stopped) {
+          this.warnThrottled(`sse:${target.key}`, `tunnel SSE /__agy_events error (${target.key})`, err);
+        }
+      })
+      .finally(() => {
+        if (this.tunnelSseControllers.get(target.key) === ctrl) {
+          this.tunnelSseControllers.delete(target.key);
+        }
+      });
+  }
+
   private async connect(): Promise<void> {
     if (this.stopped) return;
     const plugin = this.engine.getInstalled(AGY_REMOTE_PLUGIN_ID);
@@ -1759,14 +2329,20 @@ export class AgyRemoteEventBridge {
       this.scheduleReconnect();
       return;
     }
-    const target = await resolveAgyTarget(plugin.config, this.runtime);
-    if (!target || target.kind !== 'http' || this.stopped) {
+    const targets = await this.resolveBridgeTargets(plugin.config);
+    if (this.stopped) return;
+
+    this.syncTunnelSseConnections(targets);
+
+    const httpTarget = targets.find((t): t is Extract<AgyBridgeTarget, { kind: 'http' }> => t.kind === 'http');
+    if (!httpTarget) {
       this.scheduleReconnect();
       return;
     }
-    const upstreamUrl = target.url;
-    const u = new URL('/__agy_events', upstreamUrl);
+
+    const u = new URL('/__agy_events', httpTarget.url);
     const mod = u.protocol === 'https:' ? https : http;
+    const onChunkText = this.createSseChunkHandler(httpTarget);
     const req = mod.request(
       {
         hostname: u.hostname,
@@ -1777,49 +2353,31 @@ export class AgyRemoteEventBridge {
       },
       (res) => {
         if (res.statusCode !== 200) {
+          this.warnThrottled(`sse:${httpTarget.key}`, `SSE /__agy_events returned HTTP ${res.statusCode ?? 0}`);
           res.resume();
           this.scheduleReconnect();
           return;
         }
         this.backoffMs = 3_000;
-        let buf = '';
-        let eventName = '';
         res.setEncoding('utf8');
-        res.on('data', (chunk: string) => {
-          buf += chunk;
-          let idx: number;
-          while ((idx = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, idx).replace(/\r$/, '');
-            buf = buf.slice(idx + 1);
-            if (!line) {
-              eventName = '';
-              continue;
-            }
-            if (line.startsWith('event:')) {
-              eventName = line.slice(6).trim();
-            } else if (line.startsWith('data:') && (eventName === 'task_done' || eventName === 'waiting_for_user')) {
-              try {
-                const parsed = JSON.parse(line.slice(5).trim()) as Record<string, unknown>;
-                if (eventName === 'task_done') {
-                  this.broadcastTaskDone(parsed as { id?: string; title?: string; elapsedSec?: number });
-                }
-                void this.emitToTriggers(eventName, parsed);
-              } catch {
-                // ignore malformed SSE JSON
-              }
-            }
-          }
-        });
+        res.on('data', (chunk: string) => onChunkText(chunk));
         res.on('end', () => this.scheduleReconnect());
         res.on('close', () => this.scheduleReconnect());
       },
     );
-    req.on('error', () => this.scheduleReconnect());
+    req.on('error', (err) => {
+      this.warnThrottled(`sse:${httpTarget.key}`, `SSE /__agy_events request error (${httpTarget.key})`, err);
+      this.scheduleReconnect();
+    });
     req.end();
     this.req = req;
   }
 
-  private broadcastTaskDone(info: { id?: string; title?: string; elapsedSec?: number }, machineId?: string): void {
+  private broadcastTaskDone(
+    info: { id?: string; title?: string; elapsedSec?: number },
+    machineId?: string,
+    ownerUserId?: string,
+  ): void {
     const title = '反重力 · 任务完成';
     const body = info.title ? `${info.title}${info.elapsedSec ? ` (${info.elapsedSec}s)` : ''}` : 'Antigravity 对话任务已完成';
     const qs = new URLSearchParams();
@@ -1827,7 +2385,10 @@ export class AgyRemoteEventBridge {
     if (machineId) qs.set('machine', machineId);
     const deepLink = `rokbot://plugins/agy-remote${qs.toString() ? `?${qs.toString()}` : ''}`;
     const now = Date.now();
-    const users = this.db.db.prepare('SELECT id FROM users').all() as Array<{ id: string }>;
+    // Scope notifications strictly to tunnel owner, or admins only for host-local targets
+    const users = ownerUserId
+      ? ([{ id: ownerUserId }] as Array<{ id: string }>)
+      : (this.db.db.prepare("SELECT id FROM users WHERE role = 'admin'").all() as Array<{ id: string }>);
     for (const u of users) {
       const id = `agy-done-${crypto.randomUUID()}`;
       try {

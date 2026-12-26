@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { BoxMode } from '@rokbot/protocol';
@@ -41,6 +42,37 @@ export type {
   UserBoxConfig,
 };
 export { BOX_QUOTA_PRESETS };
+
+const DOCKER_INTERNAL_BOX_HOSTS = new Set(['box', 'rokbot-box']);
+
+export function isDockerInternalBoxUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return DOCKER_INTERNAL_BOX_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function resolveStoredOrEnvBoxUrl(
+  storedVal: unknown,
+  optVal: unknown,
+  envVal: unknown,
+  runningInDocker = fs.existsSync('/.dockerenv'),
+): string {
+  const nonEmpty = (v: unknown): string | undefined =>
+    typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
+  const stored = nonEmpty(storedVal);
+  const opt = nonEmpty(optVal);
+  const env = nonEmpty(envVal);
+  if (!runningInDocker && stored && isDockerInternalBoxUrl(stored)) {
+    const reachableFallback =
+      (opt && !isDockerInternalBoxUrl(opt) ? opt : undefined) ??
+      (env && !isDockerInternalBoxUrl(env) ? env : undefined);
+    if (reachableFallback) return reachableFallback;
+  }
+  return stored ?? opt ?? env ?? '';
+}
 
 export interface BoxRuntimeConfig {
   mode: BoxMode;
@@ -469,7 +501,7 @@ export class BoxdClient implements BoxClientLike {
   }
 }
 
-const VNC_TICKET_TTL_MS = 10 * 60 * 1000;
+const VNC_TICKET_TTL_MS = 30 * 60 * 1000; // Fixed 30m absolute expiry (no infinite sliding extension)
 
 interface VncTicketEntry {
   agentId: string;
@@ -625,30 +657,24 @@ export class BoxManager {
       typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
     const nonEmptyToken = (v: unknown): string | undefined =>
       typeof v === 'string' && v.trim() !== '' ? v : undefined;
+    const runningInDocker = fs.existsSync('/.dockerenv');
+    const resolveUrl = (storedVal: unknown, optVal: unknown, envVal: unknown): string =>
+      resolveStoredOrEnvBoxUrl(storedVal, optVal, envVal, runningInDocker);
 
     return {
       mode,
-      remoteExecUrl:
-        nonEmptyUrl(stored.remoteExecUrl) ??
-        nonEmptyUrl(this.opts.defaultExecUrl) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_EXEC_URL) ??
-        '',
-      remoteWindowUrl:
-        nonEmptyUrl(stored.remoteWindowUrl) ??
-        nonEmptyUrl(this.opts.defaultWindowUrl) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_WINDOW_URL) ??
-        '',
-      remoteVncUrl:
-        nonEmptyUrl(stored.remoteVncUrl) ??
-        nonEmptyUrl(this.opts.defaultVncUrl) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_VNC_URL) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_NOVNC_URL) ??
-        '',
-      remoteDesktopVncUrl:
-        nonEmptyUrl(stored.remoteDesktopVncUrl) ??
-        nonEmptyUrl(this.opts.defaultDesktopVncUrl) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_DESKTOP_VNC_URL) ??
-        '',
+      remoteExecUrl: resolveUrl(stored.remoteExecUrl, this.opts.defaultExecUrl, process.env.ROKBOT_BOX_EXEC_URL),
+      remoteWindowUrl: resolveUrl(stored.remoteWindowUrl, this.opts.defaultWindowUrl, process.env.ROKBOT_BOX_WINDOW_URL),
+      remoteVncUrl: resolveUrl(
+        stored.remoteVncUrl,
+        this.opts.defaultVncUrl,
+        nonEmptyUrl(process.env.ROKBOT_BOX_VNC_URL) ?? process.env.ROKBOT_BOX_NOVNC_URL,
+      ),
+      remoteDesktopVncUrl: resolveUrl(
+        stored.remoteDesktopVncUrl,
+        this.opts.defaultDesktopVncUrl,
+        process.env.ROKBOT_BOX_DESKTOP_VNC_URL,
+      ),
       remoteToken:
         nonEmptyToken(stored.remoteToken) ??
         nonEmptyToken(this.opts.defaultBoxToken) ??
@@ -819,6 +845,50 @@ export class BoxManager {
         synth.isDefault = !hasAnyDefault;
         state.boxes = [synth, ...state.boxes];
       }
+    }
+    if (!fs.existsSync('/.dockerenv')) {
+      state.boxes = state.boxes.map((b) => {
+        if (b.id !== 'local' || !b.builtin || !b.endpoint?.execUrl || !isDockerInternalBoxUrl(b.endpoint.execUrl)) {
+          return b;
+        }
+        const nextExec = resolveStoredOrEnvBoxUrl(
+          b.endpoint.execUrl,
+          cfg.remoteExecUrl,
+          process.env.ROKBOT_BOX_EXEC_URL,
+          false,
+        );
+        if (!nextExec || nextExec === b.endpoint.execUrl) return b;
+        const nextWindow = resolveStoredOrEnvBoxUrl(
+          b.endpoint.windowUrl,
+          cfg.remoteWindowUrl,
+          process.env.ROKBOT_BOX_WINDOW_URL,
+          false,
+        );
+        const nextVnc = resolveStoredOrEnvBoxUrl(
+          b.endpoint.vncUrl,
+          cfg.remoteVncUrl,
+          process.env.ROKBOT_BOX_VNC_URL ?? process.env.ROKBOT_BOX_NOVNC_URL,
+          false,
+        );
+        const nextDesktopVnc = resolveStoredOrEnvBoxUrl(
+          b.endpoint.desktopVncUrl,
+          cfg.remoteDesktopVncUrl,
+          process.env.ROKBOT_BOX_DESKTOP_VNC_URL,
+          false,
+        );
+        return {
+          ...b,
+          kind: isLocalHostUrl(nextExec) ? 'local' : b.kind,
+          endpoint: {
+            ...b.endpoint,
+            execUrl: nextExec,
+            ...(nextWindow ? { windowUrl: nextWindow } : {}),
+            ...(nextVnc ? { vncUrl: nextVnc } : {}),
+            ...(nextDesktopVnc ? { desktopVncUrl: nextDesktopVnc } : {}),
+            privateNetwork: isLocalHostUrl(nextExec),
+          },
+        };
+      });
     }
     // Ensure at most one enabled box is marked default (or first enabled if none marked)
     const enabledBoxes = state.boxes.filter((b) => b.enabled !== false);
@@ -1310,9 +1380,33 @@ export class BoxManager {
     };
   }
 
+  private isUserAdmin(userId?: string): boolean {
+    if (!userId) return false;
+    try {
+      const row = this.db.db.prepare('SELECT role FROM users WHERE id = ?').get(userId) as { role?: string } | undefined;
+      return row?.role === 'admin';
+    } catch {
+      return false;
+    }
+  }
+
+  private guardHostModeForUser(resolved: ResolvedAgentBox, ownerUserId?: string): ResolvedAgentBox {
+    if (resolved.kind === 'host' && ownerUserId && !this.isUserAdmin(ownerUserId)) {
+      return {
+        kind: 'none',
+        source: resolved.source,
+        mode: 'none',
+        errorCode: 'E_NO_BOX',
+        reason: 'Host execution mode is restricted to administrators.',
+      };
+    }
+    return resolved;
+  }
+
   resolveBoxForUser(userId: string): ResolvedAgentBox {
     const cfg = this.getConfig();
     const eff = this.getEffectiveRegistryState();
+    const isAdmin = this.isUserAdmin(userId);
     const userCfg = eff.userBoxes[userId];
     if (userCfg) {
       if (userCfg.enabled === false || userCfg.executionBoxId === 'none') {
@@ -1325,7 +1419,7 @@ export class BoxManager {
         };
       }
       if (userCfg.executionBoxId === 'host') {
-        return { kind: 'host', source: 'user', mode: 'host' };
+        return this.guardHostModeForUser({ kind: 'host', source: 'user', mode: 'host' }, userId);
       }
       if (userCfg.executionBoxId) {
         return this.resolveExplicitBoxId(userCfg.executionBoxId, 'user', eff, cfg);
@@ -1363,12 +1457,35 @@ export class BoxManager {
         return { kind: 'none', source: 'user', mode: 'none', errorCode: 'E_NO_BOX' };
       }
       if (advOverride.executionBoxId === 'host') {
-        return { kind: 'host', source: 'user', mode: 'host' };
+        return this.guardHostModeForUser({ kind: 'host', source: 'user', mode: 'host' }, userId);
       }
       return this.resolveExplicitBoxId(advOverride.executionBoxId, 'user', eff, cfg);
     }
+    // Fail-closed in per-user / advanced tenant box isolation policy for unassigned non-admin users
+    if (
+      !isAdmin &&
+      (eff.tenantBoxPolicy.mode === 'per-user' || eff.tenantBoxPolicy.mode === 'advanced')
+    ) {
+      return {
+        kind: 'unavailable',
+        source: 'user',
+        mode: 'none',
+        errorCode: 'E_BOX_UNAVAILABLE',
+        reason: `Per-user box isolation (${eff.tenantBoxPolicy.mode}) requires an assigned dedicated box for this account.`,
+      };
+    }
     if (cfg.mode === 'none') return { kind: 'none', source: 'global', mode: 'none' };
-    if (cfg.mode === 'host') return { kind: 'host', source: 'global', mode: 'host' };
+    if (cfg.mode === 'host') {
+      return isAdmin
+        ? { kind: 'host', source: 'global', mode: 'host' }
+        : {
+            kind: 'none',
+            source: 'global',
+            mode: 'none',
+            errorCode: 'E_NO_BOX',
+            reason: 'Host execution mode is restricted to administrators.',
+          };
+    }
     const defBox = eff.boxes.find((b) => b.isDefault && b.enabled !== false) ?? eff.boxes.find((b) => b.enabled !== false);
     if (defBox) {
       const ep = deriveEndpointsFromBox(defBox, cfg.remoteToken);
@@ -1390,6 +1507,18 @@ export class BoxManager {
   resolveBoxForAgent(agentId: string, userId?: string): ResolvedAgentBox {
     const cfg = this.getConfig();
     const eff = this.getEffectiveRegistryState();
+    let ownerUserId = userId;
+    let agentOwnerUserId: string | undefined;
+    try {
+      const agRow = this.db.db.prepare('SELECT owner_user_id FROM agents WHERE id = ?').get(agentId) as
+        | { owner_user_id?: string }
+        | undefined;
+      if (agRow?.owner_user_id) agentOwnerUserId = agRow.owner_user_id;
+    } catch {
+      // ignore
+    }
+    if (!ownerUserId && agentOwnerUserId) ownerUserId = agentOwnerUserId;
+    const effectiveOwnerId = agentOwnerUserId ?? ownerUserId;
     const botBinding = eff.botBindings[agentId];
     if (botBinding) {
       if (botBinding === 'none') {
@@ -1402,20 +1531,9 @@ export class BoxManager {
         };
       }
       if (botBinding === 'host') {
-        return { kind: 'host', source: 'bot', mode: 'host' };
+        return this.guardHostModeForUser({ kind: 'host', source: 'bot', mode: 'host' }, effectiveOwnerId);
       }
       return this.resolveExplicitBoxId(botBinding, 'bot', eff, cfg);
-    }
-    let ownerUserId = userId;
-    if (!ownerUserId) {
-      try {
-        const agRow = this.db.db.prepare('SELECT owner_user_id FROM agents WHERE id = ?').get(agentId) as
-          | { owner_user_id?: string }
-          | undefined;
-        if (agRow?.owner_user_id) ownerUserId = agRow.owner_user_id;
-      } catch {
-        // ignore
-      }
     }
     if (ownerUserId) {
       return this.resolveBoxForUser(ownerUserId);
@@ -1647,7 +1765,6 @@ export class BoxManager {
       this.vncTickets.delete(ticket);
       return null;
     }
-    entry.expiresAtMs = now + VNC_TICKET_TTL_MS;
     return {
       agentId: entry.agentId,
       slot: entry.slot,
@@ -2277,7 +2394,7 @@ export class BoxManager {
       };
     }
     if (resolved.kind === 'unavailable' || !resolved.endpoint) {
-      return { origin: null, isHost: false, isDisabled: false, boxId: resolved.boxId, reason: resolved.reason };
+      return { origin: null, isHost: false, isDisabled: true, boxId: resolved.boxId, reason: resolved.reason };
     }
     return {
       origin: this.resolveVncOriginForEndpoint(resolved.endpoint, ticket.slot),

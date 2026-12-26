@@ -15,7 +15,13 @@ import { createOsInputDriver, type OsExecRunner } from './cua-os-drivers.js';
 import type { CredentialStore } from './credential-store.js';
 import type { HostBridge } from './host-bridge.js';
 import { executeLocalCommand } from './local-exec.js';
-import { MUTATING_CUA_ACTIONS, type LocalPermissionStore } from './local-permissions.js';
+import {
+  isHostApprovalToken,
+  LocalToolDeniedError,
+  MUTATING_CUA_ACTIONS,
+  rememberConsumedApproval,
+  type LocalPermissionStore,
+} from './local-permissions.js';
 import { computeLegacyMachineId, LegacyHostComputerBridge } from './legacy-host-computer.js';
 import type { PluginHost } from './plugin-sdk.js';
 
@@ -24,6 +30,7 @@ const execFileAsync = promisify(execFile);
 export const CUA_PLUGIN_ID = 'cua-driver' as const;
 export const CUA_CAPABILITIES = [
   'cua',
+  'cua-v2',
   'screen',
   'input',
   'accessibility',
@@ -38,6 +45,10 @@ export const CUA_TOOL_NAMES = [
   'cua_focus_window',
   'cua_launch_app',
   'cua_screenshot',
+  'cua_observe',
+  'cua_zoom',
+  'cua_act',
+  'cua_ax_press',
   'cua_permissions',
   'cua_ui_tree',
   'cua_mouse_move',
@@ -49,8 +60,51 @@ export const CUA_TOOL_NAMES = [
   'cua_clipboard_read',
   'cua_clipboard_write',
   'cua_wait',
+  'cua_batch',
   'local_exec',
 ] as const;
+
+const CUA_BATCH_ALLOWED_TOOLS = new Set([
+  'cua_click',
+  'cua_double_click',
+  'cua_right_click',
+  'cua_mouse_move',
+  'cua_drag',
+  'cua_scroll',
+  'cua_type_text',
+  'cua_hotkey',
+  'cua_wait',
+  'cua_focus_window',
+  'cua_launch_app',
+  'cua_ax_press',
+]);
+
+export function computeScreenByteDiffRatio(
+  prevBase64: string,
+  nextBase64: string,
+  byteThreshold = 8,
+  samples = 1024,
+): number {
+  if (!prevBase64 && !nextBase64) return 0;
+  if (!prevBase64 || !nextBase64) return 1;
+  if (prevBase64 === nextBase64) return 0;
+  const prev = Buffer.from(prevBase64, 'base64');
+  const next = Buffer.from(nextBase64, 'base64');
+  if (prev.length === 0 && next.length === 0) return 0;
+  if (prev.length === 0 || next.length === 0) return 1;
+  const sizeDiff = Math.abs(prev.length - next.length) / Math.max(prev.length, next.length);
+  if (sizeDiff > 0.015) return Math.min(1, sizeDiff + 0.05);
+  const count = Math.max(16, Math.min(samples, prev.length, next.length));
+  const stepP = prev.length / count;
+  const stepN = next.length / count;
+  let changed = 0;
+  for (let i = 0; i < count; i++) {
+    const a = prev[Math.min(prev.length - 1, Math.floor(i * stepP))] ?? 0;
+    const b = next[Math.min(next.length - 1, Math.floor(i * stepN))] ?? 0;
+    if (Math.abs(a - b) > byteThreshold) changed += 1;
+  }
+  return changed / count;
+}
 
 export interface CuaWindowDescriptor {
   id: string;
@@ -90,6 +144,7 @@ export interface CuaTypeTextResult {
 
 export interface CuaPlatformAdapter {
   platform: DesktopPlatform;
+  engine?: string;
   getDisplays(): Promise<CuaDisplayDescriptor[]> | CuaDisplayDescriptor[];
   getPermissions(): Promise<CuaPermissionsDescriptor> | CuaPermissionsDescriptor;
   openPermissionSettings(kind: 'screenRecording' | 'accessibility'): Promise<boolean>;
@@ -97,7 +152,23 @@ export interface CuaPlatformAdapter {
     display?: CuaDisplayDescriptor;
     format: 'png' | 'jpeg';
     quality: number;
-  }): Promise<{ base64: string; width: number; height: number; mimeType: 'image/png' | 'image/jpeg' }>;
+    crop?: { x: number; y: number; width: number; height: number };
+    targetWidth?: number;
+  }): Promise<{ base64: string; width: number; height: number; mimeType: 'image/png' | 'image/jpeg'; cropBounds?: { x: number; y: number; width: number; height: number } }>;
+  axPress?(opts: {
+    pid?: number;
+    role?: string;
+    title?: string;
+    x?: number;
+    y?: number;
+  }): Promise<{ ok: boolean; pressed?: boolean; fallbackRequired?: boolean; detail?: string; role?: string; title?: string }>;
+  cropAndScale?(
+    base64: string,
+    mimeType: 'image/png' | 'image/jpeg',
+    crop: { x: number; y: number; width: number; height: number },
+    logicalSize: { width: number; height: number },
+    opts?: { targetWidth?: number; format?: 'png' | 'jpeg'; quality?: number },
+  ): Promise<{ base64: string; width: number; height: number; mimeType: 'image/png' | 'image/jpeg'; cropApplied: boolean }>;
   getActiveWindow(): Promise<CuaWindowDescriptor | null>;
   listWindows(): Promise<CuaWindowDescriptor[]>;
   focusWindow(target: { windowId?: string; appName?: string; title?: string }): Promise<boolean>;
@@ -357,6 +428,22 @@ function normalizeActionName(raw: string): string {
   const map: Record<string, string> = {
     displays: 'cua_displays',
     cua_displays: 'cua_displays',
+    computer_displays: 'cua_displays',
+    observe: 'cua_observe',
+    cua_observe: 'cua_observe',
+    computer_observe: 'cua_observe',
+    zoom: 'cua_zoom',
+    cua_zoom: 'cua_zoom',
+    computer_zoom: 'cua_zoom',
+    act: 'cua_act',
+    cua_act: 'cua_act',
+    computer_act: 'cua_act',
+    ax_press: 'cua_ax_press',
+    cua_ax_press: 'cua_ax_press',
+    emergency_stop: 'cua_emergency_stop',
+    cua_emergency_stop: 'cua_emergency_stop',
+    reset_emergency_stop: 'cua_reset_emergency_stop',
+    cua_reset_emergency_stop: 'cua_reset_emergency_stop',
     active_window: 'cua_active_window',
     cua_active_window: 'cua_active_window',
     list_windows: 'cua_list_windows',
@@ -369,6 +456,7 @@ function normalizeActionName(raw: string): string {
     cua_screenshot: 'cua_screenshot',
     permissions: 'cua_permissions',
     cua_permissions: 'cua_permissions',
+    computer_permissions: 'cua_permissions',
     ui_tree: 'cua_ui_tree',
     cua_ui_tree: 'cua_ui_tree',
     move: 'cua_mouse_move',
@@ -376,6 +464,8 @@ function normalizeActionName(raw: string): string {
     cua_mouse_move: 'cua_mouse_move',
     click: 'cua_click',
     cua_click: 'cua_click',
+    double_click: 'cua_double_click',
+    right_click: 'cua_right_click',
     drag: 'cua_drag',
     cua_drag: 'cua_drag',
     scroll: 'cua_scroll',
@@ -395,6 +485,9 @@ function normalizeActionName(raw: string): string {
     exec: 'cua_local_exec',
     wait: 'cua_wait',
     cua_wait: 'cua_wait',
+    batch: 'cua_batch',
+    cua_batch: 'cua_batch',
+    computer_batch: 'cua_batch',
     computer_screenshot: 'cua_screenshot',
     computer_click: 'cua_click',
     computer_move: 'cua_mouse_move',
@@ -424,8 +517,10 @@ export class CuaDriver {
   private emergencyStopped = false;
   private runningCount = 0;
   private updatedAtMs = Date.now();
+  private activeTask: CuaDriverSnapshot['activeTask'];
   private readonly logs: CuaActionLogEntry[] = [];
   private activeAbortControllers = new Set<AbortController>();
+  private readonly consumedHostApprovals = new Set<string>();
 
   constructor(options: CuaDriverOptions = {}) {
     this.platform =
@@ -467,6 +562,7 @@ export class CuaDriver {
 
   async emergencyStop(reason = 'user-requested'): Promise<CuaDriverSnapshot> {
     this.emergencyStopped = true;
+    this.activeTask = undefined;
     this.abortInFlight();
     this.appendLog({
       id: `cua-${Date.now()}-stop`,
@@ -527,12 +623,30 @@ export class CuaDriver {
       platform: this.platform,
       machineId: this.machineId,
       version: this.version,
+      mode: 'native',
+      engine:
+        this.adapter.engine ??
+        (this.platform === 'darwin'
+          ? 'electron-cgevent'
+          : this.platform === 'win32'
+            ? 'win32-sendinput'
+            : 'x11-xdotool'),
       capabilities: [...CUA_CAPABILITIES],
       permissions,
       displays,
       actionLogCount: this.logs.length,
       updatedAtMs: this.updatedAtMs,
+      ...(this.activeTask ? { activeTask: { ...this.activeTask } } : {}),
     };
+  }
+
+  private emitActiveTask(next: CuaDriverSnapshot['activeTask']): void {
+    this.activeTask = next;
+    this.updatedAtMs = Date.now();
+    if (!this.onStatusChange) return;
+    void this.getStatus()
+      .then((snap) => this.onStatusChange?.(snap))
+      .catch(() => undefined);
   }
 
   listPluginDescriptor() {
@@ -557,10 +671,21 @@ export class CuaDriver {
   async executeCommand(
     toolOrAction: string,
     rawArgs: Record<string, unknown> = {},
-    execOpts?: { skipPermissionCheck?: boolean },
+    execOpts?: { skipPermissionCheck?: boolean; allowHostApprovalToken?: boolean },
   ): Promise<Record<string, unknown>> {
     const action = normalizeActionName(toolOrAction);
     const startedAt = Date.now();
+
+    // Control commands always bypass emergencyStopped/enabled locks.
+    if (action === 'cua_emergency_stop') {
+      const reason = typeof rawArgs.reason === 'string' && rawArgs.reason.trim() ? rawArgs.reason.trim() : 'remote-stop';
+      await this.emergencyStop(reason);
+      return { ok: true, action, emergencyStopped: true, durationMs: Date.now() - startedAt };
+    }
+    if (action === 'cua_reset_emergency_stop') {
+      await this.resetEmergencyStop();
+      return { ok: true, action, emergencyStopped: false, durationMs: Date.now() - startedAt };
+    }
 
     // Read-only status/permission queries are allowed even when emergencyStopped is true.
     const isReadOnlyMeta = action === 'cua_permissions' || action === 'cua_displays';
@@ -572,27 +697,58 @@ export class CuaDriver {
     }
 
     if (this.permissionStore && !execOpts?.skipPermissionCheck) {
-      const appName = typeof rawArgs.appName === 'string' ? rawArgs.appName.trim() : undefined;
-      const target =
-        appName ||
-        (typeof rawArgs.path === 'string' ? rawArgs.path.trim() : undefined) ||
-        (typeof rawArgs.title === 'string' ? rawArgs.title.trim() : undefined) ||
-        (action === 'cua_local_exec' && typeof rawArgs.command === 'string'
-          ? rawArgs.command.trim().slice(0, 200)
-          : undefined);
-      await this.permissionStore.checkAndConsume({
-        tool: action,
-        target,
-        appName,
-        approvalId: typeof rawArgs.approvalId === 'string' ? rawArgs.approvalId : undefined,
-        isReadOnlyMeta,
-        isMutating: MUTATING_CUA_ACTIONS.has(action),
-      });
+      const isMutating = MUTATING_CUA_ACTIONS.has(action);
+      const approvalId = typeof rawArgs.approvalId === 'string' ? rawArgs.approvalId : undefined;
+      const mode = await this.permissionStore.getPermission();
+      if (
+        execOpts?.allowHostApprovalToken &&
+        mode === 'ask' &&
+        isMutating &&
+        !isReadOnlyMeta &&
+        isHostApprovalToken(approvalId)
+      ) {
+        if (!rememberConsumedApproval(this.consumedHostApprovals, approvalId)) {
+          throw new LocalToolDeniedError(
+            'LOCAL_TOOL_DENIED',
+            'Approval token already used.',
+            action,
+            'ask',
+          );
+        }
+      } else {
+        const appName = typeof rawArgs.appName === 'string' ? rawArgs.appName.trim() : undefined;
+        const target =
+          appName ||
+          (typeof rawArgs.path === 'string' ? rawArgs.path.trim() : undefined) ||
+          (typeof rawArgs.title === 'string' ? rawArgs.title.trim() : undefined) ||
+          (action === 'cua_local_exec' && typeof rawArgs.command === 'string'
+            ? rawArgs.command.trim().slice(0, 200)
+            : undefined);
+        await this.permissionStore.checkAndConsume({
+          tool: action,
+          target,
+          appName,
+          approvalId,
+          isReadOnlyMeta,
+          isMutating,
+        });
+      }
     }
 
     const controller = new AbortController();
     this.activeAbortControllers.add(controller);
     this.runningCount += 1;
+    const isMetaRead = action === 'cua_displays' || action === 'cua_permissions';
+    if (!isMetaRead) {
+      this.emitActiveTask({
+        action,
+        summary:
+          typeof rawArgs.stepSummary === 'string' && rawArgs.stepSummary.trim()
+            ? rawArgs.stepSummary.trim().slice(0, 120)
+            : summarizeAction(action, rawArgs),
+        startedAtMs: startedAt,
+      });
+    }
 
     try {
       const result = await this.dispatchAction(action, rawArgs, controller.signal);
@@ -624,6 +780,9 @@ export class CuaDriver {
     } finally {
       this.runningCount = Math.max(0, this.runningCount - 1);
       this.activeAbortControllers.delete(controller);
+      if (this.runningCount === 0 && !isMetaRead) {
+        this.emitActiveTask(undefined);
+      }
     }
   }
 
@@ -641,24 +800,46 @@ export class CuaDriver {
     }
   }
 
-  private async assertValidCoordinates(x: unknown, y: unknown): Promise<{ x: number; y: number }> {
-    const nx = Number(x);
-    const ny = Number(y);
-    if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+  private async resolveCoordinates(
+    x: unknown,
+    y: unknown,
+    coordinateSpace?: unknown,
+    displayId?: string,
+  ): Promise<{ x: number; y: number }> {
+    const rawX = Number(x);
+    const rawY = Number(y);
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
       throw new Error(`Invalid pointer coordinates: (${String(x)}, ${String(y)})`);
     }
     const displays = await this.getDisplays();
+    if (coordinateSpace === 'normalized') {
+      const disp =
+        (displayId ? displays.find((d) => d.id === displayId) : undefined) ??
+        displays.find((d) => d.isPrimary) ??
+        displays[0] ??
+        DEFAULT_DISPLAY;
+      const cx = Math.max(0, Math.min(999, rawX));
+      const cy = Math.max(0, Math.min(999, rawY));
+      return {
+        x: Math.round(disp.x + (cx / 999) * Math.max(1, disp.width - 1)),
+        y: Math.round(disp.y + (cy / 999) * Math.max(1, disp.height - 1)),
+      };
+    }
     const insideAny = displays.some(
       (d) =>
-        nx >= d.x - 16 &&
-        ny >= d.y - 16 &&
-        nx <= d.x + d.width + 16 &&
-        ny <= d.y + d.height + 16,
+        rawX >= d.x - 16 &&
+        rawY >= d.y - 16 &&
+        rawX <= d.x + d.width + 16 &&
+        rawY <= d.y + d.height + 16,
     );
     if (!insideAny) {
-      throw new Error(`Pointer coordinates (${nx}, ${ny}) fall outside available display bounds`);
+      throw new Error(`Pointer coordinates (${rawX}, ${rawY}) fall outside available display bounds`);
     }
-    return { x: Math.round(nx), y: Math.round(ny) };
+    return { x: Math.round(rawX), y: Math.round(rawY) };
+  }
+
+  private async assertValidCoordinates(x: unknown, y: unknown): Promise<{ x: number; y: number }> {
+    return await this.resolveCoordinates(x, y);
   }
 
   private async dispatchAction(
@@ -674,6 +855,297 @@ export class CuaDriver {
       case 'cua_displays': {
         const displays = await this.getDisplays();
         return { displays };
+      }
+
+      case 'cua_observe': {
+        const displays = await this.getDisplays();
+        const displayId = typeof args.displayId === 'string' ? args.displayId : undefined;
+        const display =
+          (displayId ? displays.find((d) => d.id === displayId) : undefined) ??
+          displays.find((d) => d.isPrimary) ??
+          displays[0] ??
+          DEFAULT_DISPLAY;
+        const format = args.format === 'jpeg' ? 'jpeg' : 'png';
+        const quality = Math.min(100, Math.max(10, Math.round(Number(args.quality ?? 85))));
+        const shot = await this.adapter.captureScreen({ display, format, quality });
+        const activeWindow = await this.adapter.getActiveWindow().catch(() => null);
+        let uiTree: unknown;
+        if (args.includeUiTree === true) {
+          const maxDepth = Math.min(8, Math.max(1, Math.round(Number(args.maxDepth ?? 4))));
+          const maxNodes = Math.min(500, Math.max(10, Math.round(Number(args.maxNodes ?? 120))));
+          uiTree = await this.adapter.getUiTree({ maxDepth, maxNodes }).catch(() => ({ appName: '', windowTitle: '', nodes: [] }));
+        }
+        return {
+          screenshotBase64: shot.base64,
+          dataUrl: `data:${shot.mimeType};base64,${shot.base64}`,
+          mimeType: shot.mimeType,
+          width: shot.width,
+          height: shot.height,
+          logicalWidth: display.width,
+          logicalHeight: display.height,
+          scaleFactor: display.scaleFactor,
+          displayId: display.id,
+          displays,
+          activeWindow,
+          coordinateSpaces: ['logical', 'normalized (0-999)'],
+          ...(uiTree !== undefined ? { uiTree } : {}),
+        };
+      }
+
+      case 'cua_zoom': {
+        const displays = await this.getDisplays();
+        const displayId = typeof args.displayId === 'string' ? args.displayId : undefined;
+        const display =
+          (displayId ? displays.find((d) => d.id === displayId) : undefined) ??
+          displays.find((d) => d.isPrimary) ??
+          displays[0] ??
+          DEFAULT_DISPLAY;
+        const format = args.format === 'jpeg' ? 'jpeg' : 'png';
+        const quality = Math.min(100, Math.max(10, Math.round(Number(args.quality ?? 90))));
+        const rawX = Number(args.x);
+        const rawY = Number(args.y);
+        const rawW = Number(args.width);
+        const rawH = Number(args.height);
+        if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || !Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
+          throw new Error('cua_zoom requires positive width/height and finite x/y');
+        }
+        let cropX: number;
+        let cropY: number;
+        let cropW: number;
+        let cropH: number;
+        if (args.coordinateSpace === 'normalized') {
+          cropX = Math.round((Math.max(0, Math.min(999, rawX)) / 999) * display.width);
+          cropY = Math.round((Math.max(0, Math.min(999, rawY)) / 999) * display.height);
+          cropW = Math.max(1, Math.round((Math.max(1, Math.min(1000, rawW)) / 999) * display.width));
+          cropH = Math.max(1, Math.round((Math.max(1, Math.min(1000, rawH)) / 999) * display.height));
+        } else {
+          cropX = Math.round(rawX - display.x);
+          cropY = Math.round(rawY - display.y);
+          cropW = Math.round(rawW);
+          cropH = Math.round(rawH);
+        }
+        cropX = Math.max(0, Math.min(display.width - 1, cropX));
+        cropY = Math.max(0, Math.min(display.height - 1, cropY));
+        cropW = Math.max(1, Math.min(display.width - cropX, cropW));
+        cropH = Math.max(1, Math.min(display.height - cropY, cropH));
+        const targetWidth =
+          typeof args.targetWidth === 'number' && Number.isFinite(args.targetWidth)
+            ? Math.min(2560, Math.max(64, Math.round(args.targetWidth)))
+            : Math.min(2048, Math.max(cropW, 1024));
+        const crop = { x: cropX, y: cropY, width: cropW, height: cropH };
+        const shot = await this.adapter.captureScreen({ display, format: 'png', quality: 100, crop, targetWidth });
+        let outBase64 = shot.base64;
+        let outMime = shot.mimeType;
+        let outW = shot.width;
+        let outH = shot.height;
+        let cropApplied = Boolean(shot.cropBounds);
+        if (!cropApplied && this.adapter.cropAndScale) {
+          const cropped = await this.adapter.cropAndScale(
+            shot.base64,
+            shot.mimeType,
+            crop,
+            { width: display.width, height: display.height },
+            { targetWidth, format, quality },
+          );
+          outBase64 = cropped.base64;
+          outMime = cropped.mimeType;
+          outW = cropped.width;
+          outH = cropped.height;
+          cropApplied = cropped.cropApplied;
+        }
+        return {
+          screenshotBase64: outBase64,
+          dataUrl: `data:${outMime};base64,${outBase64}`,
+          mimeType: outMime,
+          width: outW,
+          height: outH,
+          logicalWidth: display.width,
+          logicalHeight: display.height,
+          fullWidth: display.width,
+          fullHeight: display.height,
+          cropBounds: { x: display.x + cropX, y: display.y + cropY, width: cropW, height: cropH },
+          cropApplied,
+          coordinateSpace: 'logical',
+          displayId: display.id,
+        };
+      }
+
+      case 'cua_ax_press': {
+        const res = this.adapter.axPress
+          ? await this.adapter.axPress({
+              pid: typeof args.pid === 'number' ? args.pid : undefined,
+              role: typeof args.role === 'string' ? args.role : undefined,
+              title: typeof args.title === 'string' ? args.title : undefined,
+              x: typeof args.x === 'number' ? args.x : undefined,
+              y: typeof args.y === 'number' ? args.y : undefined,
+            })
+          : { ok: false, fallbackRequired: true, detail: 'AXPress unavailable' };
+        if (res.ok) return { ...res, method: 'ax-press' };
+        if (args.fallbackToClick !== false && typeof args.x === 'number' && typeof args.y === 'number') {
+          const pt = await this.resolveCoordinates(args.x, args.y, args.coordinateSpace, typeof args.displayId === 'string' ? args.displayId : undefined);
+          await this.adapter.mouseClick(pt.x, pt.y, 'left', 1);
+          return { ok: true, pressed: false, method: 'click-fallback', x: pt.x, y: pt.y, detail: res.detail };
+        }
+        return { ok: false, fallbackRequired: res.fallbackRequired !== false, detail: res.detail };
+      }
+
+      case 'cua_double_click': {
+        const pt = await this.resolveCoordinates(args.x, args.y, args.coordinateSpace, typeof args.displayId === 'string' ? args.displayId : undefined);
+        await this.adapter.mouseClick(pt.x, pt.y, 'left', 2);
+        return { x: pt.x, y: pt.y, button: 'left', clickCount: 2 };
+      }
+
+      case 'cua_right_click': {
+        const pt = await this.resolveCoordinates(args.x, args.y, args.coordinateSpace, typeof args.displayId === 'string' ? args.displayId : undefined);
+        await this.adapter.mouseClick(pt.x, pt.y, 'right', 1);
+        return { x: pt.x, y: pt.y, button: 'right', clickCount: 1 };
+      }
+
+      case 'cua_act': {
+        const rawActions = Array.isArray(args.actions)
+          ? (args.actions as Record<string, unknown>[])
+          : args.action
+            ? [args]
+            : [];
+        if (rawActions.length === 0) {
+          throw new Error('cua_act requires either actions[] or a single action field');
+        }
+        if (rawActions.length > 20) {
+          throw new Error('cua_act supports at most 20 actions per call');
+        }
+        const displays = await this.getDisplays();
+        const displayId = typeof args.displayId === 'string' ? args.displayId : undefined;
+        const display =
+          (displayId ? displays.find((d) => d.id === displayId) : undefined) ??
+          displays.find((d) => d.isPrimary) ??
+          displays[0] ??
+          DEFAULT_DISPLAY;
+        const captureAfter = args.captureAfter !== false;
+        const finalFormat = args.format === 'jpeg' ? 'jpeg' : 'png';
+        const finalQuality = Math.min(100, Math.max(10, Math.round(Number(args.quality ?? 85))));
+        const actStartedAt = Date.now();
+        const stepResults: Array<{
+          index: number;
+          action: string;
+          intent?: string;
+          ok: boolean;
+          result?: Record<string, unknown>;
+          error?: string;
+          changed?: boolean;
+        }> = [];
+        let stoppedReason: 'completed' | 'no_visible_change' | 'step_error' | 'aborted' = 'completed';
+        let stoppedAtStep: number | undefined;
+
+        for (let i = 0; i < rawActions.length; i++) {
+          if (signal.aborted) {
+            stoppedReason = 'aborted';
+            stoppedAtStep = i;
+            break;
+          }
+          const step = rawActions[i]!;
+          const stepAction = normalizeActionName(String(step.action ?? step.tool ?? ''));
+          const intent =
+            typeof step.intent === 'string' && step.intent.trim()
+              ? step.intent.trim()
+              : typeof args.stepSummary === 'string' && args.stepSummary.trim()
+                ? args.stepSummary.trim()
+                : `${stepAction} (${i + 1}/${rawActions.length})`;
+          this.emitActiveTask({
+            action: 'cua_act',
+            summary: intent,
+            startedAtMs: actStartedAt,
+            stepIndex: i + 1,
+            totalSteps: rawActions.length,
+          });
+          const stepArgs: Record<string, unknown> = {
+            ...step,
+            coordinateSpace: step.coordinateSpace ?? args.coordinateSpace,
+            displayId: step.displayId ?? displayId,
+          };
+          const expectChange = step.expectChange === true;
+          const delayMs =
+            typeof step.delayMs === 'number' && Number.isFinite(step.delayMs)
+              ? Math.min(5000, Math.max(0, Math.round(step.delayMs)))
+              : expectChange
+                ? 150
+                : 0;
+          let beforeShot: string | null = null;
+          if (expectChange) {
+            beforeShot = await this.adapter
+              .captureScreen({ display, format: 'jpeg', quality: 50 })
+              .then((s) => s.base64)
+              .catch(() => null);
+          }
+          try {
+            const out = await this.dispatchAction(stepAction, stepArgs, signal);
+            if (delayMs > 0 && !signal.aborted) {
+              await new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, delayMs);
+                t.unref?.();
+              });
+            }
+            let changed: boolean | undefined;
+            if (expectChange && beforeShot) {
+              const afterShot = await this.adapter
+                .captureScreen({ display, format: 'jpeg', quality: 50 })
+                .then((s) => s.base64)
+                .catch(() => null);
+              if (afterShot) {
+                changed = computeScreenByteDiffRatio(beforeShot, afterShot) > 0.005;
+              }
+            }
+            stepResults.push({
+              index: i,
+              action: stepAction,
+              intent,
+              ok: out.ok !== false,
+              result: out,
+              ...(changed !== undefined ? { changed } : {}),
+            });
+            if (expectChange && changed === false) {
+              stoppedReason = 'no_visible_change';
+              stoppedAtStep = i;
+              break;
+            }
+          } catch (err) {
+            stepResults.push({
+              index: i,
+              action: stepAction,
+              intent,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            stoppedReason = 'step_error';
+            stoppedAtStep = i;
+            break;
+          }
+        }
+
+        const finalShot = captureAfter
+          ? await this.adapter.captureScreen({ display, format: finalFormat, quality: finalQuality }).catch(() => null)
+          : null;
+        const finalDataUrl = finalShot ? `data:${finalShot.mimeType};base64,${finalShot.base64}` : undefined;
+        return {
+          ok: stoppedReason === 'completed' || stoppedReason === 'no_visible_change',
+          executedSteps: stepResults.length,
+          totalSteps: rawActions.length,
+          stoppedReason,
+          ...(stoppedAtStep !== undefined ? { stoppedAtStep } : {}),
+          stepResults,
+          ...(finalShot
+            ? {
+                screenshotBase64: finalShot.base64,
+                dataUrl: finalDataUrl,
+                mimeType: finalShot.mimeType,
+                width: finalShot.width,
+                height: finalShot.height,
+                logicalWidth: display.width,
+                logicalHeight: display.height,
+                scaleFactor: display.scaleFactor,
+                displayId: display.id,
+              }
+            : {}),
+        };
       }
 
       case 'cua_permissions': {
@@ -790,13 +1262,23 @@ export class CuaDriver {
       }
 
       case 'cua_mouse_move': {
-        const { x, y } = await this.assertValidCoordinates(args.x, args.y);
+        const { x, y } = await this.resolveCoordinates(
+          args.x,
+          args.y,
+          args.coordinateSpace,
+          typeof args.displayId === 'string' ? args.displayId : undefined,
+        );
         await this.adapter.mouseMove(x, y);
         return { x, y };
       }
 
       case 'cua_click': {
-        const { x, y } = await this.assertValidCoordinates(args.x, args.y);
+        const { x, y } = await this.resolveCoordinates(
+          args.x,
+          args.y,
+          args.coordinateSpace,
+          typeof args.displayId === 'string' ? args.displayId : undefined,
+        );
         const button =
           args.button === 'right' ? 'right' : args.button === 'middle' ? 'middle' : 'left';
         const clickCountRaw = Number(args.clickCount ?? 1);
@@ -806,8 +1288,9 @@ export class CuaDriver {
       }
 
       case 'cua_drag': {
-        const from = await this.assertValidCoordinates(args.fromX, args.fromY);
-        const to = await this.assertValidCoordinates(args.toX, args.toY);
+        const dispId = typeof args.displayId === 'string' ? args.displayId : undefined;
+        const from = await this.resolveCoordinates(args.fromX, args.fromY, args.coordinateSpace, dispId);
+        const to = await this.resolveCoordinates(args.toX, args.toY, args.coordinateSpace, dispId);
         const button = args.button === 'right' ? 'right' : 'left';
         const durationMs =
           typeof args.durationMs === 'number' && Number.isFinite(args.durationMs)
@@ -818,7 +1301,12 @@ export class CuaDriver {
       }
 
       case 'cua_scroll': {
-        const { x, y } = await this.assertValidCoordinates(args.x ?? 0, args.y ?? 0);
+        const { x, y } = await this.resolveCoordinates(
+          args.x ?? 0,
+          args.y ?? 0,
+          args.coordinateSpace,
+          typeof args.displayId === 'string' ? args.displayId : undefined,
+        );
         const deltaX = Number.isFinite(Number(args.deltaX)) ? Math.round(Number(args.deltaX)) : 0;
         const deltaY = Number.isFinite(Number(args.deltaY)) ? Math.round(Number(args.deltaY)) : -120;
         await this.adapter.mouseScroll(x, y, deltaX, deltaY);
@@ -895,6 +1383,167 @@ export class CuaDriver {
         return { waitedMs: durationMs };
       }
 
+      case 'cua_batch': {
+        const rawSteps = args.steps;
+        if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+          throw new Error('cua_batch requires a non-empty steps array');
+        }
+        if (rawSteps.length > 20) {
+          throw new Error('cua_batch supports at most 20 steps per call');
+        }
+        const displays = await this.getDisplays();
+        const displayId = typeof args.displayId === 'string' ? args.displayId : undefined;
+        const display =
+          (displayId ? displays.find((d) => d.id === displayId) : undefined) ??
+          displays.find((d) => d.isPrimary) ??
+          displays[0] ??
+          DEFAULT_DISPLAY;
+        const finalFormat = args.format === 'jpeg' ? 'jpeg' : 'png';
+        const finalQuality =
+          typeof args.quality === 'number' && Number.isFinite(args.quality)
+            ? Math.min(100, Math.max(10, Math.round(args.quality)))
+            : 90;
+        const batchStartedAt = Date.now();
+        const batchSummary =
+          typeof args.stepSummary === 'string' && args.stepSummary.trim()
+            ? args.stepSummary.trim().slice(0, 120)
+            : `batch (${rawSteps.length} steps)`;
+
+        const stepResults: Array<{
+          index: number;
+          tool: string;
+          ok: boolean;
+          result?: Record<string, unknown>;
+          error?: string;
+          diffRatio?: number;
+        }> = [];
+        let stoppedReason: 'completed' | 'no_visible_change' | 'step_error' | 'aborted' = 'completed';
+        let stoppedAtStep: number | undefined;
+        let lastPreviewDataUrl: string | undefined;
+
+        for (let i = 0; i < rawSteps.length; i++) {
+          if (signal.aborted || this.emergencyStopped) {
+            stoppedReason = 'aborted';
+            stoppedAtStep = i;
+            break;
+          }
+          const rawStep = rawSteps[i] as Record<string, unknown> | null;
+          if (!rawStep || typeof rawStep !== 'object') {
+            stepResults.push({ index: i, tool: 'invalid', ok: false, error: 'Step must be an object' });
+            stoppedReason = 'step_error';
+            stoppedAtStep = i;
+            break;
+          }
+          const stepTool = normalizeActionName(String(rawStep.tool ?? ''));
+          if (!CUA_BATCH_ALLOWED_TOOLS.has(stepTool)) {
+            stepResults.push({
+              index: i,
+              tool: stepTool,
+              ok: false,
+              error: `Tool not allowed in cua_batch: ${stepTool}`,
+            });
+            stoppedReason = 'step_error';
+            stoppedAtStep = i;
+            break;
+          }
+          const stepArgs =
+            rawStep.args && typeof rawStep.args === 'object' && !Array.isArray(rawStep.args)
+              ? (rawStep.args as Record<string, unknown>)
+              : {};
+          const expectChange = rawStep.expectChange === true || rawStep.expect_change === true;
+          const delayMs =
+            typeof rawStep.delayMs === 'number' && Number.isFinite(rawStep.delayMs)
+              ? Math.min(5000, Math.max(0, Math.round(rawStep.delayMs)))
+              : 0;
+
+          this.emitActiveTask({
+            action: 'cua_batch',
+            summary: `${batchSummary} · ${i + 1}/${rawSteps.length} ${summarizeAction(stepTool, stepArgs)}`,
+            startedAtMs: batchStartedAt,
+            stepIndex: i + 1,
+            totalSteps: rawSteps.length,
+            ...(lastPreviewDataUrl ? { previewDataUrl: lastPreviewDataUrl } : {}),
+          });
+
+          let beforeBase64: string | undefined;
+          if (expectChange) {
+            const beforeShot = await this.adapter.captureScreen({ display, format: 'jpeg', quality: 65 });
+            beforeBase64 = beforeShot.base64;
+            lastPreviewDataUrl = `data:${beforeShot.mimeType};base64,${beforeShot.base64}`;
+          }
+
+          try {
+            const res = await this.dispatchAction(stepTool, stepArgs, signal);
+            if (delayMs > 0 && !signal.aborted) {
+              await this.dispatchAction('cua_wait', { durationMs: delayMs }, signal);
+            }
+            let diffRatio: number | undefined;
+            if (expectChange && beforeBase64 !== undefined) {
+              const afterShot = await this.adapter.captureScreen({ display, format: 'jpeg', quality: 65 });
+              lastPreviewDataUrl = `data:${afterShot.mimeType};base64,${afterShot.base64}`;
+              diffRatio = computeScreenByteDiffRatio(beforeBase64, afterShot.base64);
+              if (diffRatio <= 0.005) {
+                stepResults.push({ index: i, tool: stepTool, ok: true, result: res, diffRatio });
+                stoppedReason = 'no_visible_change';
+                stoppedAtStep = i;
+                break;
+              }
+            }
+            stepResults.push({
+              index: i,
+              tool: stepTool,
+              ok: true,
+              result: res,
+              ...(diffRatio !== undefined ? { diffRatio } : {}),
+            });
+          } catch (stepErr) {
+            stepResults.push({
+              index: i,
+              tool: stepTool,
+              ok: false,
+              error: stepErr instanceof Error ? stepErr.message : String(stepErr),
+            });
+            stoppedReason = signal.aborted || this.emergencyStopped ? 'aborted' : 'step_error';
+            stoppedAtStep = i;
+            break;
+          }
+        }
+
+        const finalShot = await this.adapter
+          .captureScreen({ display, format: finalFormat, quality: finalQuality })
+          .catch(() => null);
+        const finalDataUrl = finalShot ? `data:${finalShot.mimeType};base64,${finalShot.base64}` : undefined;
+        if (finalDataUrl) {
+          this.emitActiveTask({
+            action: 'cua_batch',
+            summary: batchSummary,
+            startedAtMs: batchStartedAt,
+            stepIndex: stepResults.length,
+            totalSteps: rawSteps.length,
+            previewDataUrl: finalDataUrl,
+          });
+        }
+        return {
+          ok: stoppedReason === 'completed',
+          executedSteps: stepResults.length,
+          totalSteps: rawSteps.length,
+          stoppedReason,
+          ...(stoppedAtStep !== undefined ? { stoppedAtStep } : {}),
+          stepResults,
+          ...(finalShot
+            ? {
+                screenshotBase64: finalShot.base64,
+                dataUrl: finalDataUrl,
+                mimeType: finalShot.mimeType,
+                width: finalShot.width,
+                height: finalShot.height,
+                scaleFactor: display.scaleFactor,
+                displayId: display.id,
+              }
+            : {}),
+        };
+      }
+
       default:
         throw new Error(`Unsupported CUA action: ${action}`);
     }
@@ -913,6 +1562,8 @@ function summarizeAction(action: string, args: Record<string, unknown>): string 
       return `hotkey ${Array.isArray(args.keys) ? args.keys.join('+') : String(args.key ?? '')}`;
     case 'cua_screenshot':
       return `screenshot ${String(args.displayId ?? 'primary')}`;
+    case 'cua_batch':
+      return `batch ${String(Array.isArray(args.steps) ? args.steps.length : 0)} steps`;
     default:
       return action;
   }
@@ -1002,8 +1653,29 @@ export interface ElectronCuaDeps {
   clipboardPasteRestoreDelayMs?: number;
 }
 
+function findBundledMacOsCuaHelper(): string | null {
+  if (process.platform !== 'darwin') return null;
+  const resPath = typeof process.resourcesPath === 'string' ? process.resourcesPath : '';
+  const candidates = [
+    process.env.ROKBOT_MACOS_CUA_HELPER || '',
+    resPath ? path.join(resPath, 'app.asar.unpacked', 'assets', 'bin', 'rokbot-cua-helper') : '',
+    resPath ? path.join(resPath, 'assets', 'bin', 'rokbot-cua-helper') : '',
+    path.join(process.cwd(), 'assets', 'bin', 'rokbot-cua-helper'),
+    path.join(process.cwd(), 'desktop', 'assets', 'bin', 'rokbot-cua-helper'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      if (fsSync.existsSync(c)) return c;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatformAdapter {
   const osInput = createOsInputDriver(deps.platform, deps.osExecRunner);
+  const macHelper = deps.platform === 'darwin' && !deps.osExecRunner ? findBundledMacOsCuaHelper() : null;
 
   const getDisplays = (): CuaDisplayDescriptor[] => {
     const primaryId = deps.screen.getPrimaryDisplay().id;
@@ -1042,6 +1714,13 @@ export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatfor
 
   return {
     platform: deps.platform,
+    engine: macHelper
+      ? 'screen-capture-kit'
+      : deps.platform === 'darwin'
+        ? 'electron-cgevent'
+        : deps.platform === 'win32'
+          ? 'win32-sendinput'
+          : 'x11-xdotool',
     getDisplays,
     getPermissions,
     openPermissionSettings: async (kind) => {
@@ -1055,8 +1734,44 @@ export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatfor
       }
       return false;
     },
-    captureScreen: async ({ display, format, quality }) => {
+    captureScreen: async ({ display, format, quality, crop, targetWidth }) => {
       const targetDisplay = display ?? getDisplays()[0] ?? DEFAULT_DISPLAY;
+      // 0. On macOS, prefer bundled ScreenCaptureKit helper (supports window & crop natively).
+      if (macHelper) {
+        try {
+          const helperArgs = ['screenshot', '--format', format, '--quality', String(quality)];
+          if (targetDisplay.id) helperArgs.push('--display-id', targetDisplay.id);
+          if (crop) {
+            helperArgs.push(
+              '--crop',
+              `${Math.round(crop.x)},${Math.round(crop.y)},${Math.round(crop.width)},${Math.round(crop.height)}`,
+            );
+          }
+          if (typeof targetWidth === 'number' && targetWidth > 0) {
+            helperArgs.push('--target-width', String(Math.round(targetWidth)));
+          }
+          const { stdout } = await execFileAsync(macHelper, helperArgs, { timeout: 10_000 });
+          const parsed = JSON.parse(stdout) as {
+            ok?: boolean;
+            base64?: string;
+            mimeType?: string;
+            width?: number;
+            height?: number;
+            cropBounds?: { x: number; y: number; width: number; height: number };
+          };
+          if (parsed?.ok && typeof parsed.base64 === 'string' && parsed.base64.length > 0) {
+            return {
+              base64: parsed.base64,
+              width: Number(parsed.width ?? targetDisplay.width),
+              height: Number(parsed.height ?? targetDisplay.height),
+              mimeType: parsed.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png',
+              ...(parsed.cropBounds ? { cropBounds: parsed.cropBounds } : {}),
+            };
+          }
+        } catch {
+          // fall through to Electron desktopCapturer
+        }
+      }
       // 1. Try Electron desktopCapturer
       if (deps.desktopCapturer) {
         try {
@@ -1273,7 +1988,101 @@ export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatfor
       const target = appPath || appName || '';
       return launchLinuxApp(target, args);
     },
+    axPress: macHelper
+      ? async ({ pid, role, title, x, y }) => {
+          try {
+            const helperArgs = ['ax-press'];
+            if (typeof pid === 'number') helperArgs.push('--pid', String(Math.round(pid)));
+            if (typeof role === 'string' && role.trim()) helperArgs.push('--role', role.trim());
+            if (typeof title === 'string' && title.trim()) helperArgs.push('--title', title.trim());
+            if (typeof x === 'number' && typeof y === 'number') {
+              helperArgs.push('--x', String(Math.round(x)), '--y', String(Math.round(y)));
+            }
+            const { stdout } = await execFileAsync(macHelper, helperArgs, { timeout: 6_000 });
+            const parsed = JSON.parse(stdout) as {
+              ok?: boolean;
+              pressed?: boolean;
+              fallbackRequired?: boolean;
+              reason?: string;
+              role?: string;
+              title?: string;
+            };
+            return {
+              ok: Boolean(parsed?.ok),
+              pressed: parsed?.pressed,
+              fallbackRequired: parsed?.fallbackRequired,
+              detail: parsed?.reason,
+              role: parsed?.role,
+              title: parsed?.title,
+            };
+          } catch (err) {
+            return { ok: false, fallbackRequired: true, detail: err instanceof Error ? err.message : String(err) };
+          }
+        }
+      : undefined,
+    cropAndScale: async (base64, mimeType, crop, logicalSize, opts) => {
+      try {
+        const { nativeImage } = await import('electron');
+        const img = nativeImage.createFromBuffer(Buffer.from(base64, 'base64'));
+        if (!img.isEmpty()) {
+          const sz = img.getSize();
+          const scaleX = sz.width / Math.max(1, logicalSize.width);
+          const scaleY = sz.height / Math.max(1, logicalSize.height);
+          const cx = Math.max(0, Math.min(sz.width - 1, Math.round(crop.x * scaleX)));
+          const cy = Math.max(0, Math.min(sz.height - 1, Math.round(crop.y * scaleY)));
+          const cw = Math.max(1, Math.min(sz.width - cx, Math.round(crop.width * scaleX)));
+          const ch = Math.max(1, Math.min(sz.height - cy, Math.round(crop.height * scaleY)));
+          let cropped = img.crop({ x: cx, y: cy, width: cw, height: ch });
+          const targetW = Math.min(2560, Math.max(64, Math.round(opts?.targetWidth ?? Math.max(cw, 1024))));
+          const targetH = Math.max(1, Math.round((ch / Math.max(1, cw)) * targetW));
+          cropped = cropped.resize({ width: targetW, height: targetH, quality: 'best' });
+          const outFmt = opts?.format === 'jpeg' ? 'jpeg' : 'png';
+          const outBuf = outFmt === 'jpeg' ? cropped.toJPEG(opts?.quality ?? 90) : cropped.toPNG();
+          const outSz = cropped.getSize();
+          return {
+            base64: outBuf.toString('base64'),
+            width: outSz.width || targetW,
+            height: outSz.height || targetH,
+            mimeType: outFmt === 'jpeg' ? 'image/jpeg' : 'image/png',
+            cropApplied: true,
+          };
+        }
+      } catch {
+        // Fallback below if running outside Electron runtime
+      }
+      return {
+        base64,
+        width: logicalSize.width,
+        height: logicalSize.height,
+        mimeType,
+        cropApplied: false,
+      };
+    },
     getUiTree: async ({ maxDepth, maxNodes }) => {
+      if (macHelper) {
+        try {
+          const { stdout } = await execFileAsync(
+            macHelper,
+            ['ui-tree', '--max-depth', String(maxDepth), '--max-nodes', String(maxNodes)],
+            { timeout: 8_000 },
+          );
+          const parsed = JSON.parse(stdout) as {
+            ok?: boolean;
+            appName?: string;
+            windowTitle?: string;
+            nodes?: CuaUiNode[];
+          };
+          if (parsed?.ok && Array.isArray(parsed.nodes)) {
+            return {
+              appName: String(parsed.appName ?? ''),
+              windowTitle: String(parsed.windowTitle ?? ''),
+              nodes: parsed.nodes,
+            };
+          }
+        } catch {
+          // fall through to osascript
+        }
+      }
       if (deps.platform === 'darwin') {
         const script =
           `tell application "System Events"\n` +
@@ -1412,6 +2221,64 @@ export interface CuaHostRelayOptions {
   onRemoteUpdateCommand?: (cmd: Record<string, unknown>) => void;
 }
 
+export type DesktopLocalToolPermission = 'ask' | 'always' | 'never';
+
+export interface HostLocalToolPermissionSettings {
+  localToolPermission?: unknown;
+  localToolPermissionByMachineId?: Record<string, unknown>;
+}
+
+function isValidLocalToolPermission(v: unknown): v is DesktopLocalToolPermission {
+  return v === 'ask' || v === 'always' || v === 'never';
+}
+
+const FORBIDDEN_MACHINE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function resolveDesktopLocalToolPermission(
+  settings: HostLocalToolPermissionSettings | null | undefined,
+  candidateMachineIds: readonly (string | undefined | null)[],
+): DesktopLocalToolPermission | null {
+  if (!settings || typeof settings !== 'object') return null;
+  const byMachine =
+    settings.localToolPermissionByMachineId &&
+    typeof settings.localToolPermissionByMachineId === 'object' &&
+    !Array.isArray(settings.localToolPermissionByMachineId)
+      ? settings.localToolPermissionByMachineId
+      : undefined;
+  if (byMachine) {
+    for (const rawId of candidateMachineIds) {
+      const id = typeof rawId === 'string' ? rawId.trim() : '';
+      if (
+        id &&
+        !FORBIDDEN_MACHINE_KEYS.has(id) &&
+        Object.prototype.hasOwnProperty.call(byMachine, id) &&
+        isValidLocalToolPermission(byMachine[id])
+      ) {
+        return byMachine[id];
+      }
+    }
+  }
+  return isValidLocalToolPermission(settings.localToolPermission) ? settings.localToolPermission : null;
+}
+
+export function shouldSyncLocalToolPermissionFromSse(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const obj = payload as {
+    localToolPermission?: unknown;
+    localToolPermissionByMachineId?: unknown;
+    fields?: unknown;
+  };
+  if (obj.localToolPermission !== undefined || obj.localToolPermissionByMachineId !== undefined) {
+    return true;
+  }
+  if (Array.isArray(obj.fields)) {
+    return obj.fields.some(
+      (f) => f === 'localToolPermission' || f === 'localToolPermissionByMachineId',
+    );
+  }
+  return false;
+}
+
 export class CuaHostRelay {
   private readonly driver: CuaDriver;
   private readonly hostBridge: HostBridge;
@@ -1432,7 +2299,8 @@ export class CuaHostRelay {
   private unsupportedAccountId: string | null = null;
   private legacyBridge: LegacyHostComputerBridge | null = null;
   private legacyAccountId: string | null = null;
-  private syncedLegacyPermAccountId: string | null = null;
+  private syncedPermAccountId: string | null = null;
+  private permSyncSeq = 0;
   private errorBackoffMs = 0;
   private lastHeartbeatAtMs = 0;
   private lastUpdatePollAtMs = 0;
@@ -1464,6 +2332,20 @@ export class CuaHostRelay {
     return this.machineId;
   }
 
+  getCandidateMachineIds(account?: { id?: string; deviceId?: string } | null): string[] {
+    const ids: string[] = [];
+    const add = (id?: string | null) => {
+      const trimmed = typeof id === 'string' ? id.trim() : '';
+      if (trimmed && !ids.includes(trimmed)) ids.push(trimmed);
+    };
+    add(this.getEffectiveMachineId(account));
+    add(this.machineId);
+    if (account?.deviceId) {
+      add(computeLegacyMachineId(this.driver.getPlatform(), account.deviceId));
+    }
+    return ids;
+  }
+
   refreshLegacyCatalog(): void {
     if (this.legacyBridge) {
       void this.legacyBridge.refreshCatalog().catch(() => undefined);
@@ -1476,7 +2358,39 @@ export class CuaHostRelay {
       this.legacyBridge = null;
     }
     this.legacyAccountId = null;
-    this.syncedLegacyPermAccountId = null;
+  }
+
+  markPermissionSyncedForAccount(accountId?: string | null): void {
+    this.permSyncSeq += 1;
+    if (accountId) {
+      this.syncedPermAccountId = accountId;
+    }
+  }
+
+  private syncPermissionFromHost(account: { id: string; deviceId?: string }): void {
+    if (!this.permissionStore || this.syncedPermAccountId === account.id) return;
+    this.syncedPermAccountId = account.id;
+    const seq = ++this.permSyncSeq;
+    const candidateIds = this.getCandidateMachineIds(account);
+    void this.hostBridge
+      .rpc<HostLocalToolPermissionSettings>('getHostSettings', {})
+      .then(async (settings) => {
+        if (this.permSyncSeq !== seq || this.syncedPermAccountId !== account.id || !this.permissionStore) return;
+        const candidate = resolveDesktopLocalToolPermission(settings, candidateIds);
+        if (!candidate) return;
+        const prev = await this.permissionStore.getPermission();
+        if (this.permSyncSeq !== seq || candidate === prev) return;
+        await this.permissionStore.setPermission(candidate).catch(() => undefined);
+        if ((prev === 'never') !== (candidate === 'never')) {
+          void this.registerNow().catch(() => undefined);
+          this.refreshLegacyCatalog();
+        }
+      })
+      .catch(() => {
+        if (this.permSyncSeq === seq && this.syncedPermAccountId === account.id) {
+          this.syncedPermAccountId = null;
+        }
+      });
   }
 
   private ensureLegacyBridge(account: { id: string; deviceId?: string }): void {
@@ -1499,31 +2413,7 @@ export class CuaHostRelay {
     });
     this.legacyBridge = bridge;
     bridge.start();
-
-    if (this.permissionStore && this.syncedLegacyPermAccountId !== account.id) {
-      this.syncedLegacyPermAccountId = account.id;
-      const legacyId = account.deviceId
-        ? computeLegacyMachineId(this.driver.getPlatform(), account.deviceId)
-        : undefined;
-      void this.hostBridge
-        .rpc<{
-          localToolPermission?: unknown;
-          localToolPermissionByMachineId?: Record<string, unknown>;
-        }>('getHostSettings', {})
-        .then(async (settings) => {
-          if (this.legacyAccountId !== account.id || !this.permissionStore) return;
-          const byMachine =
-            settings?.localToolPermissionByMachineId &&
-            typeof settings.localToolPermissionByMachineId === 'object'
-              ? settings.localToolPermissionByMachineId
-              : undefined;
-          const candidate = (legacyId ? byMachine?.[legacyId] : undefined) ?? settings?.localToolPermission;
-          if (candidate === 'ask' || candidate === 'always' || candidate === 'never') {
-            await this.permissionStore.setPermission(candidate).catch(() => undefined);
-          }
-        })
-        .catch(() => undefined);
-    }
+    this.syncPermissionFromHost(account);
   }
 
   start(): void {
@@ -1536,6 +2426,7 @@ export class CuaHostRelay {
     this.stopLegacyBridge();
     this.registeredAccountId = null;
     this.unsupportedAccountId = null;
+    this.syncedPermAccountId = null;
     this.errorBackoffMs = 0;
     this.lastHeartbeatAtMs = 0;
     if (!this.running) {
@@ -1552,6 +2443,7 @@ export class CuaHostRelay {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.syncedPermAccountId = null;
     this.stopLegacyBridge();
   }
 
@@ -1560,6 +2452,7 @@ export class CuaHostRelay {
     if (!account) {
       this.registeredAccountId = null;
       this.unsupportedAccountId = null;
+      this.syncedPermAccountId = null;
       this.stopLegacyBridge();
       return;
     }
@@ -1609,6 +2502,7 @@ export class CuaHostRelay {
       this.unsupportedAccountId = null;
       this.registeredAccountId = account.id;
       this.lastHeartbeatAtMs = Date.now();
+      this.syncPermissionFromHost(account);
     }
   }
 
@@ -1617,6 +2511,7 @@ export class CuaHostRelay {
     if (!account) {
       this.registeredAccountId = null;
       this.unsupportedAccountId = null;
+      this.syncedPermAccountId = null;
       this.stopLegacyBridge();
       return 0;
     }
@@ -1651,6 +2546,35 @@ export class CuaHostRelay {
       }
     }
     if (!this.driver.isEnabled() || this.driver.isEmergencyStopped()) {
+      // Still poll when disabled/stopped so urgent Host reset/stop commands arrive.
+      const urgentRes = await this.hostBridge
+        .request({
+          method: 'GET',
+          path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/pending`,
+          responseType: 'json',
+        })
+        .catch(() => null);
+      if (!urgentRes || urgentRes.status < 200 || urgentRes.status >= 300) return 0;
+      const body = urgentRes.body as { commands?: Array<Record<string, unknown>> } | null;
+      const cmds = Array.isArray(body?.commands) ? body.commands : [];
+      for (const item of cmds) {
+        const action = String(item.action ?? item.tool ?? item.command ?? '');
+        if (action === 'cua_emergency_stop' || action === 'cua_reset_emergency_stop') {
+          const commandId = String(item.requestId ?? item.commandId ?? item.id ?? '');
+          const args = item.args && typeof item.args === 'object' ? (item.args as Record<string, unknown>) : {};
+          const output = await this.driver.executeCommand(action, args, { allowHostApprovalToken: true }).catch((e) => ({
+            ok: false,
+            error: e instanceof Error ? e.message : String(e),
+          }));
+          await this.hostBridge
+            .request({
+              method: 'POST',
+              path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,
+              body: { requestId: commandId, commandId, ...output },
+            })
+            .catch(() => undefined);
+        }
+      }
       return 0;
     }
     if (this.permissionStore && (await this.permissionStore.getPermission()) === 'never') {
@@ -1692,7 +2616,7 @@ export class CuaHostRelay {
             : item;
 
       try {
-        const output = await this.driver.executeCommand(action, args);
+        const output = await this.driver.executeCommand(action, args, { allowHostApprovalToken: true });
         await this.hostBridge.request({
           method: 'POST',
           path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,

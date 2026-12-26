@@ -90,7 +90,12 @@ private final class VoiceLiveSpeechPlayer: NSObject, ObservableObject, AVAudioPl
                 guard !Task.isCancelled, !data.isEmpty else { return }
 #if os(iOS) && !targetEnvironment(simulator)
                 let avSession = AVAudioSession.sharedInstance()
-                var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
+#if compiler(>=6.2)
+                let bluetoothHfpOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+#else
+                let bluetoothHfpOption: AVAudioSession.CategoryOptions = .allowBluetooth
+#endif
+                var options: AVAudioSession.CategoryOptions = [bluetoothHfpOption]
                 if speakerOn { options.insert(.defaultToSpeaker) }
                 try? avSession.setCategory(.playAndRecord, mode: .voiceChat, options: options)
                 try? avSession.setActive(true)
@@ -108,16 +113,18 @@ private final class VoiceLiveSpeechPlayer: NSObject, ObservableObject, AVAudioPl
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self, self.player === player else { return }
+            guard let self, let currentPlayer = self.player, ObjectIdentifier(currentPlayer) == playerID else { return }
             self.player = nil
             self.isPlaying = false
         }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self, self.player === player else { return }
+            guard let self, let currentPlayer = self.player, ObjectIdentifier(currentPlayer) == playerID else { return }
             self.player = nil
             self.isPlaying = false
         }
@@ -259,6 +266,7 @@ struct VoiceCallView: View {
     }
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
 
         ZStack(alignment: .bottom) {
@@ -2193,8 +2201,9 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self, self.player === player else { return }
+            guard let self, let currentPlayer = self.player, ObjectIdentifier(currentPlayer) == playerID else { return }
             let finishedIdx = self.activeTurnIdx
             self.player = nil
             if self.playingFullCall,
@@ -2227,8 +2236,9 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self, self.player === player else { return }
+            guard let self, let currentPlayer = self.player, ObjectIdentifier(currentPlayer) == playerID else { return }
             self.errorTurnIdx = self.activeTurnIdx
             self.stop(resetFullCall: true)
             RokBotHaptics.reject()

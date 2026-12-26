@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { AuthService, WEB_COOKIE_NAME, type AuthContext } from '../auth/service.js';
 import { BoxManager, type BoxMode } from '../box/client.js';
+import { HOST_LOCAL_COMPUTER_ID, HostCuaExecutor } from '../box/host-cua-driver.js';
+import { detectHostGuiCapabilities } from '../box/host-os-drivers.js';
 import { BoxUpdaterService } from '../box/updater.js';
+import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
+import { ComposioGatewayManager } from '../connectors/composio.js';
 import { ConnectorsManager } from '../connectors/manager.js';
 import { OAuthPkceManager } from '../connectors/oauth.js';
 import { EventBus } from '../events/bus.js';
@@ -41,7 +45,13 @@ import {
 import { sha256Hex, TOKEN_RE, uuid } from '../util/ids.js';
 import { RateLimiter } from '../util/rate-limit.js';
 import { handleAdminApi } from './admin-routes.js';
-import { registerExternalOAuthResolver, unregisterExternalOAuthResolver } from './external-services.js';
+import { buildExternalAdminMediaResolver } from './admin-media-config.js';
+import {
+  registerExternalAdminMediaResolver,
+  registerExternalOAuthResolver,
+  unregisterExternalAdminMediaResolver,
+  unregisterExternalOAuthResolver,
+} from './external-services.js';
 import { ROKBOT_FAVICON_SVG } from './admin-ui-svg.js';
 import { ADMIN_HTML } from './admin-ui.js';
 import { handleAiServerRoute } from './aiserver-routes.js';
@@ -192,6 +202,7 @@ export class HostServer {
   readonly magpiePlugins: MagpiePluginHost;
   readonly boxManager: BoxManager;
   readonly connectors: ConnectorsManager;
+  readonly composio: ComposioGatewayManager;
   readonly cuaRelay: CuaRelay;
   readonly attachments: AttachmentService;
   readonly kernel: AgentKernel;
@@ -217,7 +228,7 @@ export class HostServer {
     optionalAuth?: AuthContext | null;
     authenticate?: (r: http.IncomingMessage) => AuthContext | null;
   }>;
-  private readonly agyBridge: AgyRemoteEventBridge;
+  readonly agyBridge: AgyRemoteEventBridge;
   readonly rpc: RpcRouter;
   readonly httpServer: http.Server;
 
@@ -283,6 +294,10 @@ export class HostServer {
     registerExternalOAuthResolver(this.db.dataDir, (accountId) =>
       this.modelOAuth.resolveAccessTokenWithMeta(accountId),
     );
+    registerExternalAdminMediaResolver(
+      this.db.dataDir,
+      buildExternalAdminMediaResolver(this.db),
+    );
     this.boxManager = new BoxManager(this.db, {
       boxMode: opts.boxMode,
       defaultExecUrl: opts.boxExecUrl,
@@ -300,8 +315,70 @@ export class HostServer {
       hostVersion: HOST_VERSION,
       fetchImpl: opts.fetchImpl as typeof fetch | undefined,
     });
-    this.connectors = new ConnectorsManager(this.db, { fetchImpl: opts.fetchImpl });
+    this.connectors = new ConnectorsManager(this.db, {
+      fetchImpl: opts.fetchImpl,
+      lookupFn: opts.linkPreviewLookupFn,
+      bus: this.bus,
+    });
+    this.composio = new ComposioGatewayManager(this.db, opts.fetchImpl, opts.linkPreviewLookupFn);
     this.cuaRelay = new CuaRelay(this.db);
+    const hostCuaExecutor = new HostCuaExecutor({
+      execFn: async (req) => {
+        const client = this.boxManager.getClientForAgent('main');
+        if (!client) {
+          throw new HttpError(503, 'Host workspace client is unavailable');
+        }
+        return await client.exec(req);
+      },
+    });
+    this.cuaRelay.setHostCuaProvider({
+      isAvailable: () => {
+        const cfg = this.boxManager.getConfig();
+        return (
+          this.boxManager.getMode() === 'host' &&
+          cfg.hostGuiEnabled &&
+          detectHostGuiCapabilities(true).available
+        );
+      },
+      getComputerDescriptor: () => {
+        const cfg = this.boxManager.getConfig();
+        const cap = detectHostGuiCapabilities(cfg.hostGuiEnabled);
+        if (this.boxManager.getMode() !== 'host' || !cfg.hostGuiEnabled || !cap.available) {
+          return null;
+        }
+        return {
+          id: HOST_LOCAL_COMPUTER_ID,
+          label: `${os.hostname()} (Host)`,
+          hostname: os.hostname(),
+          platform: process.platform,
+          arch: process.arch,
+          connected: true,
+          online: true,
+          cuaEnabled: true,
+          cuaReady: !hostCuaExecutor.isEmergencyStopped(),
+          capabilities: ['cua', 'cua-v2', 'screen', 'input', 'accessibility', 'host-local'],
+          displays: [],
+          permissions: {
+            accessibility: 'granted',
+            screenRecording: 'granted',
+            platform: process.platform,
+            canPrompt: process.platform === 'darwin',
+          },
+          tools: CUA_DRIVER_TOOLS,
+          appVersion: null,
+          updateChannel: null,
+          updateState: 'idle',
+          updateProgress: 0,
+          latestVersion: null,
+          updateError: null,
+          updateUpdatedAtMs: null,
+          lastSeenAtMs: Date.now(),
+        };
+      },
+      execute: (action, args, timeoutMs) => hostCuaExecutor.execute(action, args, timeoutMs),
+      emergencyStop: (reason) => hostCuaExecutor.emergencyStop(reason),
+      resetEmergencyStop: () => hostCuaExecutor.resetEmergencyStop(),
+    });
     this.attachments = new AttachmentService(this.db);
     this.push = new PushDispatcher(this.db, opts.fetchImpl);
     this.kernel = new AgentKernel(
@@ -317,9 +394,10 @@ export class HostServer {
     );
     this.scheduler = new AutomationScheduler(this.db, this.bus);
     this.kernel.setScheduler(this.scheduler);
-    this.scheduler.setTriggerHandler(async (agentId, prompt) => {
+    this.scheduler.setTriggerHandler(async (agentId, prompt, automationId) => {
       const ag = this.db.getAgentRecord(agentId);
       if (!ag) return;
+      const beforeSeq = this.db.nextSeq(agentId) - 1;
       if (prompt.includes('[Inbound Webhook Payload]')) {
         this.kernel.sendPrompt({
           agentId,
@@ -328,31 +406,26 @@ export class HostServer {
           prompt,
           recordHabit: false,
         });
+      } else if (ag.isGroup) {
+        const name = this.scheduler.getAutomation(agentId, automationId)?.name;
+        this.kernel.runGroupRoutine(agentId, ag.ownerUserId, prompt, name);
       } else {
         await this.kernel.runHiddenTurn(agentId, ag.ownerUserId, prompt, { role: 'automation' });
       }
       await this.kernel.drainAgent(agentId);
-      const tail = this.db.getTranscriptTail(agentId, undefined, 20).entries;
-      for (let i = tail.length - 1; i >= 0; i--) {
-        const entry = tail[i];
-        if (entry?.kind === 'send-message') {
-          const msg = (entry as { message?: { type?: string; content?: string; text?: string } }).message;
-          const raw = (msg?.content ?? msg?.text ?? '').trim();
-          if (raw && (!msg?.type || msg.type === 'text')) {
-            return raw.replace(/\s+/g, ' ').slice(0, 240);
-          }
-        }
-      }
-      return undefined;
+      const turnReply = this.db.getLatestVisibleBotReplyAfterSeq(agentId, beforeSeq);
+      return turnReply?.preview ? turnReply.preview.replace(/\s+/g, ' ').slice(0, 240) : undefined;
     });
     this.voice = new VoiceGateway(this.db, this.bus, this.kernel, opts.fetchImpl);
     this.kernel.tools.setHooks({
       transferVoiceCallFn: (p) => this.voice.transferCallForAgent(p),
     });
-    this.vnc = new VncProxy(this.boxManager);
+    this.vnc = new VncProxy(this.boxManager, this.db);
     this.teach = new TeachRecordingService(this.db, this.bus, this.boxManager);
     this.localExec = new LocalExecBridge();
-    this.oauth = new OAuthPkceManager(this.db, this.connectors, opts.fetchImpl);
+    this.oauth = new OAuthPkceManager(this.db, this.connectors, opts.fetchImpl, opts.linkPreviewLookupFn);
+    this.oauth.setComposioGateway(this.composio);
+    this.connectors.setRuntimeDeps({ bus: this.bus, oauth: this.oauth, composio: this.composio });
     this.linkPreview = new LinkPreviewService(this.db.linkPreviewCacheDir, {
       lookupFn: opts.linkPreviewLookupFn,
     });
@@ -372,14 +445,9 @@ export class HostServer {
       externalDir: opts.tailcatExternalDir,
       binaryPath: opts.tailcatBinaryPath,
     });
-    let cachedRelayCfg: { ts: number; relay: string; derpMapURL: string } | null = null;
     this.agyRuntime = createAgyRuntimeContext({
       tailcatStateDir: path.join(opts.dataDir, 'agy-tailcat'),
       getTailcatRelayConfig: () => {
-        const now = Date.now();
-        if (cachedRelayCfg && now - cachedRelayCfg.ts < 30_000) {
-          return { relay: cachedRelayCfg.relay, derpMapURL: cachedRelayCfg.derpMapURL };
-        }
         const cfg = this.tailcat.getConfig();
         let relay = cfg.relay?.trim() || '';
         let derpMapURL = cfg.derpMapURL?.trim() || '';
@@ -397,7 +465,6 @@ export class HostServer {
             // optional external runner state file
           }
         }
-        cachedRelayCfg = { ts: now, relay, derpMapURL };
         return { relay, derpMapURL };
       },
     });
@@ -423,11 +490,14 @@ export class HostServer {
       const title = String(data.title ?? '').trim() || (convId ? `对话 ${convId.slice(0, 8)}` : 'Antigravity 任务');
       const link = convId ? `${AGY_REMOTE_MOUNT_PREFIX}/c/${encodeURIComponent(convId)}` : `${AGY_REMOTE_MOUNT_PREFIX}/`;
       const label = event === 'waiting_for_user' ? '等待操作' : '已完成';
+      const projectId = typeof data.projectId === 'string' && data.projectId.trim() ? data.projectId.trim() : undefined;
+      const projectName = typeof data.projectName === 'string' && data.projectName.trim() ? data.projectName.trim() : undefined;
+      const projLabel = [projectName, projectId].filter(Boolean).join(' / ');
       return {
         title: `[AGY Remote · ${label}] ${title}`,
         summary: typeof data.latestReply === 'string' && data.latestReply ? data.latestReply.slice(0, 300) : `${title} (${label})`,
-        promptContext: `任务: ${title}\n对话 ID: ${convId || 'N/A'}\n链接: ${link}`,
-        projectId: typeof data.projectId === 'string' ? data.projectId : '',
+        promptContext: `任务: ${title}${projLabel ? `\n项目: ${projLabel}` : ''}\n对话 ID: ${convId || 'N/A'}\n链接: ${link}`,
+        projectId,
         conversationId: convId,
       };
     });
@@ -453,6 +523,10 @@ export class HostServer {
         }),
     });
     this.agyBridge = new AgyRemoteEventBridge(this.db, this.bus, pluginEngine, this.agyRuntime, this.pluginTriggers);
+    pluginEngine.attachConnectorsReloader(() => {
+      this.connectors.reloadPlugins();
+    });
+    this.connectors.startWatching();
     this.rpc = new RpcRouter({
       db: this.db,
       auth: this.auth,
@@ -630,7 +704,12 @@ export class HostServer {
     if (startScheduler) {
       recoverInterruptedRuns(this.db, this.bus, {
         ledger: this.kernel.pendingWorkLedger,
-        resumeAgent: ({ agentId, userId, prompt, role, resumeAttempts }) => {
+        resumeAgent: ({ agentId, userId, prompt, role, resumeAttempts, interruptedEntries }) => {
+          // A group resumes with the members that were working. A turn cut off before it had speakers
+          // is routed by the mentions in its prompt instead.
+          const groupSpeakerIds = interruptedEntries.some((e) => e.kind === 'turn' && !e.speakerIds)
+            ? []
+            : [...new Set(interruptedEntries.flatMap((e) => e.speakerIds ?? []))];
           const recoveredAtMs = Date.now();
           const trigger = () => {
             if (!this.db.db.open || this.kernel.pendingWorkLedger.shuttingDown) return;
@@ -646,7 +725,11 @@ export class HostServer {
             console.log(
               `[rokbot-host] Resuming interrupted work for agent ${agentId} (attempt ${resumeAttempts}/${DEFAULT_MAX_RESUME_ATTEMPTS})`,
             );
-            void this.kernel.runHiddenTurn(agentId, userId, prompt, { role, resumeAttempts });
+            void this.kernel.runHiddenTurn(agentId, userId, prompt, {
+              role,
+              resumeAttempts,
+              ...(groupSpeakerIds.length > 0 ? { groupSpeakerIds } : {}),
+            });
           };
           if (this.recoveryResumeDelayMs <= 0) {
             trigger();
@@ -693,11 +776,13 @@ export class HostServer {
     this.scheduler.stop();
     this.kernel.proactive.stop();
     this.kernel.backgroundWatchdog.stop();
+    this.connectors.stopWatching();
     this.updates.stop();
     this.agyBridge.stop();
     await this.tailcat.close().catch(() => {});
     this.modelOAuth.close();
     unregisterExternalOAuthResolver(this.db.dataDir);
+    unregisterExternalAdminMediaResolver(this.db.dataDir);
     this.agyRuntime.tunnelHub.closeAll();
     this.agyRuntime.tailcatForwarder.closeAll();
     await this.agyRuntime.localProxy.stop();
@@ -741,14 +826,6 @@ export class HostServer {
       60_000,
       'too many invite attempts; retry later',
     );
-    const invites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
-    const resolution = resolveInviteToken(invites, token);
-    if (!resolution.ok) {
-      throw new HttpError(resolution.status, resolution.message, undefined, {
-        error: resolution.message,
-        reason: resolution.reason,
-      });
-    }
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const username = typeof body.username === 'string' ? body.username.trim() : '';
     const password = typeof body.password === 'string' ? body.password : '';
@@ -757,21 +834,33 @@ export class HostServer {
     const rawDeviceName = typeof body.deviceName === 'string' ? body.deviceName.trim() : '';
     const safeDeviceName = (rawDeviceName || 'Web Browser').slice(0, 80);
 
-    const user = this.auth.createUser({
-      username,
-      displayName: displayName || username,
-      password,
-      role: resolution.role,
+    // Atomic check-and-increment + user creation inside a single SQLite transaction (prevents maxUses TOCTOU race)
+    const redeemTx = this.db.db.transaction(() => {
+      const latestInvites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
+      const resolution = resolveInviteToken(latestInvites, token);
+      if (!resolution.ok) {
+        throw new HttpError(resolution.status, resolution.message, undefined, {
+          error: resolution.message,
+          reason: resolution.reason,
+        });
+      }
+      const createdUser = this.auth.createUser({
+        username,
+        displayName: displayName || username,
+        password,
+        role: resolution.role,
+      });
+      this.db.setJsonScope(
+        'invite_tokens',
+        latestInvites.map((i) => (i.id === resolution.invite.id ? { ...i, uses: (i.uses ?? 0) + 1 } : i)),
+      );
+      return { user: createdUser, invite: resolution.invite };
     });
-    const latestInvites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
-    this.db.setJsonScope(
-      'invite_tokens',
-      latestInvites.map((i) => (i.id === resolution.invite.id ? { ...i, uses: (i.uses ?? 0) + 1 } : i)),
-    );
+    const { user, invite: redeemedInvite } = redeemTx();
     this.db.recordSecurityAudit({
       eventType: 'invite_redeemed',
       actorUserId: user.id,
-      targetId: resolution.invite.id,
+      targetId: redeemedInvite.id,
       remoteIp,
       outcome: 'allowed',
       detail: { username: user.username, role: user.role },
@@ -925,6 +1014,8 @@ export class HostServer {
           boxManager: this.boxManager,
           scheduler: this.scheduler,
           connectors: this.connectors,
+          oauth: this.oauth,
+          composio: this.composio,
           cuaRelay: this.cuaRelay,
           updates: this.updates,
           boxUpdater: this.boxUpdater,
@@ -1113,6 +1204,10 @@ export class HostServer {
       if (pathname === '/oauth/callback' && method === 'GET') {
         const state = url.searchParams.get('state') ?? '';
         const code = url.searchParams.get('code') ?? '';
+        const connectedAccountId =
+          url.searchParams.get('connectedAccountId') ??
+          url.searchParams.get('connected_account_id') ??
+          undefined;
         const oauthErr = url.searchParams.get('error') ?? '';
         const oauthErrDesc = url.searchParams.get('error_description') ?? '';
         const renderOAuthHtml = (opts: {
@@ -1124,11 +1219,15 @@ export class HostServer {
           postMessageType: 'rokbot-model-oauth-callback' | 'rokbot-oauth-callback';
           postMessageExtra?: Record<string, unknown>;
           deepLinkUrl?: string;
+          autoDeepLink?: boolean;
         }) => {
           const safeTitle = escapeHtml(opts.title);
           const safeDetail = escapeHtml(opts.detail);
           const safeProvider = escapeHtml(opts.providerLabel ?? '');
           const safeDeepLink = opts.deepLinkUrl ? escapeHtml(opts.deepLinkUrl) : '';
+          const safeDeepLinkJs = opts.deepLinkUrl
+            ? JSON.stringify(opts.deepLinkUrl).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')
+            : 'null';
           const payload = JSON.stringify({
             type: opts.postMessageType,
             ok: opts.ok,
@@ -1166,11 +1265,19 @@ export class HostServer {
   </div>
   <script>
     (function () {
+      var hasOpener = false;
       try {
         if (window.opener && typeof window.opener.postMessage === 'function') {
-          window.opener.postMessage(${payload}, window.location.origin);
+          hasOpener = true;
+          window.opener.postMessage(${payload}, '*');
         }
       } catch (e) {}
+      var dl = ${safeDeepLinkJs};
+      if (!hasOpener && ${opts.autoDeepLink ? 'true' : 'false'} && dl) {
+        try {
+          setTimeout(function () { window.location.href = dl; }, 120);
+        } catch (e) {}
+      }
     })();
   </script>
 </body>
@@ -1214,10 +1321,12 @@ export class HostServer {
           return;
         }
 
+        const pendingMeta = state ? this.oauth.getPendingStateMeta(state) : null;
         const acceptHeader = String(req.headers.accept ?? '').toLowerCase();
         const prefersJson = acceptHeader.includes('application/json') && !acceptHeader.includes('text/html');
         if (oauthErr) {
           const detail = oauthErrDesc ? `${oauthErr}: ${oauthErrDesc}` : oauthErr;
+          if (state) this.oauth.recordFailedCallback(state, detail);
           if (prefersJson) {
             sendJson(res, 400, { ok: false, error: oauthErr, ...(oauthErrDesc ? { errorDescription: oauthErrDesc } : {}) });
             return;
@@ -1231,13 +1340,19 @@ export class HostServer {
             postMessageType: 'rokbot-oauth-callback',
             postMessageExtra: { state, error: detail, status: 'error' },
             deepLinkUrl: dl,
+            autoDeepLink: pendingMeta?.returnTo === 'client',
           });
           return;
         }
 
         const label = url.searchParams.get('label') ?? undefined;
         try {
-          const result = await this.oauth.completeCallback({ state, code, label });
+          const result = await this.oauth.completeCallback({
+            state,
+            code,
+            label,
+            connectedAccountId,
+          });
           if (prefersJson) {
             sendJson(res, 200, result);
             return;
@@ -1254,14 +1369,15 @@ export class HostServer {
               connectorId: result.connectorId,
               accountId: result.accountId,
               state,
-              code,
               status: 'success',
             },
             deepLinkUrl: dl,
+            autoDeepLink: result.returnTo === 'client',
           });
         } catch (err) {
-          if (prefersJson) throw err;
           const msg = err instanceof Error ? err.message : String(err);
+          if (state) this.oauth.recordFailedCallback(state, msg);
+          if (prefersJson) throw err;
           const st = err instanceof HttpError ? err.status : 400;
           renderOAuthHtml({
             statusCode: st,
@@ -1555,14 +1671,36 @@ export class HostServer {
             sourceIp: req.socket.remoteAddress ?? null,
           });
         } else {
-          const targetAgentId = row.agent_id
-            ? String(row.agent_id)
-            : typeof parsed.agentId === 'string' && parsed.agentId.trim()
-              ? parsed.agentId.trim()
-              : 'main';
-          const ag =
-            this.db.getAgentRecord(targetAgentId) ??
-            (!row.agent_id ? this.db.listAgentRecordsForUser('', 'admin')[0] ?? null : null);
+          const hookOwnerId = row.owner_user_id
+            ? String(row.owner_user_id)
+            : this.db.getFirstAdminUser()?.id ?? null;
+          let ag = row.agent_id ? this.db.getAgentRecord(String(row.agent_id)) : null;
+          if (!row.agent_id && hookOwnerId) {
+            const requestedAgentId =
+              typeof parsed.agentId === 'string' && parsed.agentId.trim() ? parsed.agentId.trim() : '';
+            if (requestedAgentId) {
+              const candidate = this.db.getAgentRecord(requestedAgentId);
+              if (candidate && candidate.ownerUserId === hookOwnerId) {
+                ag = candidate;
+              }
+            }
+            if (!ag) {
+              ag =
+                (this.db.db
+                  .prepare('SELECT * FROM agents WHERE owner_user_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+                  .get(hookOwnerId) as Record<string, unknown> | undefined)
+                  ? this.db.getAgentRecord(
+                      String(
+                        (
+                          this.db.db
+                            .prepare('SELECT id FROM agents WHERE owner_user_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+                            .get(hookOwnerId) as { id: string }
+                        ).id,
+                      ),
+                    )
+                  : null;
+            }
+          }
           if (ag) {
             const rawPrompt =
               typeof parsed.prompt === 'string' && parsed.prompt.trim()
@@ -1656,6 +1794,26 @@ export class HostServer {
         if (!rec || !rec.avatarPath) {
           throw notFound('avatar not found');
         }
+        const sigParam = url.searchParams.get('sig');
+        const verParam = url.searchParams.get('v') ?? String(rec.avatarVersion);
+        let authorizedAvatar = this.db.verifyAvatarSig(agentId, verParam, sigParam);
+        if (!authorizedAvatar) {
+          try {
+            const devAuth = this.auth.authenticateDeviceRequest(req);
+            authorizedAvatar =
+              rec.ownerUserId === devAuth.user.id || devAuth.user.role === 'admin';
+          } catch {
+            try {
+              const admAuth = this.auth.authenticateAdminSession(req, false);
+              authorizedAvatar = admAuth.user.role === 'admin';
+            } catch {
+              authorizedAvatar = false;
+            }
+          }
+        }
+        if (!authorizedAvatar) {
+          throw notFound('avatar not found');
+        }
         const resolvedRoot = path.resolve(this.db.agentsDir) + path.sep;
         const resolvedPath = path.resolve(rec.avatarPath);
         if (!resolvedPath.startsWith(resolvedRoot) || !fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
@@ -1744,6 +1902,13 @@ export class HostServer {
       const auth = this.auth.authenticateDeviceRequest(req);
 
       if (pathname === '/web/api/change-password' && method === 'POST') {
+        const ip = req.socket?.remoteAddress || 'unknown';
+        this.rateLimiter.consumeOrThrow(
+          `web-chpw:${auth.user.id}:${ip}`,
+          10,
+          15 * 60_000,
+          'too many password change attempts',
+        );
         const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
         const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
         const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
@@ -1754,6 +1919,7 @@ export class HostServer {
           throw badRequest('newPassword must be 8..128 characters');
         }
         this.db.updateUserPassword(auth.user.id, hashPassword(newPassword));
+        this.db.deleteAdminSessionsForUser(auth.user.id, null);
         if (body.revokeOtherDevices === true && auth.device?.id) {
           this.db.revokeOtherDevices(auth.user.id, auth.device.id);
         }
@@ -1873,6 +2039,7 @@ export class HostServer {
             localExec: this.localExec,
             agyRuntime: this.agyRuntime,
             oauth: this.oauth,
+            composio: this.composio,
             modelOAuth: this.modelOAuth,
             linkPreview: this.linkPreview,
             updates: this.updates,

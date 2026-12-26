@@ -181,8 +181,6 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private const val MAX_STANDARD_UPLOAD_BYTES = 25L * 1024L * 1024L
-private const val MAX_VIDEO_UPLOAD_BYTES = 200L * 1024L * 1024L
 private const val STALE_OPEN_TASK_MS = 24L * 60L * 60L * 1000L
 private const val STALE_IN_PROGRESS_TASK_MS = 6L * 60L * 60L * 1000L
 private const val RECENT_SENT_TTL_MS = 10L * 60L * 1000L
@@ -621,11 +619,38 @@ internal object ChatTranscriptLayoutRules {
         return localDisplacementPx > moveSlopPx || windowDisplacementPx > moveSlopPx
     }
 
+    /**
+     * Constant bottom clearance reserved above `bottom_dock` for the floating suggestions strip
+     * (`36.dp` strip + `8.dp` breathing margin), matching Desktop's fixed `52px` transcript footer.
+     * Because this clearance is invariant, toggling suggestions causes zero layout shift in any state.
+     */
+    const val FLOATING_BOTTOM_CLEARANCE_DP: Float = 44f
+
+    /**
+     * Normal conversation-flow height of `LivingBotActivityRow` (`28.dp` avatar + `6.dp` top +
+     * `2.dp` bottom margin) when active directly above the reserved suggestions clearance.
+     * Occupies `0.dp` when idle so the living Bot never shares or collides with the suggestions strip.
+     */
+    const val ACTIVITY_STATUS_SLOT_HEIGHT_DP: Float = 36f
+
+    /** Total constant idle bottom reservation above `bottom_dock` (suggestions strip clearance only). */
+    const val TOTAL_BOTTOM_RESERVED_DP: Float = FLOATING_BOTTOM_CLEARANCE_DP
+
     fun computeExtraBottomClearanceDp(
         hasFloatingOverlay: Boolean,
         isSendingOrReceiving: Boolean,
         hasActivityIndicator: Boolean = isSendingOrReceiving
-    ): Float = if (hasFloatingOverlay || isSendingOrReceiving || hasActivityIndicator) 12f else 28f
+    ): Float = FLOATING_BOTTOM_CLEARANCE_DP
+
+    fun computeActivityFooterSlotHeightDp(
+        isMultiSelect: Boolean,
+        showActivityIndicator: Boolean
+    ): Float = if (!isMultiSelect && showActivityIndicator) ACTIVITY_STATUS_SLOT_HEIGHT_DP else 0f
+
+    fun computeJumpFabBottomPaddingDp(
+        measuredDockHeightDp: Float,
+        hasFloatingOverlay: Boolean
+    ): Float = measuredDockHeightDp + if (hasFloatingOverlay) 44f else 12f
 }
 
 internal sealed interface ChatRowModel {
@@ -910,31 +935,47 @@ private fun ChatLivingActivityFooterSlot(
         )
     }
     val showActivityIndicator = pacingOutput.visible && !isMultiSelect
+    val reducedMotion = LocalReducedMotion.current
     LaunchedEffect(showActivityIndicator) {
         onVisibilityChange(showActivityIndicator)
     }
-    androidx.compose.animation.AnimatedVisibility(
+    AnimatedVisibility(
         visible = showActivityIndicator,
-        enter = expandVertically(
-            expandFrom = Alignment.Top,
-            animationSpec = tween(180, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))
-        ) + fadeIn(tween(180)),
-        exit = shrinkVertically(
-            shrinkTowards = Alignment.Top,
-            animationSpec = tween(180, easing = CubicBezierEasing(0.4f, 0f, 1f, 1f))
-        ) + fadeOut(tween(150))
+        enter = if (reducedMotion) {
+            fadeIn(tween(120))
+        } else {
+            expandVertically(
+                expandFrom = Alignment.Top,
+                animationSpec = tween(180, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))
+            ) + fadeIn(tween(180))
+        },
+        exit = if (reducedMotion) {
+            fadeOut(tween(100))
+        } else {
+            shrinkVertically(
+                shrinkTowards = Alignment.Top,
+                animationSpec = tween(160, easing = CubicBezierEasing(0.4f, 0f, 1f, 1f))
+            ) + fadeOut(tween(140))
+        }
     ) {
-        LivingBotActivityRow(
-            agent = agent,
-            allAgents = allAgents,
-            gatewayUrl = gatewayUrl,
-            activeGroupMembers = activeGroupMembers,
-            expression = pacingOutput.expression,
-            semanticLabel = pacingOutput.semanticLabel,
-            elapsedMs = pacingOutput.elapsedMs,
-            isCovered = isCovered,
-            hapticsEnabled = hapticsEnabled
-        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = ChatTranscriptLayoutRules.ACTIVITY_STATUS_SLOT_HEIGHT_DP.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            LivingBotActivityRow(
+                agent = agent,
+                allAgents = allAgents,
+                gatewayUrl = gatewayUrl,
+                activeGroupMembers = activeGroupMembers,
+                expression = pacingOutput.expression,
+                semanticLabel = pacingOutput.semanticLabel,
+                elapsedMs = pacingOutput.elapsedMs,
+                isCovered = isCovered,
+                hapticsEnabled = hapticsEnabled
+            )
+        }
     }
 }
 
@@ -1080,9 +1121,7 @@ fun ChatScreen(
         homeState.agents.find { it.id == agentId } ?: AgentSummary(id = agentId, name = agentId)
     }
     val otherUnreadCount = remember(homeState.agents, agentId) {
-        homeState.agents.count { a ->
-            a.id != agentId && !a.isHiddenFromSidebar && (a.hasUnread || a.unreadCount > 0)
-        }
+        TranscriptNormalizer.countOtherUnreadAgents(homeState.agents, agentId)
     }
     val timeZone = homeState.hostSettings.userTimeZone.takeIf { homeState.hostSettings.userTimeZoneOverride }
     val isRunning = agent.isRunning || agent.isComposingMessage
@@ -2082,26 +2121,10 @@ fun ChatScreen(
                     )
                 }
 
-                val isVideo = metaMime?.startsWith("video/", ignoreCase = true) == true ||
-                    listOf(".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mpeg", ".mpg", ".ogv")
-                        .any { metaName.lowercase(Locale.US).endsWith(it) }
-                val limitBytes = if (isVideo) MAX_VIDEO_UPLOAD_BYTES else MAX_STANDARD_UPLOAD_BYTES
-
                 if (metaSize == 0L) {
                     composerAttachments.removeAll { it.id == itemId }
                     RokBotHaptics.reject(hostView)
                     Toast.makeText(context, trZh(isZh, "无法发送空文件（0 B）", "Cannot attach an empty file (0 B)"), Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
-                if (metaSize > limitBytes) {
-                    composerAttachments.removeAll { it.id == itemId }
-                    RokBotHaptics.reject(hostView)
-                    val limitMb = limitBytes / (1024L * 1024L)
-                    Toast.makeText(
-                        context,
-                        trZh(isZh, "文件超过 ${limitMb} MB 上限", "File exceeds the $limitMb MB limit"),
-                        Toast.LENGTH_SHORT
-                    ).show()
                     return@launch
                 }
 
@@ -2980,6 +3003,7 @@ fun ChatScreen(
                     true
                 }
                 is ChatLinkRoute.InAppOther -> {
+                    RokBotHaptics.tick(hostView)
                     NativeActivityLauncher.launchSettingsDeepLink(context, route.url) ||
                         currentParentInAppLinkHandler?.invoke(route.url) == true
                 }
@@ -3237,42 +3261,31 @@ fun ChatScreen(
                     ) { constraints ->
                         val looseConstraints = constraints.copy(minWidth = 0, minHeight = 0)
                         val dockPlaceables = subcompose("bottom_dock") {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                if (!isMultiSelect) {
-                                    ComposerFloatingOverlayHost(
-                                        state = composerFloatingOverlayState,
+                            if (!isMultiSelect) {
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    Box(
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp)
-                                            .padding(bottom = 2.dp)
-                                    )
-                                    Box(modifier = Modifier.fillMaxWidth()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .matchParentSize()
-                                                .background(
-                                                    Brush.verticalGradient(
-                                                        colorStops = arrayOf(
-                                                            0.0f to Color.Transparent,
-                                                            0.18f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.58f else 0.62f),
-                                                            0.46f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.88f else 0.90f),
-                                                            0.74f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.97f else 0.98f),
-                                                            1.0f to colors.bgPaper
-                                                        )
+                                            .matchParentSize()
+                                            .background(
+                                                Brush.verticalGradient(
+                                                    colorStops = arrayOf(
+                                                        0.0f to Color.Transparent,
+                                                        0.18f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.58f else 0.62f),
+                                                        0.46f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.88f else 0.90f),
+                                                        0.74f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.97f else 0.98f),
+                                                        1.0f to colors.bgPaper
                                                     )
                                                 )
-                                        )
-                                        Column(modifier = Modifier.fillMaxWidth()) {
-                                            PluginSlotHost(
-                                                slotName = "chat.composer.actions",
-                                                repository = repository,
-                                                agentId = agentId,
-                                                onInsertText = ::insertTextIntoComposer
                                             )
-                                            ComposerBar(
+                                    )
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        PluginSlotHost(
+                                            slotName = "chat.composer.actions",
+                                            repository = repository,
+                                            agentId = agentId,
+                                            onInsertText = ::insertTextIntoComposer
+                                        )
+                                        ComposerBar(
                                             agent = agent,
                                             allAgents = homeState.agents,
                                             gatewayUrl = gatewayUrl,
@@ -3507,10 +3520,22 @@ fun ChatScreen(
                                             imePaddingEnabled = !showFindBar,
                                             hasHistory = chatState.entries.isNotEmpty(),
                                             conversationTurnKey = "$lastEntryId|${quoteState?.entryId.orEmpty()}"
-                                            )
-                                        }
+                                        )
                                     }
                                 }
+                            }
+                        }.map { it.measure(looseConstraints) }
+
+                        // Floating suggestions / mention / emoji overlay measured separately from bottom_dock
+                        // so showing or hiding suggestions never alters measuredDockHeightPx or shifts LazyColumn.
+                        val floatingOverlayPlaceables = subcompose("floating_overlay") {
+                            if (!isMultiSelect) {
+                                ComposerFloatingOverlayHost(
+                                    state = composerFloatingOverlayState,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp)
+                                )
                             }
                         }.map { it.measure(looseConstraints) }
 
@@ -4260,7 +4285,16 @@ fun ChatScreen(
                                 }
 
                                 // Floating jump-to-bottom FAB kept outside bottom_dock so showing/hiding
-                                // never changes LazyColumn contentPadding or triggers scroll jank.
+                                // never changes LazyColumn contentPadding or triggers scroll jank; lifts
+                                // smoothly above the floating suggestions strip when visible.
+                                val jumpFabBottomPad by animateDpAsState(
+                                    targetValue = ChatTranscriptLayoutRules.computeJumpFabBottomPaddingDp(
+                                        measuredDockHeightDp = measuredDockHeightDp.value,
+                                        hasFloatingOverlay = composerFloatingOverlayState.hasVisibleOverlay
+                                    ).dp,
+                                    animationSpec = tween(170),
+                                    label = "jump_fab_bottom_pad"
+                                )
                                 ChatJumpToBottomFab(
                                     listState = listState,
                                     jumpThresholdPx = jumpThresholdPx,
@@ -4282,7 +4316,7 @@ fun ChatScreen(
                                     },
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
-                                        .padding(bottom = measuredDockHeightDp + 6.dp)
+                                        .padding(bottom = jumpFabBottomPad)
                                         .zIndex(2f)
                                 )
                             }
@@ -4293,6 +4327,12 @@ fun ChatScreen(
                             overlayPlaceables.forEach { it.placeRelative(0, 0) }
                             dockPlaceables.forEach { placeable ->
                                 placeable.placeRelative(0, constraints.maxHeight - placeable.height)
+                            }
+                            floatingOverlayPlaceables.forEach { placeable ->
+                                placeable.placeRelative(
+                                    0,
+                                    (constraints.maxHeight - measuredDockHeightPx - placeable.height).coerceAtLeast(0)
+                                )
                             }
                         }
                     }
@@ -5985,7 +6025,7 @@ private fun LivingBotActivityRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 4.dp, bottom = 2.dp),
+            .padding(top = 6.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -7602,7 +7642,7 @@ private fun extractCanvasIdFromLink(rawUrl: String): String? {
     val trimmed = rawUrl.trim()
     val patterns = listOf(
         Regex("^canvas://([^/?#\\s]+)", RegexOption.IGNORE_CASE),
-        Regex("^(?:rokbot|rokbot)://(?:app/v\\d+/)?canvas/([^/?#\\s]+)", RegexOption.IGNORE_CASE),
+        Regex("^(?:rokbot|rokbot-local|grokbot|sand)://(?:app/v\\d+/)?canvas/([^/?#\\s]+)", RegexOption.IGNORE_CASE),
         Regex("/canvas/app/([^/?#\\s]+)", RegexOption.IGNORE_CASE)
     )
     for (p in patterns) {

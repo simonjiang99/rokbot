@@ -318,9 +318,9 @@ public enum RokBotDeepLink: Sendable, Equatable {
             return "about"
         case "avatar-style":
             return "avatar-style"
-        case "computer", "computers", "remote-desktop", "bot-computer", "local-execution", "egress":
+        case "computer", "computers", "remote-desktop", "bot-computer", "local-execution", "egress", "cua", "cua-driver", "desktop-control":
             return "computers"
-        case "plugins", "coding-agents", "cua-driver":
+        case "plugins", "coding-agents":
             return "plugins"
         case "coding-workbench":
             return "coding-workbench"
@@ -373,9 +373,15 @@ public final class AppSessionViewModel {
     private var tailPrefetchTimestamps: [String: Date] = [:]
     private var tailPrefetchInFlight: Set<String> = []
     private var deferredRefreshTask: Task<Void, Never>?
+    private var lastMarkReadSentAt: [String: Date] = [:]
 
     public var appearance: AppAppearance = .system
     public var language: AppLanguage = .system
+    private var languageManuallySet: Bool = false
+
+    public var effectiveLocaleCode: String {
+        L10n.effectiveLocaleCode(for: language)
+    }
     public var globalAvatarStyle: BotAvatarStyle = .orb
     public var botColorInChat: Bool = false
     public var streamingReplies: Bool = false
@@ -390,15 +396,31 @@ public final class AppSessionViewModel {
     public static let foregroundOfflineGraceSeconds: TimeInterval = 8.0
     public var activeChatAgentId: String? {
         didSet {
+            home.setActiveChatAgentId(activeChatAgentId)
             if let agentId = activeChatAgentId, !agentId.isEmpty {
                 markNotificationsReadForAgent(agentId)
             }
+        }
+    }
+
+    func syncActiveChatReadDebounced(agentId: String, force: Bool = false) {
+        guard !agentId.isEmpty, isPaired else { return }
+        let now = Date()
+        if !force, let prev = lastMarkReadSentAt[agentId], now.timeIntervalSince(prev) < 0.5 {
+            return
+        }
+        lastMarkReadSentAt[agentId] = now
+        let httpRef = http
+        Task {
+            try? await httpRef.markAgentRead(id: agentId)
+            try? await httpRef.markAgentViewed(id: agentId)
         }
     }
     public var pendingJumpEntryId: String?
     public var pendingChatSearchAgentId: String?
     public var isSettingsPresented: Bool = false
     public var settingsDeepLinkAnchor: String?
+    public var settingsDeepLinkDestination: String?
     public var isAboutOnlyPresented: Bool = false
     public var isConnectorsPresented: Bool = false
     public var isPluginsPresented: Bool = false
@@ -473,13 +495,16 @@ public final class AppSessionViewModel {
 
     public func bootstrap() async {
         appearance = await store.loadAppearance()
-        language = await store.loadLanguage()
+        let savedLanguage = await store.loadLanguage()
+        if !languageManuallySet {
+            language = savedLanguage
+            L10n.language = savedLanguage
+        }
         globalAvatarStyle = await store.loadGlobalAvatarStyle()
         hapticsEnabled = await store.loadHapticsEnabled()
         botColorInChat = await store.loadBotColorInChat()
         streamingReplies = await store.loadStreamingReplies()
         RokBotHaptics.isEnabled = hapticsEnabled
-        L10n.language = language
 
         await http.setUnauthorizedHandler { [weak self] in
             await MainActor.run {
@@ -515,6 +540,7 @@ public final class AppSessionViewModel {
     }
 
     public func setLanguage(_ newLanguage: AppLanguage) {
+        languageManuallySet = true
         language = newLanguage
         L10n.language = newLanguage
         Task { try? await store.saveLanguage(newLanguage) }
@@ -713,8 +739,17 @@ public final class AppSessionViewModel {
         isConnectorsPresented = false
         isPluginsPresented = false
         isAvatarStylePresented = false
+        let deviceId = account.deviceId.isEmpty ? getOrCreateInstallId() : account.deviceId
+        let user = PairUser(
+            id: nil,
+            username: account.username.isEmpty ? nil : account.username,
+            displayName: account.displayName.isEmpty ? nil : account.displayName,
+            role: account.role.isEmpty ? nil : account.role
+        )
+        let profile = HostProfile(gatewayUrl: baseURL.absoluteString, deviceId: deviceId, user: user)
+
         home.reset()
-        await home.configure(hostId: SavedAccount.makeId(hostUrl: account.hostUrl, username: account.username))
+        await home.configure(hostId: profile.hostId)
         notifications = []
         unreadNotificationIds = []
         hasUnreadNotification = false
@@ -733,14 +768,6 @@ public final class AppSessionViewModel {
         tailPrefetchInFlight.removeAll()
         deferredRefreshTask?.cancel()
 
-        let deviceId = account.deviceId.isEmpty ? getOrCreateInstallId() : account.deviceId
-        let user = PairUser(
-            id: nil,
-            username: account.username.isEmpty ? nil : account.username,
-            displayName: account.displayName.isEmpty ? nil : account.displayName,
-            role: account.role.isEmpty ? nil : account.role
-        )
-        let profile = HostProfile(gatewayUrl: baseURL.absoluteString, deviceId: deviceId, user: user)
         try? secrets.saveSecret(token, forAccount: profile.hostId)
         try? await store.saveHostProfile(profile)
 
@@ -805,10 +832,24 @@ public final class AppSessionViewModel {
 
     public func removeSavedAccount(id: String) async {
         var list = await store.loadSavedAccounts()
+        let removed = list.first(where: { $0.id == id })
         list.removeAll { $0.id == id }
         self.savedAccounts = list
         try? await store.saveSavedAccounts(list)
         try? secrets.deleteSecret(forAccount: Self.savedAccountTokenKey(for: id))
+        await store.purgeHostData(hostId: id)
+        if let removed {
+            let deviceId = removed.deviceId.isEmpty ? getOrCreateInstallId() : removed.deviceId
+            let user = PairUser(
+                id: nil,
+                username: removed.username.isEmpty ? nil : removed.username,
+                displayName: removed.displayName.isEmpty ? nil : removed.displayName,
+                role: removed.role.isEmpty ? nil : removed.role
+            )
+            let profile = HostProfile(gatewayUrl: removed.hostUrl, deviceId: deviceId, user: user)
+            await store.purgeHostData(hostId: profile.hostId)
+            try? secrets.deleteSecret(forAccount: profile.hostId)
+        }
     }
 
     public func signOut(revokeOnHost: Bool = false) async {
@@ -1945,6 +1986,11 @@ public final class AppSessionViewModel {
         case "agent-upserted":
             if let agentJson = event.payload["agent"] ?? Optional(event.payload),
                let agent = AgentSummary(json: agentJson) {
+                if agent.id == activeChatAgentId,
+                   !home.isExplicitlyUnread(agent.id),
+                   (agent.hasUnread || agent.unreadCount > 0 || (agent.lastMessageAt ?? 0) > agent.lastViewedAt) {
+                    syncActiveChatReadDebounced(agentId: agent.id)
+                }
                 home.upsertAgent(agent)
                 if agent.id != activeChatAgentId, (agent.hasUnread || agent.unreadCount > 0 || (agent.lastMessageAt ?? 0) > 0) {
                     prefetchAgentTailReadOnlyIfStale(agent: agent)

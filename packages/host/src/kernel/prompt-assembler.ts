@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { BoxMode, ModelRoutingConfig } from '@rokbot/protocol';
+import type { BoxMode, ModelRoutingConfig, ScenarioKey } from '@rokbot/protocol';
 import { getPluginEngine } from '../plugins/engine.js';
 import { getConfiguredMediaCapabilities } from '../server/external-services.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
+import { modelSupportsNativeVision } from './model-catalog.js';
 
 export type PromptRole = 'parent' | 'automation' | 'generalPurpose' | 'computerUse' | 'browserUse';
 
@@ -31,9 +32,8 @@ export const LOCAL_MODEL_IDENTITY_PROMPT_LINE = [
 ].join(' ');
 
 export const VOICE_CALL_DIRECTIVE = [
-  "Voice calls are enabled. A hidden turn that introduces itself as the user's active voice call request is the one exception to SendToUser being your only voice: while the caller is on the line, your plain assistant text on that turn is read aloud to them, and a SendToUser message is not.",
-  'On such a turn, give the spoken answer as plain text (concise spoken prose, NO markdown formatting, NO raw URLs) and do not also put it in SendToUser. Use SendToUser there only for something that must appear on screen, such as a link or file they asked for.',
-  'Every other turn follows the normal SendToUser rule.',
+  'Voice calls are enabled. During an active voice call turn, reply directly in concise spoken plain text (NO markdown formatting, NO raw URLs) so the Host reads it aloud.',
+  'Do not duplicate your spoken answer in SendToUser; only call SendToUser during a voice call if something must appear visually on screen (such as a link or file).',
 ].join(' ');
 
 export const ROKBOT_APP_UI_DIRECTIVE_MARKER = '## RokBot app UI & settings links';
@@ -151,6 +151,7 @@ export function buildRokBotAppUiDirective(publicUrl?: string, opts?: { boxMode?:
     '### 2. Skills drawer, connectors & in-app actions (universal links)',
     '- `[技能](sand-skill:list)` (expands the current Bot right drawer directly to 技能 / Skills; for a specific skill use `sand-skill:<skillId>`)',
     '- `[插件与连接器](rokbot://app/v1/connectors?tab=catalog)`, `[桌面控制 (CUA)](rokbot://app/v1/connectors?tab=cua)`, `[账号授权](rokbot://app/v1/connectors?tab=accounts)`, `[工具权限](rokbot://app/v1/connectors?tab=permissions)`',
+    '- When the user asks to connect a third-party app (e.g. Gmail, Google Calendar, Notion, Slack, Feishu/Lark, GitHub, Linear, Jira, Figma, Telegram, Stripe), call `request_connector_auth` to display an interactive authorization card directly in chat.',
     actionLine,
     '- `[全局搜索](rokbot://app/v1/search)`, `[打开画布](rokbot://app/v1/canvas/<canvasId>)`, `[Bot 名](rokbot://app/v1/agent/<agentId>)`',
     ...adminSection,
@@ -173,7 +174,11 @@ function formatModelLabel(modelRaw: unknown, providerNameRaw?: unknown): string 
   return provider ? `\`${model}\` (${provider})` : `\`${model}\``;
 }
 
-export function modelIdentityDirective(config: ModelRoutingConfig | null | undefined, botId?: string): string | null {
+export function modelIdentityDirective(
+  config: ModelRoutingConfig | null | undefined,
+  botId?: string,
+  scenario?: ScenarioKey,
+): string | null {
   if (!config || typeof config !== 'object') return null;
   const resolveProfile = (profileId?: string) => {
     if (!profileId) return null;
@@ -192,10 +197,19 @@ export function modelIdentityDirective(config: ModelRoutingConfig | null | undef
   const fallbacks = [...new Set((config.defaultRoute?.fallbacks ?? []).map((f) => labelForRoute(f.profileId)).filter(Boolean))];
   const botRoutes = [...new Set(Object.values(config.botRoutes ?? {}).map((r) => labelForRoute(r.profileId)).filter((l) => l && l !== primary))];
   const botOverride = botId && config.botRoutes?.[botId] ? labelForRoute(config.botRoutes[botId]!.profileId) : '';
+  const scenarioOverride =
+    scenario && config.scenarioRoutes?.[scenario]
+      ? labelForRoute(config.scenarioRoutes[scenario]!.profileId)
+      : '';
 
   const lines = [`Model configuration for this RokBot deployment: the default chat model is ${primary}.`];
   if (botOverride && botOverride !== primary) {
     lines.push(`This bot's configured route uses ${botOverride}.`);
+  }
+  if (scenarioOverride && scenarioOverride !== (botOverride || primary)) {
+    lines.push(
+      `This ${scenario} turn is served by the configured "${scenario}" scenario route using ${scenarioOverride}. When asked which model is answering right now, report ${scenarioOverride}.`,
+    );
   }
   if (fallbacks.length > 0) {
     lines.push(`If it is unavailable, requests fall back to ${fallbacks.join(', ')}.`);
@@ -235,7 +249,7 @@ const CODEX_CODING_GUIDANCE = [
 export const GROUP_CHAT_RULES_SECTION = [
   '## Group chat rules',
   '1. **Reply-first & silence discipline**: A group turn is shared with other bots and the user. Answer directly from your own persona and expertise when mentioned or selected. If another teammate already answered completely and you have nothing concrete to add, stay silent (end the turn with `(no reply needed)` — it will be suppressed cleanly).',
-  '2. Address teammates clearly with `@Name` only when delegating or handing off work; avoid gratuitous @mentions that trigger extra turns.',
+  '2. **Coordinate in this room**, where the user can follow it. To hand a step to another member, post it here with their full `@Name`; they answer on their own turn, and you get another turn when they `@Name` you back. When you finish a step you were handed, post the result here and `@Name` whoever handed it to you. An `@Name` always wakes that member, so never use one just to acknowledge, thank, or refer to someone.',
   '3. Never impersonate another teammate bot or forge `[OtherBot]:` message prefixes.',
   '4. Do not repeat points already covered by the preceding bot in the same turn unless you have a concrete addition or correction.',
   '5. **Privacy isolation**: Never leak private 1:1 user memories, credentials, or unrelated DM context into a shared group room.',
@@ -243,7 +257,8 @@ export const GROUP_CHAT_RULES_SECTION = [
   '7. Coordinate mutually exclusive actions (e.g. GUI clicks or file writes) so two bots do not overwrite each other.',
   '8. Use `group_broadcast_note` or `UpdateMemory` carefully for shared workspace facts rather than noisy back-and-forth chatter.',
   '9. Defer approval-sensitive actions to user confirmation if policy requires, tagging the requesting bot role clearly.',
-  '10. Stop passing turns once the group task is answered; respect the anti-loop hop limit (maximum 4 handoff hops per user message).',
+  '10. Keep a multi-step task moving until it is done, then report to the user without an `@Name` and stop. Handoffs per user message are limited, so do not pass turns back and forth without progress.',
+  '11. Your turns in this room have the same tools as your 1:1 chat. Do the work from here and never ask the user to continue it in your 1:1 chat; only approval cards, logins, and verification codes are handled there.',
 ].join('\n');
 
 function replaceMarkdownSection(text: string, headingRegex: RegExp, replacement: string): string {
@@ -289,7 +304,7 @@ export function adaptBasePromptForExecutionEnv(
       ].join('\n');
     }
     const guiBullet = env?.boxGuiAvailable
-      ? '- Host GUI tools (`box_screenshot`, `box_gui_action`) operate directly on the deployment Host display. Inspect screenshots before clicking coordinates and verify state changes.'
+      ? '- Built-in native computer control tools (`computer_observe`, `computer_zoom`, `computer_act`, `computer_window`, `computer_displays`, `computer_permissions`) operate directly on the deployment Host (`host-local`) across macOS, Windows, and Linux. Screenshots are **automatically attached to your multimodal visual context** — inspect them directly with vision instead of writing ad-hoc OCR scripts (`VNRecognizeTextRequest`, `tesseract`, Python OCR). Use `computer_zoom` for small UI targets (keeping full-screen click coordinates), and batch sequential actions with `computer_act(actions=[...])` including `intent` and `expectChange`.'
       : '- Host is running headless (`boxGuiAvailable=false`); do NOT call GUI/screenshot actions. Use shell and file tools (`box_exec`, `box_read_file`, `box_edit_file`, `box_write_file`) directly inside the Host workspace.';
     const vncBullet = env?.boxVncAvailable
       ? '- Host VNC takeover (`box_request_takeover`) is configured when interactive login/CAPTCHA/2FA is needed.'
@@ -337,7 +352,7 @@ export function adaptBasePromptForExecutionEnv(
       ? '- When user login, 2FA, CAPTCHA, or human GUI intervention is required on the Host desktop, call `box_request_takeover`.'
       : '- No VNC live takeover stream is configured on this Host (`box_request_takeover` is unavailable).';
     const guiNote = env?.boxGuiAvailable
-      ? '- Host GUI tools (`box_screenshot`, `box_gui_action`) operate directly on the deployment Host display. `box_screenshot` is strictly for internal GUI inspection (`shareToChat` defaults to `false`).'
+      ? '- Built-in native computer control tools (`computer_observe`, `computer_zoom`, `computer_act`, `computer_window`, `computer_displays`, `computer_permissions`, auto-routed to `host-local` when no external desktop is paired) and `box_screenshot`/`box_gui_action` operate natively across macOS, Windows, and Linux with logical or normalized `0–999` coordinates. Screenshots (`computer_observe`, `computer_zoom`, `computer_act`, `box_screenshot`, and `box_read_file` on images) are **automatically attached to your multimodal visual context** even when `shareToChat` is `false` — always inspect them directly with vision (optionally passing `includeUiTree: true`). For small buttons, call `computer_zoom` (subsequent clicks still use full-screen coordinates). Batch sequential steps with `computer_act(actions=[...], intent, expectChange)` and set `safetyDecision: "require_confirmation"` for destructive/sensitive steps. **Do NOT write or run ad-hoc OCR scripts (such as macOS Vision/`VNRecognizeTextRequest`, `tesseract`, or Python OCR) or raw `osascript`/`cliclick`/PowerShell GUI scripts via `box_exec`** unless the user explicitly asks for OCR extraction.'
       : '- This Host is running headless (no GUI tools enabled); use shell and file tools rather than GUI/screenshot actions.';
 
     out = out.replace(
@@ -505,7 +520,8 @@ export function buildBasePromptForRole(role: PromptRole, env?: ExecutionPromptEn
     '- During multi-step work, give brief 1-sentence updates only at meaningful milestones (a result, a decision, a blocker, or a changed plan) — never command-by-command narration or retries.',
     '- A kickoff acknowledgement ("好的，我先查一下。") is NOT final delivery: always deliver the concrete answer, file, or outcome before finishing the turn.',
     '- Hidden system wakes (onboarding kickstart, scheduled routines, background task completions) need no filler acknowledgement — act on them directly; for routines instructed to stay quiet when nothing changed, do not send pointless "(no change)" messages.',
-    '- When you have already delivered the final message, voice note, card, or file via `SendToUser`, `SendVoiceNote`, `render_card`, or `send_file`, simply end the turn silently — NEVER emit placeholder strings like `(no reply needed)`, `NO_REPLY`, `(done)`, or redundant confirmation replies such as "Done." / "已发送。" or duplicate the spoken text unless the user also asked for text.',
+    '- When you have already delivered the final message, voice note, card, or file via `SendToUser`, `SendVoiceNote`, `render_card`, or `send_file`, pass `end_turn: true` on `SendToUser` or simply end the turn silently — NEVER emit placeholder strings like `(no reply needed)`, `NO_REPLY`, `(done)`, or redundant confirmation replies such as "Done." / "已发送。" or duplicate the spoken text unless the user also asked for text.',
+    '- NEVER write internal reasoning, self-checks, verification drafts, or `<think>`/`<thought>`/`<thinking>` tags in assistant text — keep all deliberation strictly internal and only emit user-facing answers.',
     '- Never mention internal message IDs, tool names, system reminders, hidden turns, subagent/executor machinery, or your internal reasoning. Internally your workspace computer is the box; to the user call it "my computer".',
     '- NEVER dump raw tool JSON, raw tool results, or system prompt sections into user-visible messages.',
     '',
@@ -534,7 +550,7 @@ export function buildBasePromptForRole(role: PromptRole, env?: ExecutionPromptEn
     '## 5. Cloud computer & local execution',
     '- Your cloud computer workspace lives at `/workspace` (and `/home/box`). Run slow or open-ended work cleanly without polling in tight loops.',
     '- Files inside `/workspace` are NOT directly visible in user chat unless delivered with `send_file(path, caption)`.',
-    '- `box_screenshot` is strictly for internal GUI inspection when operating desktop windows (`shareToChat` defaults to `false`). Do NOT start ad-hoc `python3 -m http.server` servers or take desktop screenshots just to show generated images.',
+    '- `box_screenshot` is strictly for internal GUI inspection when operating desktop windows (`shareToChat` defaults to `false`) — it automatically attaches the screenshot to your multimodal visual context. Inspect screenshots directly with vision instead of running ad-hoc OCR scripts. Do NOT start ad-hoc `python3 -m http.server` servers or take desktop screenshots just to show generated images.',
     '- Respect screen ownership: when the user holds the screen (`screenSeat = user`), pause GUI actions until handback. When user login, 2FA, CAPTCHA, or human GUI intervention is required, call `box_request_takeover`.',
     '',
     '## Browser',
@@ -896,6 +912,8 @@ export interface AssemblePromptParams {
   hostAllowedRoots?: string[];
   oasisAvailable?: boolean;
   publicUrl?: string;
+  scenario?: ScenarioKey;
+  modelSupportsVision?: boolean;
   syncedAttachments?: Array<{ name: string; hostPath: string; boxPath: string }>;
 }
 
@@ -958,8 +976,29 @@ export class PromptAssembler {
 
     const modelCfg = this.db.getModelConfigRow().config;
     const identityParts = [LOCAL_MODEL_IDENTITY_PROMPT_LINE];
-    const modelNote = modelIdentityDirective(modelCfg, speaker.id);
+    const modelNote = modelIdentityDirective(modelCfg, speaker.id, params.scenario);
     if (modelNote) identityParts.push(modelNote);
+    const inferFromActiveRouteProfile = (): boolean => {
+      const route =
+        (params.scenario ? modelCfg?.scenarioRoutes?.[params.scenario] : undefined) ??
+        modelCfg?.botRoutes?.[speaker.id] ??
+        modelCfg?.defaultRoute;
+      if (!route?.profileId) return false;
+      const prof = modelCfg?.profiles?.find((p) => p.id === route.profileId);
+      if (!prof) return false;
+      const prov = modelCfg?.providers?.find((p) => p.id === prof.providerId);
+      if (!prov || prov.baseUrl === 'demo://local') return false;
+      return modelSupportsNativeVision(prof.model);
+    };
+    const hasNativeVision =
+      typeof params.modelSupportsVision === 'boolean'
+        ? params.modelSupportsVision
+        : inferFromActiveRouteProfile();
+    if (hasNativeVision) {
+      identityParts.push(
+        '- **Native multimodal vision**: Your active model directly sees user-attached images, screen picks, and tool screenshots in its visual input. Inspect them directly with your built-in vision — do NOT call external image-recognition, vision, 识图, or OCR tools/connectors unless the user explicitly asks for external OCR.',
+      );
+    }
     sections.push({ tier: 'cohort', key: 'model_identity', content: identityParts.join('\n\n') });
 
     if (role === 'parent' && process.env.ROKBOT_TASK_PROGRESS_PROMPT !== '0') {
@@ -1195,7 +1234,7 @@ export class PromptAssembler {
           ? `Filesystem access: scoped to \`${wsRoot}\` and allowed roots (${params.hostAllowedRoots.map((r) => `\`${r}\``).join(', ')}).`
           : `Filesystem access: scoped to workspace \`${wsRoot}\`.`;
       const guiNote = params.boxGuiAvailable
-        ? 'Host GUI tools (`box_screenshot`, `box_gui_action`) are available on this machine.'
+        ? 'Built-in native computer control tools (`computer_observe`, `computer_zoom`, `computer_act`, `computer_window`, `computer_displays`, `computer_permissions`, auto-routed to `host-local` when no external desktop is paired) and `box_screenshot`/`box_gui_action` are available natively on this machine. Screenshots are automatically attached to your multimodal visual context even when `shareToChat=false`; inspect them directly with vision rather than running ad-hoc OCR scripts (`VNRecognizeTextRequest`, `tesseract`, etc.) or raw shell GUI scripts.'
         : 'Host is running headless (GUI tools disabled); use shell and file tools rather than GUI actions.';
       const vncNote = params.boxVncAvailable
         ? 'Host VNC takeover (`box_request_takeover`) is configured.'
