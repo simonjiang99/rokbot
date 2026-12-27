@@ -148,6 +148,22 @@ struct M3bModelAndUXTests {
         let oauthFiltered = summary.groupedProfiles(matching: "oauth")
         #expect(oauthFiltered.count == 1)
         #expect(oauthFiltered[0].profiles.first?.id == "prof-sonnet")
+
+        let voiceJSON = """
+        {
+          "ok": true,
+          "revision": "rev-voice",
+          "voiceCallRoute": { "profileId": "prof-sonnet", "effort": "low" },
+          "botVoiceRoutes": { "bot-alpha": { "profileId": "prof-gpt5", "effort": "minimal" } },
+          "profiles": [],
+          "canEditDefaultRoute": true
+        }
+        """
+        let voiceSummary = ModelSummaryResponse(json: try JSONValue.decode(Data(voiceJSON.utf8)))
+        #expect(voiceSummary.voiceCallRoute?.profileId == "prof-sonnet")
+        #expect(voiceSummary.voiceCallRoute?.effort == "low")
+        #expect(voiceSummary.botVoiceRoutes["bot-alpha"]?.profileId == "prof-gpt5")
+        #expect(voiceSummary.botVoiceRoutes["bot-alpha"]?.effort == "minimal")
     }
 
     @Test("HTTP client encodes explicit null on Use Host Default and handles immediate vs next_turn switches")
@@ -432,5 +448,65 @@ struct M3bModelAndUXTests {
         #expect(reconnecting?.phase == "reconnecting")
         #expect(reconnecting?.latencyMs == nil)
         #expect(reconnecting?.errorMessage == "Socket reset")
+    }
+
+    @Test("TranscriptNormaliser parses voice memo audioStatus and audioError without path")
+    func voiceMemoAudioStatusParsing() throws {
+        let synthData = Data("""
+        {
+          "kind": "send-message",
+          "id": "voice-synth-1",
+          "timestampMs": 1000,
+          "voice_memo": true,
+          "message": {
+            "type": "voice",
+            "voice_memo": true,
+            "content": "",
+            "attachments": [
+              {
+                "kind": "audio",
+                "fileName": "voice-synth-1.mp3",
+                "mimeType": "audio/mpeg",
+                "durationMs": 2600,
+                "transcript": "Synthesizing audio",
+                "audioStatus": "synthesizing"
+              }
+            ]
+          }
+        }
+        """.utf8)
+        let synthEntry = try #require(TranscriptNormaliser.normalise(try JSONValue.decode(synthData)))
+        #expect(synthEntry.voiceMemo == true)
+        #expect(synthEntry.attachments.count == 1)
+        #expect(synthEntry.attachments[0].path == nil)
+        #expect(synthEntry.attachments[0].audioStatus == "synthesizing")
+        #expect(synthEntry.attachments[0].audioError == nil)
+
+        let failData = Data("""
+        {
+          "kind": "send-message",
+          "id": "voice-fail-1",
+          "timestampMs": 2000,
+          "voice_memo": true,
+          "message": {
+            "type": "voice",
+            "voice_memo": true,
+            "content": "",
+            "attachments": [
+              {
+                "kind": "audio",
+                "fileName": "voice-fail-1.mp3",
+                "mimeType": "audio/mpeg",
+                "transcript": "Failed audio",
+                "audio_status": "failed",
+                "audio_error": "HTTP 401"
+              }
+            ]
+          }
+        }
+        """.utf8)
+        let failEntry = try #require(TranscriptNormaliser.normalise(try JSONValue.decode(failData)))
+        #expect(failEntry.attachments[0].audioStatus == "failed")
+        #expect(failEntry.attachments[0].audioError == "HTTP 401")
     }
 }

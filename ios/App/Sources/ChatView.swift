@@ -69,6 +69,134 @@ private final class ScrollMetricsBox {
     var distanceFromBottom: CGFloat = 0
     var lastStreamScrollNs: UInt64 = 0
     var isUserDragging: Bool = false
+    var isUserInteracting: Bool = false
+}
+
+@MainActor
+@Observable
+private final class ChatScrollHUDState {
+    var showJumpToBottom: Bool = false
+}
+
+private final class RenderItemsCacheBox<Item> {
+    var signature: Int = 0
+    var hasValue: Bool = false
+    var items: [Item] = []
+    var pendingApprovals: [TranscriptEntry] = []
+}
+
+private struct ChatBottomScrollAnchorModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.4, *) {
+            content
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.bottom, for: .sizeChanges)
+        } else {
+            content.defaultScrollAnchor(.bottom)
+        }
+    }
+}
+
+private struct ChatJumpToBottomPill: View {
+    let scrollHUD: ChatScrollHUDState
+    let unreadBelowCount: Int
+    let isMultiSelectMode: Bool
+    let measuredBottomDockHeight: CGFloat
+    let hasFloatingComposerOverlay: Bool
+    let palette: RokBotPalette
+    let scheme: ColorScheme
+    let onJumpUnread: () -> Void
+    let onJumpBottom: () -> Void
+
+    var body: some View {
+        if !isMultiSelectMode && (unreadBelowCount > 0 || scrollHUD.showJumpToBottom) {
+            HStack(spacing: 8) {
+                if unreadBelowCount > 0 {
+                    Button {
+                        RokBotHaptics.lightClick()
+                        onJumpUnread()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 13, weight: .bold))
+                            Text(L10n.t("\(unreadBelowCount) 条新消息", "\(unreadBelowCount) new"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(palette.accentText)
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(palette.blueAccent)
+                        .clipShape(Capsule())
+                        .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
+                    }
+                    .buttonStyle(RokBotTactileButtonStyle())
+                    .transition(.scale(scale: 0.9).combined(with: .opacity))
+                }
+
+                Button {
+                    RokBotHaptics.lightClick()
+                    onJumpBottom()
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(width: 36, height: 36)
+                        .rokBotGlassPill(in: Circle(), palette: palette, scheme: scheme)
+                        .frame(width: 42, height: 42)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(RokBotTactileButtonStyle())
+            }
+            .padding(
+                .bottom,
+                ChatTranscriptLayoutRules.computeJumpFabBottomPadding(
+                    measuredDockHeight: measuredBottomDockHeight,
+                    hasFloatingOverlay: hasFloatingComposerOverlay
+                )
+            )
+            .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: hasFloatingComposerOverlay)
+            .transition(.scale(scale: 0.9).combined(with: .opacity))
+        }
+    }
+}
+
+private struct ChatJumpToUnreadPill: View {
+    let scrollHUD: ChatScrollHUDState
+    let isPinnedToBottom: Bool
+    let anchorVisible: Bool
+    let palette: RokBotPalette
+    let onTap: () -> Void
+
+    var body: some View {
+        let show = anchorVisible && (isPinnedToBottom || scrollHUD.showJumpToBottom)
+        Group {
+            if show {
+                Button {
+                    RokBotHaptics.lightClick()
+                    onTap()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 12.5, weight: .bold))
+                        Text(L10n.t("跳到未读消息", "Jump to unread"))
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.accentText)
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
+                    .background(palette.accent)
+                    .clipShape(Capsule())
+                    .shadow(color: Color.black.opacity(0.16), radius: 6, y: 2)
+                }
+                .buttonStyle(RokBotTactileButtonStyle())
+                .padding(.top, 8)
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                .accessibilityLabel(L10n.t("跳到未读消息", "Jump to unread"))
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: show)
+    }
 }
 
 private struct ChatHeaderCallTimerPill: View {
@@ -186,7 +314,8 @@ private struct ChatContentView: View {
     @State private var timestampPeekOffset: CGFloat = 0
     @State private var measuredBottomDockHeight: CGFloat = 76
     @State private var scrollMetricsBox = ScrollMetricsBox()
-    @State private var showJumpToBottom: Bool = false
+    @State private var scrollHUD = ChatScrollHUDState()
+    @State private var renderItemsCache = RenderItemsCacheBox<TranscriptRenderItem>()
     @State private var isPinnedToBottom: Bool = true
     @State private var forceScrollTrigger: Int = 0
     @State private var overlayEntryId: String?
@@ -276,6 +405,10 @@ private struct ChatContentView: View {
         vm.isRunning || (agent?.isRunning ?? false) || (agent?.isComposingMessage ?? false)
     }
 
+    private var hasActiveBackgroundWorkers: Bool {
+        ((resolvedActiveProgress?.runningWorkers ?? 0) + (resolvedActiveProgress?.runningJobs ?? 0)) > 0
+    }
+
     private var headerBotLivingState: BotLivingState {
         if isAgentActiveRunning {
             if vm.isStreamingAssistantText { return .streaming }
@@ -303,7 +436,7 @@ private struct ChatContentView: View {
         return "\(agentId)::\(firstNewId)"
     }
 
-    private var shouldShowJumpToUnread: Bool {
+    private var canShowJumpToUnreadAnchor: Bool {
         guard let anchorKey = currentUnreadAnchorKey,
               seenUnreadAnchorKey != anchorKey,
               !unreadDividerVisible,
@@ -311,7 +444,7 @@ private struct ChatContentView: View {
               !showFindBar else {
             return false
         }
-        return isPinnedToBottom || showJumpToBottom
+        return true
     }
 
     private var resolvedTaskHeadline: String {
@@ -323,11 +456,35 @@ private struct ChatContentView: View {
     }
 
     private var resolvedTaskSubtitle: String {
-        if let prog = resolvedActiveProgress, prog.total > 0 {
-            return "\(prog.done)/\(prog.total) · \(isAgentActiveRunning ? L10n.t("后台运行中", "Running") : L10n.t("任务进度", "Progress"))"
+        if let prog = resolvedActiveProgress {
+            if prog.planStatus == "awaiting_approval" {
+                return L10n.t("待你确认 · 计划评审", "Needs you · Plan review")
+            }
+            if prog.pendingApprovals > 0 {
+                return L10n.t("待确认 (\(prog.pendingApprovals))", "Needs approval (\(prog.pendingApprovals))")
+            }
+            if prog.goalStatus == "blocked" {
+                return L10n.t("目标受阻", "Goal blocked")
+            }
+            let bgTotal = max(0, prog.runningWorkers) + max(0, prog.runningJobs)
+            if prog.lane == "worker" || (bgTotal > 0 && !isAgentActiveRunning) {
+                return L10n.t("后台子线程 · 主聊可用", "Background · Chat ready")
+            }
+            if bgTotal > 0 && isAgentActiveRunning {
+                return L10n.t("主聊 + 后台协同", "Main + Background")
+            }
+            if let stepIdx = prog.liveStepIndex, isAgentActiveRunning {
+                return L10n.t("第 \(stepIdx) 步", "Step \(stepIdx)")
+            }
+            if let maxR = prog.goalMaxRounds, maxR > 0, prog.goalStatus == "active" {
+                return L10n.t("目标 \(prog.goalRound ?? 0)/\(maxR)", "Goal \(prog.goalRound ?? 0)/\(maxR)")
+            }
+            if prog.total > 0 {
+                return "\(prog.done)/\(prog.total) · \(isAgentActiveRunning ? L10n.t("推进中", "Running") : L10n.t("任务进度", "Progress"))"
+            }
         }
         if isAgentActiveRunning {
-            return "• \(L10n.t("后台运行中", "Running"))"
+            return "• \(L10n.t("运行中", "Running"))"
         }
         return L10n.t("任务进度", "Task progress")
     }
@@ -399,6 +556,43 @@ private struct ChatContentView: View {
             }
         }
         return found
+    }
+
+    private func cachedRenderItems(from entries: [TranscriptEntry]) -> (items: [TranscriptRenderItem], pendingApprovals: [TranscriptEntry]) {
+        var hasher = Hasher()
+        hasher.combine(entries.count)
+        for e in entries {
+            hasher.combine(e.id)
+            hasher.combine(e.kind)
+            hasher.combine(e.approval?.status.rawValue ?? "")
+            hasher.combine(e.attachments.count)
+        }
+        let sig = hasher.finalize()
+        if renderItemsCache.hasValue && renderItemsCache.signature == sig {
+            return (renderItemsCache.items, renderItemsCache.pendingApprovals)
+        }
+        let items = buildRenderItems(from: entries)
+        let pending = entries.filter { $0.kind == "approval" && $0.approval?.status == .pending }
+        renderItemsCache.signature = sig
+        renderItemsCache.items = items
+        renderItemsCache.pendingApprovals = pending
+        renderItemsCache.hasValue = true
+        return (items, pending)
+    }
+
+    private func loadOlderPreservingPosition(proxy: ScrollViewProxy) async {
+        guard !vm.windowReachesBoundary, !vm.isLoadingOlder, !vm.isLoadingInitial else { return }
+        let anchorId = vm.visibleEntries.first?.id
+        await vm.loadOlderPage()
+        if let anchorId,
+           vm.visibleEntries.first?.id != anchorId,
+           vm.visibleEntries.contains(where: { $0.id == anchorId }) {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                proxy.scrollTo(anchorId, anchor: .top)
+            }
+        }
     }
 
     private func buildRenderItems(from entries: [TranscriptEntry]) -> [TranscriptRenderItem] {
@@ -515,7 +709,7 @@ private struct ChatContentView: View {
                                             ProgressView()
                                         } else {
                                             Button(L10n.t("加载更早消息", "Load older")) {
-                                                Task { await vm.loadOlderPage() }
+                                                Task { await loadOlderPreservingPosition(proxy: proxy) }
                                             }
                                             .font(.system(size: 13))
                                             .foregroundStyle(p.textSecondary)
@@ -524,7 +718,9 @@ private struct ChatContentView: View {
                                     }
                                     .padding(.vertical, 8)
                                     .onAppear {
-                                        Task { await vm.loadOlderPage() }
+                                        if userScrolledSinceOpen && !vm.isLoadingInitial {
+                                            Task { await loadOlderPreservingPosition(proxy: proxy) }
+                                        }
                                     }
                                 }
 
@@ -534,10 +730,11 @@ private struct ChatContentView: View {
                                 }
 
                                 let rawItems = vm.visibleEntries
-                                let renderItems = buildRenderItems(from: rawItems)
+                                let cachedRender = cachedRenderItems(from: rawItems)
+                                let renderItems = cachedRender.items
                                 let knownBots = session.home.agents.filter { !$0.isHiddenFromSidebar }
                                 let knownBotsRev = Self.computeKnownBotsHash(knownBots)
-                                let pendingApprovals = rawItems.filter { $0.kind == "approval" && $0.approval?.status == .pending }
+                                let pendingApprovals = cachedRender.pendingApprovals
                                 let queuedDividerId = vm.queuedDividerEntryId
 
                                 ForEach(Array(renderItems.enumerated()), id: \.element.id) { index, renderItem in
@@ -608,39 +805,31 @@ private struct ChatContentView: View {
                                     coordinator: gestureCoordinator,
                                     onScrollDragChanged: { dragging, dy in
                                         scrollMetricsBox.isUserDragging = dragging
-                                        if dragging {
+                                        scrollMetricsBox.isUserInteracting = dragging
+                                        if dragging && dy > 4 {
                                             userScrolledSinceOpen = true
-                                            if dy > 12 && scrollMetricsBox.distanceFromBottom > 36 {
-                                                isPinnedToBottom = false
-                                                vm.isReaderPinnedToBottom = false
-                                            }
-                                        }
-                                    },
-                                    onScrollPositionChanged: { isScrolledPastThreshold, isNearBottom, draggedAway in
-                                        scrollMetricsBox.distanceFromBottom = isNearBottom ? 0 : (isScrolledPastThreshold ? 260 : 80)
-                                        if draggedAway {
                                             isPinnedToBottom = false
                                             vm.isReaderPinnedToBottom = false
                                         }
-                                        if showJumpToBottom != isScrolledPastThreshold {
-                                            withAnimation(.easeOut(duration: 0.18)) {
-                                                showJumpToBottom = isScrolledPastThreshold
-                                            }
-                                        }
-                                        if isScrolledPastThreshold {
-                                            if isPinnedToBottom {
-                                                isPinnedToBottom = false
-                                                vm.isReaderPinnedToBottom = false
-                                            }
-                                        } else if isNearBottom && !scrollMetricsBox.isUserDragging {
-                                            if !isPinnedToBottom {
-                                                isPinnedToBottom = true
-                                                vm.isReaderPinnedToBottom = true
-                                            }
+                                    },
+                                    onScrollPositionChanged: { isScrolledPast, isSettledAtBottom, isInteracting in
+                                        scrollMetricsBox.distanceFromBottom = isSettledAtBottom ? 0 : (isScrolledPast ? 260 : 80)
+                                        scrollMetricsBox.isUserInteracting = isInteracting
+                                        if isScrolledPast {
+                                            isPinnedToBottom = false
+                                            vm.isReaderPinnedToBottom = false
+                                        } else if isSettledAtBottom {
+                                            isPinnedToBottom = true
+                                            vm.isReaderPinnedToBottom = true
                                             if userScrolledSinceOpen, let key = currentUnreadAnchorKey {
                                                 seenUnreadAnchorKey = key
                                             }
                                             vm.resetUnreadBelow()
+                                        }
+                                        if scrollHUD.showJumpToBottom != isScrolledPast {
+                                            withAnimation(.easeOut(duration: 0.16)) {
+                                                scrollHUD.showJumpToBottom = isScrolledPast
+                                            }
                                         }
                                     },
                                     onSwipeReplyChanged: { entryId, dampedX in
@@ -685,6 +874,7 @@ private struct ChatContentView: View {
                             )
                         }
                         .coordinateSpace(name: "chat-scroll")
+                        .modifier(ChatBottomScrollAnchorModifier())
                         .scrollDismissesKeyboard(.interactively)
                         .onChange(of: overlayEntryId) { _, next in
                             gestureCoordinator.isOverlayActive = (next != nil)
@@ -710,19 +900,19 @@ private struct ChatContentView: View {
                                 performUnreadAutoJump(unreadId: unreadId, proxy: proxy)
                             }
                         }
-                        .onChange(of: vm.visibleEntries.count) { _, _ in
+                        .onChange(of: vm.visibleEntries.last?.id) { _, _ in
                             if let unreadId = vm.firstNewEntryId,
                                !userScrolledSinceOpen,
                                autoJumpedUnreadId != unreadId,
                                vm.pendingJumpEntryId == nil,
                                jumpTargetId == nil {
                                 performUnreadAutoJump(unreadId: unreadId, proxy: proxy)
-                            } else if isPinnedToBottom && !showFindBar && highlightedEntryId == nil {
+                            } else if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
                                 proxy.scrollTo("transcript-tail", anchor: .bottom)
                             }
                         }
                         .onChange(of: vm.bottomStreamingLength) { _, _ in
-                            if isPinnedToBottom && !showFindBar && highlightedEntryId == nil {
+                            if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
                                 let nowNs = DispatchTime.now().uptimeNanoseconds
                                 if nowNs &- scrollMetricsBox.lastStreamScrollNs >= 100_000_000 {
                                     scrollMetricsBox.lastStreamScrollNs = nowNs
@@ -731,12 +921,12 @@ private struct ChatContentView: View {
                             }
                         }
                         .onChange(of: showInTranscriptActivity) { _, _ in
-                            if isPinnedToBottom && !showFindBar && highlightedEntryId == nil {
+                            if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
                                 proxy.scrollTo("transcript-tail", anchor: .bottom)
                             }
                         }
                         .onChange(of: measuredBottomDockHeight) { _, _ in
-                            if isPinnedToBottom && !showFindBar && highlightedEntryId == nil {
+                            if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
                                 proxy.scrollTo("transcript-tail", anchor: .bottom)
                             }
                         }
@@ -780,14 +970,20 @@ private struct ChatContentView: View {
                     }
 
                     // Offline / Reconnecting Retry Banner above composer (only after 8s grace period)
-                    if !vm.isMultiSelectMode && session.shouldShowOfflineUI {
+                    if !vm.isMultiSelectMode && (session.shouldShowOfflineUI || session.isManualReconnecting || session.lastReconnectError != nil) {
                         OfflineConnectionBanner(
                             state: session.connectionState,
+                            isManualReconnecting: session.isManualReconnecting,
+                            lastError: session.lastReconnectError,
                             palette: p,
                             onRetry: {
                                 RokBotHaptics.lightClick()
                                 session.reconnectNow()
-                                Task { await vm.loadInitialWindow() }
+                            },
+                            onOpenDiagnostics: {
+                                RokBotHaptics.lightClick()
+                                session.settingsDeepLinkAnchor = "diagnostics"
+                                session.isSettingsPresented = true
                             }
                         )
                         .transition(.opacity.combined(with: .offset(y: 3)))
@@ -863,62 +1059,28 @@ private struct ChatContentView: View {
                         .zIndex(13)
                 }
 
-                // Floating Jump-to-Bottom & New Arrivals Pill — ALWAYS above composer dock & transparent suggestions strip
-                if !vm.isMultiSelectMode && (vm.unreadBelowCount > 0 || showJumpToBottom) {
-                    HStack(spacing: 8) {
-                        if vm.unreadBelowCount > 0 {
-                            Button {
-                                RokBotHaptics.lightClick()
-                                if let firstId = vm.firstArrivalEntryId {
-                                    jumpTargetId = firstId
-                                    vm.resetUnreadBelow()
-                                } else {
-                                    forceScrollTrigger += 1
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "arrow.down")
-                                        .font(.system(size: 13, weight: .bold))
-                                    Text(L10n.t("\(vm.unreadBelowCount) 条新消息", "\(vm.unreadBelowCount) new"))
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .monospacedDigit()
-                                }
-                                .foregroundStyle(p.accentText)
-                                .padding(.horizontal, 12)
-                                .frame(height: 32)
-                                .background(p.blueAccent)
-                                .clipShape(Capsule())
-                                .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
-                            }
-                            .buttonStyle(RokBotTactileButtonStyle())
-                            .transition(.scale(scale: 0.9).combined(with: .opacity))
-                        }
-
-                        Button {
-                            RokBotHaptics.lightClick()
+                // Floating Jump-to-Bottom & New Arrivals Pill — isolated in its own view so scrolling never invalidates ChatContentView
+                ChatJumpToBottomPill(
+                    scrollHUD: scrollHUD,
+                    unreadBelowCount: vm.unreadBelowCount,
+                    isMultiSelectMode: vm.isMultiSelectMode,
+                    measuredBottomDockHeight: measuredBottomDockHeight,
+                    hasFloatingComposerOverlay: hasFloatingComposerOverlay,
+                    palette: p,
+                    scheme: scheme,
+                    onJumpUnread: {
+                        if let firstId = vm.firstArrivalEntryId {
+                            jumpTargetId = firstId
+                            vm.resetUnreadBelow()
+                        } else {
                             forceScrollTrigger += 1
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(p.textPrimary)
-                                .frame(width: 36, height: 36)
-                                .rokBotGlassPill(in: Circle(), palette: p, scheme: scheme)
-                                .frame(width: 42, height: 42)
-                                .contentShape(Circle())
                         }
-                        .buttonStyle(RokBotTactileButtonStyle())
+                    },
+                    onJumpBottom: {
+                        forceScrollTrigger += 1
                     }
-                    .padding(
-                        .bottom,
-                        ChatTranscriptLayoutRules.computeJumpFabBottomPadding(
-                            measuredDockHeight: measuredBottomDockHeight,
-                            hasFloatingOverlay: hasFloatingComposerOverlay
-                        )
-                    )
-                    .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: hasFloatingComposerOverlay)
-                    .transition(.scale(scale: 0.9).combined(with: .opacity))
-                    .zIndex(14)
-                }
+                )
+                .zIndex(14)
 
                 if showTaskProgressCard && shouldShowTaskCapsule {
                     Color.black.opacity(0.001)
@@ -981,35 +1143,21 @@ private struct ChatContentView: View {
                             )
                         }
 
-                        if shouldShowJumpToUnread, let targetId = vm.firstNewEntryId {
-                            Button {
-                                RokBotHaptics.lightClick()
+                        ChatJumpToUnreadPill(
+                            scrollHUD: scrollHUD,
+                            isPinnedToBottom: isPinnedToBottom,
+                            anchorVisible: canShowJumpToUnreadAnchor && vm.firstNewEntryId != nil,
+                            palette: p
+                        ) {
+                            if let targetId = vm.firstNewEntryId {
                                 seenUnreadAnchorKey = "\(agentId)::\(targetId)"
                                 isPinnedToBottom = false
                                 vm.isReaderPinnedToBottom = false
                                 jumpTargetId = "unread-divider"
                                 autoJumpedUnreadId = targetId
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "arrow.up")
-                                        .font(.system(size: 12.5, weight: .bold))
-                                    Text(L10n.t("跳到未读消息", "Jump to unread"))
-                                        .font(.system(size: 13, weight: .semibold))
-                                }
-                                .foregroundStyle(p.accentText)
-                                .padding(.horizontal, 14)
-                                .frame(height: 34)
-                                .background(p.accent)
-                                .clipShape(Capsule())
-                                .shadow(color: Color.black.opacity(0.16), radius: 6, y: 2)
                             }
-                            .buttonStyle(RokBotTactileButtonStyle())
-                            .padding(.top, 8)
-                            .transition(.scale(scale: 0.92).combined(with: .opacity))
-                            .accessibilityLabel(L10n.t("跳到未读消息", "Jump to unread"))
                         }
                     }
-                    .animation(.spring(response: 0.28, dampingFraction: 0.84), value: shouldShowJumpToUnread)
                     .zIndex(15)
                 }
             }
@@ -1089,6 +1237,12 @@ private struct ChatContentView: View {
         .onChange(of: vm.isStreamingAssistantText) { _, _ in
             recomputeActivityPacing()
         }
+        .onChange(of: resolvedActiveProgress?.runningWorkers) { _, _ in
+            recomputeActivityPacing()
+        }
+        .onChange(of: resolvedActiveProgress?.runningJobs) { _, _ in
+            recomputeActivityPacing()
+        }
         .onAppear {
             vm.streamingRepliesEnabled = session.streamingReplies
         }
@@ -1131,6 +1285,10 @@ private struct ChatContentView: View {
                 )
             }
             .task(id: agentId) {
+                let client = session.http
+                InlineLinkFaviconStore.shared.hostFaviconFetcher = { url in
+                    try? await client.getLinkPreview(url: url, cacheOnly: false).preview?.faviconDataUrl
+                }
                 await runAgentAppearTask()
             }
             .onChange(of: composerFocused) { _, focused in
@@ -2010,7 +2168,7 @@ private struct ChatContentView: View {
                         singleDeleteCandidate = entry
                     }
                 ),
-                sourceFrame: rowFrameRegistry.frames[entry.id] ?? .zero,
+                sourceFrame: rowFrameRegistry.frames[entry.id],
                 holdDragLocation: holdOverlayDragPoint,
                 holdEndedNonce: holdOverlayEndedNonce,
                 onDismiss: {
@@ -2377,6 +2535,24 @@ private struct ChatContentView: View {
                             .frame(width: 30, height: 30)
                             .background(agent.notifyOnUpdatesEnabled ? p.accent : p.bgSurface2)
                             .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if isAgentActiveRunning, resolvedActiveProgress?.liveStepIndex != nil {
+                    Button {
+                        RokBotHaptics.tick()
+                        Task { await vm.skipActiveStep() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "forward.end.fill").font(.system(size: 10))
+                            Text(L10n.t("跳过此步", "Skip")).font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(p.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(p.bgSurface2)
+                        .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -3725,7 +3901,7 @@ private struct ChatContentView: View {
 
         let exitAnim = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)
 
-        if !isAgentActiveRunning || vm.tailUserMessageFailed {
+        if (!isAgentActiveRunning && !hasActiveBackgroundWorkers) || vm.tailUserMessageFailed {
             withAnimation(exitAnim) {
                 showInTranscriptActivity = false
             }
@@ -3736,6 +3912,18 @@ private struct ChatContentView: View {
 
         if activityStartedAt == .distantPast || (!showInTranscriptActivity && activityDisplayTool == nil && !vm.isStreamingAssistantText) {
             activityStartedAt = Date()
+        }
+
+        if !isAgentActiveRunning && hasActiveBackgroundWorkers {
+            activityDisplayTool = nil
+            activityLivingState = .working
+            if !showInTranscriptActivity {
+                activityStepChangedAt = Date()
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                    showInTranscriptActivity = true
+                }
+            }
+            return
         }
 
         if let tool = vm.activeToolName, !tool.isEmpty {
@@ -4035,38 +4223,61 @@ private struct FailedSendsBanner: View {
 
 private struct OfflineConnectionBanner: View {
     let state: SSEConnectionState
+    var isManualReconnecting: Bool = false
+    var lastError: String? = nil
     let palette: RokBotPalette
     let onRetry: () -> Void
+    var onOpenDiagnostics: (() -> Void)? = nil
 
     var body: some View {
-        let isReconnecting = (state == .connecting)
+        let isReconnecting = isManualReconnecting || (state == .connecting)
+        let errText = isManualReconnecting ? nil : lastError
+        let hasErr = (errText?.isEmpty == false)
+        let tint = hasErr ? palette.danger : palette.warning
         HStack(spacing: 8) {
             if isReconnecting {
                 ProgressView()
                     .scaleEffect(0.72)
                     .tint(palette.warning)
             } else {
-                Image(systemName: "wifi.slash")
+                Image(systemName: hasErr ? "exclamationmark.triangle.fill" : "wifi.slash")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.warning)
+                    .foregroundStyle(tint)
             }
-            Text(isReconnecting
-                 ? L10n.t("正在重新连接…", "Reconnecting…")
-                 : L10n.t("连接已断开，消息将在恢复后同步", "Offline · Reconnect to sync"))
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(palette.textPrimary)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(isReconnecting
+                     ? L10n.t("正在重新连接…", "Reconnecting…")
+                     : (hasErr
+                        ? L10n.t("仍未连接到 Host", "Still not connected")
+                        : L10n.t("连接已断开，消息将在恢复后同步", "Offline · Reconnect to sync")))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
+                if let errText, !errText.isEmpty {
+                    Text(errText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.danger)
+                        .lineLimit(2)
+                }
+            }
             Spacer(minLength: 4)
-            Button(L10n.t("重试", "Retry"), action: onRetry)
+            if let onOpenDiagnostics {
+                Button(L10n.t("诊断", "Diag"), action: onOpenDiagnostics)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.blueAccent)
+                    .buttonStyle(.plain)
+            }
+            Button(isManualReconnecting ? L10n.t("重连中…", "Retrying…") : L10n.t("重试", "Retry"), action: onRetry)
+                .disabled(isManualReconnecting)
                 .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(palette.blueAccent)
+                .foregroundStyle(isManualReconnecting ? tint.opacity(0.6) : palette.blueAccent)
                 .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(palette.warning.opacity(0.10))
+        .background(tint.opacity(0.10))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.warning.opacity(0.3), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(tint.opacity(0.3), lineWidth: 1))
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
     }
@@ -5049,6 +5260,24 @@ private enum LinkPreviewExtractor {
     }
 }
 
+private enum LinkHeroDataURLCache {
+    @MainActor private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 64
+        return c
+    }()
+
+    @MainActor static func decode(_ raw: String) -> UIImage? {
+        let key = raw as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        guard let img = DataURLImageDecoder.decode(raw) else { return nil }
+        cache.setObject(img, forKey: key)
+        return img
+    }
+}
+
 private struct LinkPreviewCardView: View {
     let url: String
     let vm: ChatViewModel
@@ -5059,7 +5288,29 @@ private struct LinkPreviewCardView: View {
     @Environment(\.openURL) private var openURL
 
     private enum LoadState { case idle, loading, loaded(LinkPreviewData), failed }
-    @State private var loadState: LoadState = .idle
+    @State private var loadState: LoadState
+
+    init(
+        url: String,
+        vm: ChatViewModel,
+        onCopyUrl: @escaping () -> Void,
+        fallbackToCompactUrl: Bool = false
+    ) {
+        self.url = url
+        self.vm = vm
+        self.onCopyUrl = onCopyUrl
+        self.fallbackToCompactUrl = fallbackToCompactUrl
+        let cached = LinkPreviewMemoryCache.shared.get(url)
+        if cached.found {
+            if !cached.failed, let data = cached.data {
+                _loadState = State(initialValue: .loaded(data))
+            } else {
+                _loadState = State(initialValue: .failed)
+            }
+        } else {
+            _loadState = State(initialValue: .idle)
+        }
+    }
 
     private var hostname: String {
         if let host = URL(string: url)?.host {
@@ -5105,7 +5356,7 @@ private struct LinkPreviewCardView: View {
 
     @ViewBuilder
     private func richOrCompactFace(data: LinkPreviewData, heroRef: String, targetUrl: String, palette p: RokBotPalette) -> some View {
-        if let hero = DataURLImageDecoder.decode(heroRef) {
+        if let hero = LinkHeroDataURLCache.decode(heroRef) {
             richFace(data: data, hero: hero, targetUrl: targetUrl, palette: p)
         } else if heroRef.hasPrefix("https://") || heroRef.hasPrefix("http://") {
             LinkRemoteAssetImage(raw: heroRef) { img in
@@ -5126,6 +5377,7 @@ private struct LinkPreviewCardView: View {
         if let data = await vm.fetchLinkPreview(url: url, cacheOnly: false),
            !data.title.isEmpty || !data.description.isEmpty || !(data.imageDataUrl?.isEmpty ?? true) {
             LinkPreviewMemoryCache.shared.putSuccess(url, data: data)
+            InlineLinkFaviconStore.shared.seed(urlString: data.canonicalUrl.isEmpty ? url : data.canonicalUrl, rawFavicon: data.faviconDataUrl)
             loadState = .loaded(data)
         } else {
             LinkPreviewMemoryCache.shared.putFailure(url)
@@ -5155,7 +5407,7 @@ private struct LinkPreviewCardView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        LinkFaviconTile(raw: data.faviconDataUrl, size: 15, cornerRadius: 4, palette: p)
+                        LinkFaviconTile(raw: data.faviconDataUrl, size: 15, cornerRadius: 4, palette: p, fallbackPageUrl: targetUrl)
                         Text(site)
                             .font(.system(size: 11.5))
                             .foregroundStyle(p.textMuted)
@@ -5191,7 +5443,7 @@ private struct LinkPreviewCardView: View {
             openTarget(targetUrl)
         } label: {
             HStack(spacing: 11) {
-                LinkFaviconTile(raw: data.faviconDataUrl, size: 44, cornerRadius: 10, palette: p)
+                LinkFaviconTile(raw: data.faviconDataUrl, size: 44, cornerRadius: 10, palette: p, fallbackPageUrl: targetUrl)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(data.title.isEmpty ? site : data.title)
                         .font(.system(size: 13.5, weight: .semibold))
@@ -5429,6 +5681,23 @@ private struct TranscriptRowView: View, Equatable {
                 }
 
                 ZStack(alignment: .leading) {
+                    if swipeReplyOffsetX > 2 {
+                        let progress = min(1.0, max(0.0, (swipeReplyOffsetX - 6.0) / 28.0))
+                        let reached = swipeReplyOffsetX >= 34.0
+                        Circle()
+                            .fill(reached ? p.blueAccent : p.bgSurface2)
+                            .frame(width: 28, height: 28)
+                            .overlay(
+                                Image(systemName: "arrowshape.turn.up.left.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(reached ? Color.white : p.textSecondary)
+                            )
+                            .scaleEffect(reached ? 1.08 : (0.45 + 0.55 * progress))
+                            .opacity(progress)
+                            .padding(.leading, 4)
+                            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: reached)
+                    }
+
                     VStack(alignment: isUserSide ? .trailing : .leading, spacing: 4) {
                         if let peerId = entry.fromAgent ?? entry.toAgent, !peerId.isEmpty {
                             AgentCommEventRow(
@@ -5490,20 +5759,16 @@ private struct TranscriptRowView: View, Equatable {
                 }
             }
         }
-        .offset(y: (!didCheckEntrance && animateEntrance) ? 12 : (entranceAppeared ? 0 : 12))
-        .opacity((!didCheckEntrance && animateEntrance) ? 0 : (entranceAppeared ? 1 : 0))
+        .offset(y: (animateEntrance && !didCheckEntrance) ? 12 : (entranceAppeared ? 0 : 12))
+        .opacity((animateEntrance && !didCheckEntrance) ? 0 : (entranceAppeared ? 1 : 0))
         .onAppear {
-            guard !didCheckEntrance else { return }
+            guard animateEntrance, !didCheckEntrance else { return }
             didCheckEntrance = true
-            if animateEntrance {
-                entranceAppeared = false
-                withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)) {
-                    entranceAppeared = true
-                }
-                onEntranceAnimated()
-            } else {
+            entranceAppeared = false
+            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)) {
                 entranceAppeared = true
             }
+            onEntranceAnimated()
         }
     }
 
@@ -5607,6 +5872,7 @@ private struct TranscriptRowView: View, Equatable {
                     AttachmentBubbleList(
                         attachments: entry.attachments,
                         agentId: vm.agentId,
+                        entryId: entry.id,
                         isUser: true,
                         isVoiceMemoMessage: entry.voiceMemo,
                         http: http,
@@ -5840,6 +6106,7 @@ private struct TranscriptRowView: View, Equatable {
                         VoiceMemoPellet(
                             att: audioAtt,
                             agentId: vm.agentId,
+                            entryId: entry.id,
                             isUser: true,
                             http: http,
                             palette: p,
@@ -5952,6 +6219,7 @@ private struct TranscriptRowView: View, Equatable {
                         VoiceMemoPellet(
                             att: audioAtt,
                             agentId: vm.agentId,
+                            entryId: entry.id,
                             isUser: false,
                             http: http,
                             palette: p,
@@ -6007,6 +6275,7 @@ private struct TranscriptRowView: View, Equatable {
                         VoiceMemoPellet(
                             att: audioAtt,
                             agentId: vm.agentId,
+                            entryId: entry.id,
                             isUser: false,
                             http: http,
                             palette: p,
@@ -8524,8 +8793,13 @@ private struct LinkFaviconTile: View {
     let size: CGFloat
     let cornerRadius: CGFloat
     let palette: RokBotPalette
+    var fallbackPageUrl: String? = nil
+
+    @State private var fallbackIcon: UIImage? = nil
 
     var body: some View {
+        let store = InlineLinkFaviconStore.shared
+        let cachedFallback = fallbackIcon ?? fallbackPageUrl.flatMap { store.cachedIcon(for: $0) }
         Group {
             if let raw, !raw.isEmpty {
                 LinkRemoteAssetImage(raw: raw) { img in
@@ -8535,12 +8809,35 @@ private struct LinkFaviconTile: View {
                             .scaledToFill()
                             .frame(width: size, height: size)
                             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    } else if let cachedFallback {
+                        Image(uiImage: cachedFallback)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: size, height: size)
+                            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                     } else {
                         fallbackGlyph
                     }
                 }
+            } else if let cachedFallback {
+                Image(uiImage: cachedFallback)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             } else {
                 fallbackGlyph
+            }
+        }
+        .task(id: "\(raw ?? "")|\(fallbackPageUrl ?? "")") {
+            guard let pageStr = fallbackPageUrl,
+                  let pageUrl = URL(string: pageStr) else { return }
+            if let cached = store.cachedIcon(for: pageUrl) {
+                fallbackIcon = cached
+                return
+            }
+            if await store.prefetchAndNotify(urls: [pageUrl]) {
+                fallbackIcon = store.cachedIcon(for: pageUrl)
             }
         }
     }
@@ -10007,6 +10304,7 @@ private func loadLightboxAttachmentImage(
 private struct AttachmentBubbleList: View {
     let attachments: [AttachmentRef]
     let agentId: String
+    var entryId: String? = nil
     let isUser: Bool
     var isVoiceMemoMessage: Bool = false
     let http: RokBotHTTPClient
@@ -10031,6 +10329,7 @@ private struct AttachmentBubbleList: View {
                     VoiceMemoPellet(
                         att: att,
                         agentId: agentId,
+                        entryId: entryId,
                         isUser: isUser,
                         http: http,
                         palette: p,
@@ -10285,6 +10584,15 @@ private struct ImageStackGridScreen: View {
 private final class VideoThumbnailCache {
     static let shared = VideoThumbnailCache()
     private let cache = NSCache<NSString, UIImage>()
+    private var ratios: [String: CGFloat] = [:]
+
+    func memoryImage(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func aspectRatio(for key: String) -> CGFloat? {
+        ratios[key]
+    }
 
     func image(for key: String) -> UIImage? {
         if let mem = cache.object(forKey: key as NSString) {
@@ -10293,27 +10601,50 @@ private final class VideoThumbnailCache {
         if let diskData = MediaDiskCache.shared.readPosterData(forKey: key),
            let diskImg = UIImage(data: diskData) {
             cache.setObject(diskImg, forKey: key as NSString)
+            if diskImg.size.width > 0 && diskImg.size.height > 0 {
+                ratios[key] = diskImg.size.width / diskImg.size.height
+            }
             return diskImg
         }
         return nil
     }
 
+    func loadImage(for key: String) async -> UIImage? {
+        if let mem = cache.object(forKey: key as NSString) {
+            return mem
+        }
+        let diskImg = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard let diskData = MediaDiskCache.shared.readPosterData(forKey: key) else { return nil }
+            return UIImage(data: diskData)
+        }.value
+        if let diskImg {
+            cache.setObject(diskImg, forKey: key as NSString)
+            if diskImg.size.width > 0 && diskImg.size.height > 0 {
+                ratios[key] = diskImg.size.width / diskImg.size.height
+            }
+        }
+        return diskImg
+    }
+
     func setImage(_ image: UIImage, for key: String) {
         cache.setObject(image, forKey: key as NSString)
-        if let jpeg = image.jpegData(compressionQuality: 0.82) {
-            MediaDiskCache.shared.writePosterData(jpeg, forKey: key)
+        if image.size.width > 0 && image.size.height > 0 {
+            ratios[key] = image.size.width / image.size.height
+        }
+        DispatchQueue.global(qos: .utility).async {
+            if let jpeg = image.jpegData(compressionQuality: 0.82) {
+                MediaDiskCache.shared.writePosterData(jpeg, forKey: key)
+            }
         }
     }
 }
 
-private func generateVideoPosterThumbnail(url: URL, headers: [String: String]) async -> UIImage? {
-    let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
-    let asset = AVURLAsset(url: url, options: options)
+private func generateVideoPosterThumbnail(asset: AVAsset) async -> UIImage? {
     let generator = AVAssetImageGenerator(asset: asset)
     generator.appliesPreferredTrackTransform = true
     generator.maximumSize = CGSize(width: 640, height: 640)
-    generator.requestedTimeToleranceBefore = .zero
-    generator.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
+    generator.requestedTimeToleranceBefore = .positiveInfinity
+    generator.requestedTimeToleranceAfter = .positiveInfinity
 
     for time in [CMTime(seconds: 0.1, preferredTimescale: 600), CMTime.zero] {
         if Task.isCancelled { return nil }
@@ -10322,6 +10653,12 @@ private func generateVideoPosterThumbnail(url: URL, headers: [String: String]) a
         }
     }
     return nil
+}
+
+private func generateVideoPosterThumbnail(url: URL, headers: [String: String]) async -> UIImage? {
+    let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+    let asset = AVURLAsset(url: url, options: options)
+    return await generateVideoPosterThumbnail(asset: asset)
 }
 
 private struct VideoPlayButtonStyle: ButtonStyle {
@@ -10366,19 +10703,23 @@ private struct VideoAttachmentBubbleView: View {
         if let w = att.width, let h = att.height, w > 0, h > 0 {
             return min(1.85, max(0.55, CGFloat(w) / CGFloat(h)))
         }
-        if let img = thumbnail, img.size.width > 0, img.size.height > 0 {
+        if let img = thumbnail ?? VideoThumbnailCache.shared.memoryImage(for: cacheKey), img.size.width > 0, img.size.height > 0 {
             return min(1.85, max(0.55, img.size.width / img.size.height))
+        }
+        if let known = VideoThumbnailCache.shared.aspectRatio(for: cacheKey), known > 0 {
+            return min(1.85, max(0.55, known))
         }
         return 16.0 / 9.0
     }
 
     var body: some View {
+        let effectiveThumb = thumbnail ?? VideoThumbnailCache.shared.memoryImage(for: cacheKey)
         Button {
             RokBotHaptics.lightClick()
             showFullscreen = true
         } label: {
             VideoPosterCardBody(
-                thumbnail: thumbnail,
+                thumbnail: effectiveThumb,
                 durationSeconds: durationSeconds ?? (att.durationMs.map { $0 / 1000.0 }),
                 aspectRatio: aspectRatio,
                 palette: palette
@@ -10422,25 +10763,31 @@ private struct VideoAttachmentBubbleView: View {
             }
         }
         .task(id: cacheKey) {
-            if let cached = VideoThumbnailCache.shared.image(for: cacheKey) {
+            if let cached = VideoThumbnailCache.shared.memoryImage(for: cacheKey) {
                 thumbnail = cached
+            } else if let diskCached = await VideoThumbnailCache.shared.loadImage(for: cacheKey) {
+                thumbnail = diskCached
             }
             if thumbnail == nil && isListScrolling {
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 if Task.isCancelled { return }
             }
-            guard let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http) else {
-                return
-            }
+            let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http)
             streamSpec = spec
-            if thumbnail == nil, let generated = await generateVideoPosterThumbnail(url: spec.url, headers: spec.headers) {
-                VideoThumbnailCache.shared.setImage(generated, for: cacheKey)
-                thumbnail = generated
-            }
-            if durationSeconds == nil {
-                let options: [String: Any] = spec.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": spec.headers]
-                let asset = AVURLAsset(url: spec.url, options: options)
-                if let loaded = try? await asset.load(.duration), loaded.seconds.isFinite, loaded.seconds > 0 {
+            if thumbnail == nil || durationSeconds == nil {
+                guard let asset = await makeCachedStreamingAVAsset(
+                    att: att,
+                    agentId: agentId,
+                    http: http,
+                    streamSpec: spec
+                ) else { return }
+                if thumbnail == nil, let generated = await generateVideoPosterThumbnail(asset: asset) {
+                    VideoThumbnailCache.shared.setImage(generated, for: cacheKey)
+                    thumbnail = generated
+                }
+                if durationSeconds == nil,
+                   let loaded = try? await asset.load(.duration),
+                   loaded.seconds.isFinite, loaded.seconds > 0 {
                     durationSeconds = loaded.seconds
                 }
             }
@@ -10538,10 +10885,10 @@ private struct FullscreenVideoPlayerView: View {
     @State private var dismissDragY: CGFloat = 0
     @State private var isDragging = false
     @State private var videoZoom: CGFloat = 1.0
-    @State private var pinchBaseZoom: CGFloat? = nil
-    @State private var videoOffset: CGSize = .zero
-    @State private var lastVideoOffset: CGSize = .zero
+    @State private var resetZoomNonce: Int = 0
     @State private var localShareURL: URL?
+    @State private var isPreparingShare = false
+    @State private var isLocalFile = false
     @State private var isSaving = false
     @State private var statusMessage: String?
 
@@ -10552,6 +10899,10 @@ private struct FullscreenVideoPlayerView: View {
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
     @State private var isScrubbing = false
+    @State private var wasPlayingBeforeScrub = false
+    @State private var pendingSeekTarget: Double? = nil
+    @State private var seekToken: Int = 0
+    @State private var lastLiveSeekNs: UInt64 = 0
     @State private var timeObserver: Any? = nil
 
     var body: some View {
@@ -10561,102 +10912,47 @@ private struct FullscreenVideoPlayerView: View {
         ZStack {
             Color.black.opacity(backdropOpacity).ignoresSafeArea()
 
-            GeometryReader { geo in
-                let maxPanX = max(0, geo.size.width * (videoZoom - 1) * 0.5)
-                let maxPanY = max(0, geo.size.height * (videoZoom - 1) * 0.5)
-                ZStack {
-                    if let player {
-                        PlayerLayerView(player: player)
-                            .clipShape(RoundedRectangle(cornerRadius: isDragging && videoZoom <= 1.05 ? 18 : 0, style: .continuous))
-                            .scaleEffect(videoZoom * dismissScale)
-                            .offset(x: videoOffset.width, y: videoOffset.height + dismissDragY)
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) {
-                                RokBotHaptics.tick()
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                    if videoZoom > 1.05 {
-                                        videoZoom = 1.0
-                                        videoOffset = .zero
-                                        lastVideoOffset = .zero
-                                    } else {
-                                        videoZoom = 2.0
-                                    }
-                                }
+            if let player {
+                ZoomableVideoPlayerView(
+                    player: player,
+                    resetZoomNonce: resetZoomNonce,
+                    onZoomScaleChanged: { nextZoom in
+                        videoZoom = nextZoom
+                    },
+                    onSingleTap: {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showControls.toggle()
+                        }
+                    },
+                    onDismissDragChanged: { ty in
+                        isDragging = true
+                        dismissDragY = ty
+                    },
+                    onDismissDragEnded: { ty, vy in
+                        if abs(ty) > 130 || abs(vy) > 650 {
+                            RokBotHaptics.lightClick()
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                dismissDragY = ty >= 0 ? 540 : -540
                             }
-                            .onTapGesture(count: 1) {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    showControls.toggle()
-                                }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                                onDismiss()
                             }
-                    } else {
-                        ProgressView()
-                            .tint(.white)
+                        } else {
+                            withAnimation(RokBotMotion.sheet) {
+                                dismissDragY = 0
+                                isDragging = false
+                            }
+                        }
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .simultaneousGesture(
-                    MagnifyGesture()
-                        .onChanged { value in
-                            if pinchBaseZoom == nil { pinchBaseZoom = videoZoom }
-                            let base = pinchBaseZoom ?? videoZoom
-                            videoZoom = min(max(base * value.magnification, 0.8), 5.0)
-                        }
-                        .onEnded { _ in
-                            pinchBaseZoom = nil
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
-                                videoZoom = min(max(videoZoom, 1.0), 5.0)
-                                if videoZoom <= 1.02 {
-                                    videoZoom = 1.0
-                                    videoOffset = .zero
-                                    lastVideoOffset = .zero
-                                } else {
-                                    let clampedX = min(max(videoOffset.width, -geo.size.width * (videoZoom - 1) * 0.5), geo.size.width * (videoZoom - 1) * 0.5)
-                                    let clampedY = min(max(videoOffset.height, -geo.size.height * (videoZoom - 1) * 0.5), geo.size.height * (videoZoom - 1) * 0.5)
-                                    videoOffset = CGSize(width: clampedX, height: clampedY)
-                                    lastVideoOffset = videoOffset
-                                }
-                            }
-                        }
                 )
-                .gesture(
-                    DragGesture(minimumDistance: 10)
-                        .onChanged { val in
-                            if videoZoom > 1.05 {
-                                let rawX = lastVideoOffset.width + val.translation.width
-                                let rawY = lastVideoOffset.height + val.translation.height
-                                videoOffset = CGSize(
-                                    width: min(max(rawX, -maxPanX), maxPanX),
-                                    height: min(max(rawY, -maxPanY), maxPanY)
-                                )
-                                return
-                            }
-                            guard abs(val.translation.height) > abs(val.translation.width) * 1.15 else { return }
-                            isDragging = true
-                            dismissDragY = val.translation.height
-                        }
-                        .onEnded { val in
-                            if videoZoom > 1.05 {
-                                lastVideoOffset = videoOffset
-                                return
-                            }
-                            if abs(val.translation.height) > 130 || abs(val.predictedEndTranslation.height) > 260 {
-                                RokBotHaptics.lightClick()
-                                withAnimation(.easeOut(duration: 0.16)) {
-                                    dismissDragY = val.translation.height >= 0 ? 540 : -540
-                                }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                                    onDismiss()
-                                }
-                            } else {
-                                withAnimation(RokBotMotion.sheet) {
-                                    dismissDragY = 0
-                                    isDragging = false
-                                }
-                            }
-                        }
-                )
+                .clipShape(RoundedRectangle(cornerRadius: isDragging && videoZoom <= 1.05 ? 18 : 0, style: .continuous))
+                .scaleEffect(dismissScale)
+                .offset(y: dismissDragY)
+                .ignoresSafeArea()
+            } else {
+                ProgressView()
+                    .tint(.white)
             }
-            .ignoresSafeArea()
 
             if showControls && !isDragging {
                 VStack {
@@ -10676,6 +10972,24 @@ private struct FullscreenVideoPlayerView: View {
 
                         Spacer()
 
+                        if videoZoom > 1.05 {
+                            Button {
+                                RokBotHaptics.tick()
+                                resetZoomNonce += 1
+                            } label: {
+                                Text("\(String(format: "%.1f", videoZoom))× · \(L10n.t("重置", "Reset"))")
+                                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 34)
+                                    .background(Color.black.opacity(0.55))
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+                            Spacer()
+                        }
+
                         HStack(spacing: 10) {
                             if let localShareURL {
                                 ShareLink(item: localShareURL) {
@@ -10686,6 +11000,26 @@ private struct FullscreenVideoPlayerView: View {
                                         .background(Color.white.opacity(0.16))
                                         .clipShape(Circle())
                                 }
+                            } else {
+                                Button {
+                                    RokBotHaptics.lightClick()
+                                    Task { await prepareAndShareVideo() }
+                                } label: {
+                                    Group {
+                                        if isPreparingShare {
+                                            ProgressView().scaleEffect(0.7).tint(.white)
+                                        } else {
+                                            Image(systemName: "square.and.arrow.up")
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundStyle(.white)
+                                        }
+                                    }
+                                    .frame(width: 42, height: 42)
+                                    .background(Color.white.opacity(0.16))
+                                    .clipShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isPreparingShare)
                             }
 
                             Button {
@@ -10740,15 +11074,27 @@ private struct FullscreenVideoPlayerView: View {
                                     isPlaying = false
                                 } else {
                                     if duration > 0 && currentTime >= duration - 0.15 {
-                                        player.seek(to: .zero)
-                                        currentTime = 0
+                                        performSeek(to: 0, accurate: true, resumeIfNeeded: false)
                                     }
                                     player.playImmediately(atRate: playbackRate)
                                     isPlaying = true
                                 }
                             },
+                            onScrubStarted: {
+                                wasPlayingBeforeScrub = isPlaying
+                                if isPlaying {
+                                    player.pause()
+                                }
+                            },
+                            onScrubChanged: { sec in
+                                let nowNs = DispatchTime.now().uptimeNanoseconds
+                                if nowNs &- lastLiveSeekNs >= 100_000_000 {
+                                    lastLiveSeekNs = nowNs
+                                    performSeek(to: sec, accurate: false, resumeIfNeeded: false)
+                                }
+                            },
                             onSeekEnded: { sec in
-                                player.seek(to: CMTime(seconds: sec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                                performSeek(to: sec, accurate: true, resumeIfNeeded: true)
                             },
                             onToggleMute: {
                                 RokBotHaptics.tick()
@@ -10784,6 +11130,10 @@ private struct FullscreenVideoPlayerView: View {
                 streamSpec: spec
             ) else { return }
             player = p
+            if let urlAsset = p.currentItem?.asset as? AVURLAsset, urlAsset.url.isFileURL {
+                isLocalFile = true
+                localShareURL = urlAsset.url
+            }
             if let item = p.currentItem,
                let loaded = try? await item.asset.load(.duration),
                loaded.seconds.isFinite, loaded.seconds > 0 {
@@ -10791,12 +11141,12 @@ private struct FullscreenVideoPlayerView: View {
             }
             let obs = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { time in
                 Task { @MainActor in
-                    if !isScrubbing {
+                    if !isScrubbing && pendingSeekTarget == nil {
                         currentTime = time.seconds.isFinite ? max(0, time.seconds) : 0
                     }
                     if let d = p.currentItem?.duration.seconds, d.isFinite, d > 0 {
                         duration = d
-                        if currentTime >= d - 0.08 && isPlaying {
+                        if !isScrubbing && pendingSeekTarget == nil && currentTime >= d - 0.08 && isPlaying {
                             p.pause()
                             isPlaying = false
                         }
@@ -10807,21 +11157,21 @@ private struct FullscreenVideoPlayerView: View {
             p.playImmediately(atRate: playbackRate)
             isPlaying = true
 
-            // Pre-fetch local copy for ShareLink / Save, reusing completed disk cache first.
-            let hostKey = await http.currentHostCacheKey()
-            let rawExt = (att.name as NSString).pathExtension.lowercased()
-            let ext = ["mp4", "m4v", "mov", "webm", "mkv", "avi"].contains(rawExt) ? rawExt : "mp4"
-            if let rawPath = att.path, !rawPath.isEmpty {
-                let videoCacheKey = MediaDiskCache.stableKey(hostKey: hostKey, agentId: agentId, path: rawPath, variant: "video")
-                if let completed = MediaDiskCache.shared.completedVideoFileURL(forKey: videoCacheKey, fileExtension: ext) {
-                    localShareURL = completed
-                    return
+            // Only reuse already-completed local disk cache; never compete with playback by downloading eagerly.
+            if localShareURL == nil {
+                let hostKey = await http.currentHostCacheKey()
+                let rawExt = (att.name as NSString).pathExtension.lowercased()
+                let ext = ["mp4", "m4v", "mov", "webm", "mkv", "avi"].contains(rawExt) ? rawExt : "mp4"
+                if let rawPath = att.path, !rawPath.isEmpty {
+                    let videoCacheKey = MediaDiskCache.stableKey(hostKey: hostKey, agentId: agentId, path: rawPath, variant: "video")
+                    if let completed = MediaDiskCache.shared.completedVideoFileURL(forKey: videoCacheKey, fileExtension: ext) {
+                        localShareURL = completed
+                        isLocalFile = true
+                    }
+                } else if let spec, spec.url.isFileURL {
+                    localShareURL = spec.url
+                    isLocalFile = true
                 }
-            }
-            if let spec, !spec.url.isFileURL, let downloaded = await downloadVideoFile(spec: spec) {
-                localShareURL = downloaded
-            } else if let spec, spec.url.isFileURL {
-                localShareURL = spec.url
             }
         }
         .onDisappear {
@@ -10831,6 +11181,66 @@ private struct FullscreenVideoPlayerView: View {
             timeObserver = nil
             player?.pause()
             player = nil
+        }
+    }
+
+    private func performSeek(to sec: Double, accurate: Bool, resumeIfNeeded: Bool) {
+        guard let player else { return }
+        let clamped = min(max(0, sec), max(0, duration))
+        currentTime = clamped
+        pendingSeekTarget = clamped
+        seekToken += 1
+        let myToken = seekToken
+        let tolSeconds: Double = accurate ? (isLocalFile ? 0.0 : 0.15) : 0.5
+        let tol = tolSeconds == 0.0 ? CMTime.zero : CMTime(seconds: tolSeconds, preferredTimescale: 600)
+        let targetTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: targetTime, toleranceBefore: tol, toleranceAfter: tol) { _ in
+            Task { @MainActor in
+                guard seekToken == myToken else { return }
+                pendingSeekTarget = nil
+                if resumeIfNeeded && wasPlayingBeforeScrub {
+                    player.playImmediately(atRate: playbackRate)
+                    isPlaying = true
+                }
+            }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard seekToken == myToken, pendingSeekTarget != nil else { return }
+            pendingSeekTarget = nil
+            if resumeIfNeeded && wasPlayingBeforeScrub {
+                player.playImmediately(atRate: playbackRate)
+                isPlaying = true
+            }
+        }
+    }
+
+    private func prepareAndShareVideo() async {
+        isPreparingShare = true
+        defer { isPreparingShare = false }
+        var fileURL = localShareURL
+        if fileURL == nil {
+            let resolvedSpec: (url: URL, headers: [String: String])?
+            if let initialSpec {
+                resolvedSpec = initialSpec
+            } else {
+                resolvedSpec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http, download: true)
+            }
+            if let spec = resolvedSpec {
+                fileURL = await downloadVideoFile(spec: spec)
+            }
+        }
+        guard let url = fileURL else {
+            statusMessage = L10n.t("无法准备分享视频", "Unable to prepare video")
+            return
+        }
+        localShareURL = url
+        let av = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
+           let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController {
+            var top = root
+            while let presented = top.presentedViewController { top = presented }
+            top.present(av, animated: true)
         }
     }
 
@@ -10923,6 +11333,8 @@ private struct ViewerVideoControls: View {
     let duration: Double
     @Binding var isScrubbing: Bool
     let onTogglePlay: () -> Void
+    let onScrubStarted: () -> Void
+    let onScrubChanged: (Double) -> Void
     let onSeekEnded: (Double) -> Void
     let onToggleMute: () -> Void
     let onCycleSpeed: () -> Void
@@ -10935,30 +11347,70 @@ private struct ViewerVideoControls: View {
 
     var body: some View {
         let safeDur = max(0.1, duration)
-        let remaining = max(0, duration - currentTime)
+        let clampedTime = min(max(0, currentTime), safeDur)
+        let fraction = CGFloat(clampedTime / safeDur)
+        let remaining = max(0, duration - clampedTime)
 
         VStack(spacing: 10) {
             HStack(spacing: 10) {
-                Text(formatShortClock(currentTime))
+                Text(formatShortClock(clampedTime))
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(.white.opacity(0.9))
                     .frame(minWidth: 38, alignment: .leading)
 
-                Slider(
-                    value: Binding(
-                        get: { min(max(0, currentTime), safeDur) },
-                        set: { currentTime = $0 }
-                    ),
-                    in: 0...safeDur,
-                    onEditingChanged: { editing in
-                        isScrubbing = editing
-                        if !editing {
-                            onSeekEnded(currentTime)
+                GeometryReader { geo in
+                    let w = max(1, geo.size.width)
+                    let thumbSize: CGFloat = isScrubbing ? 16 : 12
+                    let knobX = min(max(thumbSize / 2, w * fraction), w - thumbSize / 2)
+
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(0.28))
+                            .frame(height: 4)
+                        Capsule()
+                            .fill(Color.white)
+                            .frame(width: max(0, w * fraction), height: 4)
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: thumbSize, height: thumbSize)
+                            .shadow(color: Color.black.opacity(0.35), radius: 3, y: 1)
+                            .position(x: knobX, y: geo.size.height / 2)
+                        if isScrubbing {
+                            Text("\(formatShortClock(clampedTime)) / \(formatShortClock(duration))")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.82), in: Capsule())
+                                .position(x: min(max(44, knobX), max(44, w - 44)), y: -12)
                         }
                     }
-                )
-                .tint(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                if !isScrubbing {
+                                    isScrubbing = true
+                                    onScrubStarted()
+                                }
+                                let nextFrac = min(1.0, max(0.0, value.location.x / w))
+                                let target = Double(nextFrac) * safeDur
+                                currentTime = target
+                                onScrubChanged(target)
+                            }
+                            .onEnded { value in
+                                let nextFrac = min(1.0, max(0.0, value.location.x / w))
+                                let target = Double(nextFrac) * safeDur
+                                currentTime = target
+                                isScrubbing = false
+                                onSeekEnded(target)
+                            }
+                    )
+                }
+                .frame(height: 36)
 
                 Text("-\(formatShortClock(remaining))")
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -11039,6 +11491,21 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         c.countLimit = 48
         return c
     }()
+    private let dimsLock = NSLock()
+    private var knownDimensions: [String: CGSize] = [:]
+
+    private func recordDimensions(of image: UIImage, forKey key: String) {
+        guard image.size.width > 0 && image.size.height > 0 else { return }
+        dimsLock.lock()
+        knownDimensions[key] = image.size
+        dimsLock.unlock()
+    }
+
+    func dimensions(forKey key: String) -> CGSize? {
+        dimsLock.lock()
+        defer { dimsLock.unlock() }
+        return knownDimensions[key]
+    }
 
     static func canonicalKey(agentId: String, attachment: AttachmentRef) -> String {
         if let path = attachment.path, !path.isEmpty {
@@ -11056,6 +11523,46 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         image.size.width * image.scale * image.size.height * image.scale
     }
 
+    func memoryImage(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func memoryBestImage(agentId: String, attachment: AttachmentRef) -> UIImage? {
+        let key = Self.canonicalKey(agentId: agentId, attachment: attachment)
+        return fullCache.object(forKey: key as NSString) ?? bestCache.object(forKey: key as NSString)
+    }
+
+    func loadImage(forKey key: String, maxPixelSize: CGFloat = 960) async -> UIImage? {
+        if let mem = cache.object(forKey: key as NSString) {
+            return mem
+        }
+        let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard let data = MediaDiskCache.shared.readImageData(forKey: key) else { return nil }
+            return Self.decodeDownsampled(data: data, maxPixelSize: maxPixelSize)
+        }.value
+        if let img {
+            cache.setObject(img, forKey: key as NSString, cost: Self.pixelCost(img))
+            recordDimensions(of: img, forKey: key)
+        }
+        return img
+    }
+
+    func loadBestImage(agentId: String, attachment: AttachmentRef, maxPixelSize: CGFloat = 960) async -> UIImage? {
+        let key = Self.canonicalKey(agentId: agentId, attachment: attachment)
+        if let hit = fullCache.object(forKey: key as NSString) ?? bestCache.object(forKey: key as NSString) {
+            return hit
+        }
+        let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard let data = MediaDiskCache.shared.readImageData(forKey: "best|\(key)") else { return nil }
+            return Self.decodeDownsampled(data: data, maxPixelSize: maxPixelSize)
+        }.value
+        if let img {
+            bestCache.setObject(img, forKey: key as NSString, cost: Self.pixelCost(img))
+            recordDimensions(of: img, forKey: key)
+        }
+        return img
+    }
+
     func image(forKey key: String) -> UIImage? {
         if let mem = cache.object(forKey: key as NSString) {
             return mem
@@ -11070,8 +11577,11 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
 
     func store(_ image: UIImage, forKey key: String, rawData: Data? = nil) {
         cache.setObject(image, forKey: key as NSString, cost: Self.pixelCost(image))
-        if let data = rawData ?? image.jpegData(compressionQuality: 0.85) {
-            MediaDiskCache.shared.writeImageData(data, forKey: key)
+        recordDimensions(of: image, forKey: key)
+        DispatchQueue.global(qos: .utility).async {
+            if let data = rawData ?? image.jpegData(compressionQuality: 0.85) {
+                MediaDiskCache.shared.writeImageData(data, forKey: key)
+            }
         }
     }
 
@@ -11108,8 +11618,11 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
             return
         }
         bestCache.setObject(image, forKey: key as NSString, cost: Self.pixelCost(image))
-        if let data = rawData ?? image.jpegData(compressionQuality: 0.85) {
-            MediaDiskCache.shared.writeImageData(data, forKey: "best|\(key)")
+        recordDimensions(of: image, forKey: key)
+        DispatchQueue.global(qos: .utility).async {
+            if let data = rawData ?? image.jpegData(compressionQuality: 0.85) {
+                MediaDiskCache.shared.writeImageData(data, forKey: "best|\(key)")
+            }
         }
     }
 
@@ -11118,9 +11631,12 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         let cost = Self.pixelCost(image)
         fullCache.setObject(image, forKey: key as NSString, cost: cost)
         bestCache.setObject(image, forKey: key as NSString, cost: cost)
-        if let data = rawData ?? image.jpegData(compressionQuality: 0.92) {
-            MediaDiskCache.shared.writeImageData(data, forKey: "full|\(key)")
-            MediaDiskCache.shared.writeImageData(data, forKey: "best|\(key)")
+        recordDimensions(of: image, forKey: key)
+        DispatchQueue.global(qos: .utility).async {
+            if let data = rawData ?? image.jpegData(compressionQuality: 0.92) {
+                MediaDiskCache.shared.writeImageData(data, forKey: "full|\(key)")
+                MediaDiskCache.shared.writeImageData(data, forKey: "best|\(key)")
+            }
         }
     }
 
@@ -11160,8 +11676,10 @@ private struct RemoteAttachmentImage: View {
     private var targetSize: CGSize {
         if let fixedSize { return fixedSize }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let w = att.width ?? image.map { Int($0.size.width.rounded()) }
-        let h = att.height ?? image.map { Int($0.size.height.rounded()) }
+        let known = ChatAttachmentImageCache.shared.dimensions(forKey: cacheKey)
+            ?? ChatAttachmentImageCache.shared.dimensions(forKey: ChatAttachmentImageCache.canonicalKey(agentId: agentId, attachment: att))
+        let w = att.width ?? image.map { Int($0.size.width.rounded()) } ?? known.map { Int($0.width.rounded()) }
+        let h = att.height ?? image.map { Int($0.size.height.rounded()) } ?? known.map { Int($0.height.rounded()) }
         var box = ImageSizing.boxSize(width: w, height: h, isPad: isPad)
         if let maxSize, max(box.width, box.height) > maxSize {
             let ratio = maxSize / max(box.width, box.height)
@@ -11180,8 +11698,8 @@ private struct RemoteAttachmentImage: View {
     var body: some View {
         let box = targetSize
         let cachedHit = image
-            ?? ChatAttachmentImageCache.shared.image(forKey: cacheKey)
-            ?? ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att)
+            ?? ChatAttachmentImageCache.shared.memoryImage(forKey: cacheKey)
+            ?? ChatAttachmentImageCache.shared.memoryBestImage(agentId: agentId, attachment: att)
         ZStack {
             if let displayImg = cachedHit {
                 Button {
@@ -11225,11 +11743,20 @@ private struct RemoteAttachmentImage: View {
         .task(id: "\(att.path ?? att.name)|\(retryNonce)") {
             loadFailed = false
             let key = cacheKey
-            if retryNonce == 0,
-               let cached = ChatAttachmentImageCache.shared.image(forKey: key)
-                    ?? ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att) {
-                image = cached
-                return
+            if retryNonce == 0 {
+                if let cached = ChatAttachmentImageCache.shared.memoryImage(forKey: key)
+                    ?? ChatAttachmentImageCache.shared.memoryBestImage(agentId: agentId, attachment: att) {
+                    image = cached
+                    return
+                }
+                if let diskCached = await ChatAttachmentImageCache.shared.loadImage(forKey: key) {
+                    image = diskCached
+                    return
+                }
+                if let diskBest = await ChatAttachmentImageCache.shared.loadBestImage(agentId: agentId, attachment: att) {
+                    image = diskBest
+                    return
+                }
             }
             if retryNonce == 0 {
                 if isListScrolling {

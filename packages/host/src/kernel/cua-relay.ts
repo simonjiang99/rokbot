@@ -17,6 +17,8 @@ export interface PendingCuaCommand {
   args: Record<string, unknown>;
   createdAtMs: number;
   expiresAtMs: number;
+  agentId?: string;
+  conversationAgentId?: string;
 }
 
 interface InFlightCommand {
@@ -62,6 +64,10 @@ export interface ExtendedDesktopComputer extends RegisteredDesktopComputer {
 const COMPUTER_ONLINE_TTL_MS = 95_000;
 export const HOST_CUA_APPROVAL_PREFIX = 'rokbot-host-approval:';
 
+function isValidSemverBasic(v: string | null | undefined): v is string {
+  return typeof v === 'string' && /^v?\d+\.\d+/i.test(v.trim());
+}
+
 function compareSemverBasic(a: string, b: string): number {
   const clean = (v: string) =>
     v
@@ -91,9 +97,19 @@ export interface HostCuaProvider {
 export class CuaRelay {
   private readonly pendingByComputer = new Map<string, PendingCuaCommand[]>();
   private readonly inflightByRequestId = new Map<string, InFlightCommand>();
+  private readonly waitersByComputer = new Map<string, Set<() => void>>();
   private hostCuaProvider: HostCuaProvider | null = null;
 
   constructor(private readonly db: HostDatabase) {}
+
+  private wakeWaiters(computerId: string): void {
+    const waiters = this.waitersByComputer.get(computerId);
+    if (!waiters || waiters.size === 0) return;
+    this.waitersByComputer.delete(computerId);
+    for (const wake of waiters) {
+      wake();
+    }
+  }
 
   setHostCuaProvider(provider: HostCuaProvider | null): void {
     this.hostCuaProvider = provider;
@@ -106,6 +122,20 @@ export class CuaRelay {
   getHostComputer(): ExtendedDesktopComputer | null {
     if (!this.hostCuaProvider?.isAvailable()) return null;
     return this.hostCuaProvider.getComputerDescriptor();
+  }
+
+  hasCapability(capability: string, userId?: string, role?: 'admin' | 'member'): boolean {
+    const clean = capability.trim();
+    if (!clean) return false;
+    const computers = this.listComputersWithHost(userId, role);
+    return computers.some(
+      (c) =>
+        c.online &&
+        c.cuaEnabled &&
+        c.cuaReady &&
+        Array.isArray(c.capabilities) &&
+        c.capabilities.includes(clean),
+    );
   }
 
   isComputerControlEnabled(): boolean {
@@ -179,6 +209,7 @@ export class CuaRelay {
       expiresAtMs: now + 30_000,
     };
     this.pendingByComputer.set(computerId, [stopCmd]);
+    this.wakeWaiters(computerId);
     try {
       this.db.db.prepare('UPDATE registered_computers SET cua_ready = 0 WHERE id = ?').run(computerId);
     } catch {
@@ -203,6 +234,7 @@ export class CuaRelay {
     };
     const existing = this.pendingByComputer.get(computerId) ?? [];
     this.pendingByComputer.set(computerId, [...existing, resetCmd]);
+    this.wakeWaiters(computerId);
     try {
       this.db.db
         .prepare('UPDATE registered_computers SET cua_ready = CASE WHEN cua_enabled = 1 AND connected = 1 THEN 1 ELSE 0 END WHERE id = ?')
@@ -279,16 +311,26 @@ export class CuaRelay {
 
     // Auto-complete any active remote update command once the desktop reports back with target/newer version or after restart.
     const activeCmd = this.getPendingComputerUpdateCommand(id, { includeDispatched: true });
+    const versionAdvanced =
+      isValidSemverBasic(appVersion) &&
+      isValidSemverBasic(existing?.appVersion) &&
+      compareSemverBasic(appVersion, existing.appVersion) > 0;
     if (activeCmd && appVersion) {
       const targetReached =
         (activeCmd.targetVersion && compareSemverBasic(appVersion, activeCmd.targetVersion) >= 0) ||
-        (existing?.appVersion && compareSemverBasic(appVersion, existing.appVersion) > 0) ||
+        versionAdvanced ||
         existing?.updateState === 'restarting';
       if (targetReached) {
         this.markComputerUpdateCommand(id, 'completed');
         updateState = 'up_to_date';
         updateProgress = 100;
         updateError = null;
+      }
+    } else if (versionAdvanced) {
+      updateError = null;
+      if (!input.updateState?.trim() && (updateState === 'error' || updateState === 'failed')) {
+        updateState = 'idle';
+        updateProgress = 0;
       }
     }
 
@@ -572,7 +614,13 @@ export class CuaRelay {
     action: string,
     args: Record<string, unknown> = {},
     timeoutMs = 15_000,
-    caller?: { userId?: string; role?: 'admin' | 'member'; hostApproved?: boolean },
+    caller?: {
+      userId?: string;
+      role?: 'admin' | 'member';
+      hostApproved?: boolean;
+      agentId?: string;
+      conversationAgentId?: string;
+    },
   ): Promise<CuaActionResult> {
     if (!this.isComputerControlEnabled()) {
       throw new HttpError(403, 'Computer control (CUA) is disabled');
@@ -646,6 +694,11 @@ export class CuaRelay {
     const dispatchedArgs = caller?.hostApproved
       ? { ...sanitizedArgs, approvalId: `${HOST_CUA_APPROVAL_PREFIX}${uuid()}` }
       : sanitizedArgs;
+    const agentId = typeof caller?.agentId === 'string' && caller.agentId.trim() ? caller.agentId.trim() : undefined;
+    const conversationAgentId =
+      typeof caller?.conversationAgentId === 'string' && caller.conversationAgentId.trim()
+        ? caller.conversationAgentId.trim()
+        : undefined;
     const cmd: PendingCuaCommand = {
       requestId,
       computerId: target.id,
@@ -653,6 +706,8 @@ export class CuaRelay {
       args: dispatchedArgs,
       createdAtMs: now,
       expiresAtMs: now + effectiveTimeout,
+      ...(agentId ? { agentId } : {}),
+      ...(conversationAgentId ? { conversationAgentId } : {}),
     };
 
     return await new Promise<CuaActionResult>((resolve) => {
@@ -678,6 +733,7 @@ export class CuaRelay {
       const queue = this.pendingByComputer.get(target.id) ?? [];
       queue.push(cmd);
       this.pendingByComputer.set(target.id, queue);
+      this.wakeWaiters(target.id);
     });
   }
 
@@ -688,6 +744,48 @@ export class CuaRelay {
     if (queue.length === 0) return [];
     this.pendingByComputer.set(computerId, []);
     return queue.filter((c) => c.expiresAtMs > now);
+  }
+
+  async waitForPending(
+    computerId: string,
+    waitMs: number,
+    signal?: AbortSignal,
+  ): Promise<PendingCuaCommand[]> {
+    const immediate = this.pullPending(computerId);
+    if (immediate.length > 0 || waitMs <= 0 || signal?.aborted) {
+      return immediate;
+    }
+    const boundedMs = Math.min(25_000, Math.max(0, Math.round(waitMs)));
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        const set = this.waitersByComputer.get(computerId);
+        if (set) {
+          set.delete(done);
+          if (set.size === 0) this.waitersByComputer.delete(computerId);
+        }
+        resolve();
+      };
+      const timer = setTimeout(done, boundedMs);
+      timer.unref?.();
+      let set = this.waitersByComputer.get(computerId);
+      if (!set) {
+        set = new Set();
+        this.waitersByComputer.set(computerId, set);
+      }
+      set.add(done);
+      signal?.addEventListener('abort', done, { once: true });
+      // Guard against a command arriving between the initial pull and waiter registration.
+      if ((this.pendingByComputer.get(computerId)?.length ?? 0) > 0 || signal?.aborted) {
+        done();
+      }
+    });
+    if (signal?.aborted) return [];
+    return this.pullPending(computerId);
   }
 
   submitResult(computerId: string, requestId: string, rawResult: Record<string, unknown>): { ok: true; matched: boolean } {
@@ -718,6 +816,7 @@ export class CuaRelay {
       action: _rawAction,
       durationMs: _rawDurationMs,
       screenshotBase64: _rawScreenshotBase64,
+      dataUrl: _rawDataUrl,
       mimeType: _rawMimeType,
       width: _rawWidth,
       height: _rawHeight,
@@ -753,6 +852,7 @@ export class CuaRelay {
       const distinctEntries = Object.entries(rawMetadata as Record<string, unknown>).filter(
         ([key, value]) =>
           key !== 'screenshotBase64' &&
+          key !== 'dataUrl' &&
           !(key in payload) &&
           !(key in normalized && Object.is(normalized[key as keyof CuaActionResult], value)),
       );

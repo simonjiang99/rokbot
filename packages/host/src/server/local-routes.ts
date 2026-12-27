@@ -7,17 +7,26 @@ import {
   EffortLevelSchema,
   isEntryDeletable,
   NOTIFICATION_SOUND_IDS,
+  parseAcceptLanguageHeader,
   RouteFallbackSchema,
   type EffortLevel,
   type ModelRoute,
   type NotificationSound,
   type RouteFallback,
+  type ScenarioRoute,
   type TolerantTranscriptEntry,
 } from '@rokbot/protocol';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { ADMIN_COOKIE_NAME, type AuthContext, type AuthService } from '../auth/service.js';
 import type { BoxManager } from '../box/client.js';
+import { HostLocalBoxClient } from '../box/host-local-box.js';
 import { HOST_LOCAL_COMPUTER_ID } from '../box/host-cua-driver.js';
+import {
+  cleanAllowedHosts,
+  syncSharedBrowserInContainerBox,
+  syncSharedBrowserOnHost,
+  validateSharedBrowserPayload,
+} from './shared-browser-sync.js';
 import { detectHostGuiCapabilities } from '../box/host-os-drivers.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { ComposioGatewayManager } from '../connectors/composio.js';
@@ -25,8 +34,9 @@ import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
 import { getPluginEngine } from '../plugins/engine.js';
-import { ProactiveEngine } from '../kernel/proactive.js';
+import { ProactiveEngine, resolveEffectiveProactiveCallEnabled } from '../kernel/proactive.js';
 import type { AgyRuntimeContext } from '../plugins/agy-remote.js';
+import type { CodingWorkbenchRuntimeContext } from '../plugins/coding-workbench-remote.js';
 import { handlePluginRoutes } from '../plugins/routes.js';
 import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
@@ -36,6 +46,7 @@ import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { ModelRouter } from '../kernel/router.js';
 import { isValidCron, type AutomationScheduler } from '../kernel/scheduler.js';
+import { buildWidgetDeck } from '../kernel/widget-deck.js';
 import { normalizeAvatarStyle, resolveLocalToolPermission, type AgentRecord, type HostDatabase } from '../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../storage/usage.js';
 import { badRequest, conflict, forbidden, HttpError, notFound, parseCookies, readBody, readJson, sendJson } from '../util/http.js';
@@ -174,6 +185,7 @@ export interface LocalDeps {
   voice: VoiceGateway;
   localExec?: LocalExecBridge;
   agyRuntime?: AgyRuntimeContext;
+  workbenchRuntime?: CodingWorkbenchRuntimeContext;
   oauth?: OAuthPkceManager;
   composio?: ComposioGatewayManager;
   modelOAuth?: ModelOAuthManager;
@@ -208,6 +220,7 @@ const DEFAULT_PROACTIVE_DEFAULTS = {
   enabled: true,
   mode: 'full' as 'off' | 'task_only' | 'full',
   personaAdapt: true,
+  proactiveCallEnabled: false,
   quietHours: { enabled: true, start: '22:30', end: '08:00' },
   maxDailyPerBot: 3,
   minIntervalMinutes: 60,
@@ -508,6 +521,10 @@ function readProactiveBotRow(
     enabled: Boolean(row.enabled),
     mode,
     styleOverride: typeof row.style_override === 'string' ? row.style_override : 'auto',
+    proactiveCallMode:
+      row.proactive_call_mode === 'on' || row.proactive_call_mode === 'off'
+        ? (row.proactive_call_mode as 'on' | 'off')
+        : ('inherit' as const),
     cooldownMinutes,
     ...(degradation ? { degradation } : {}),
     quietHours: {
@@ -549,6 +566,12 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
     ['auto', 'executive', 'companion', 'coach', 'researcher', 'concise'].includes(patch.styleOverride)
       ? patch.styleOverride
       : (cur?.styleOverride ?? 'auto');
+  const proactiveCallMode: 'inherit' | 'on' | 'off' =
+    patch.proactiveCallMode === 'inherit' || patch.proactiveCallMode === 'on' || patch.proactiveCallMode === 'off'
+      ? patch.proactiveCallMode
+      : typeof patch.proactiveCallEnabled === 'boolean'
+        ? (patch.proactiveCallEnabled ? 'on' : 'off')
+        : (cur?.proactiveCallMode ?? 'inherit');
   const cooldownMinutes =
     typeof patch.cooldownMinutes === 'number' && Number.isFinite(patch.cooldownMinutes)
       ? Math.max(0, Math.round(patch.cooldownMinutes))
@@ -587,13 +610,14 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
   db.db
     .prepare(
       `INSERT INTO proactive_configs (
-         agent_id, enabled, mode, style_override, cooldown_minutes, quiet_hours_mode, quiet_hours_start,
+         agent_id, enabled, mode, style_override, proactive_call_mode, cooldown_minutes, quiet_hours_mode, quiet_hours_start,
          quiet_hours_end, time_zone, custom_hint, topics_json, max_daily_messages, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent_id) DO UPDATE SET
          enabled = excluded.enabled,
          mode = excluded.mode,
          style_override = excluded.style_override,
+         proactive_call_mode = excluded.proactive_call_mode,
          cooldown_minutes = excluded.cooldown_minutes,
          quiet_hours_mode = excluded.quiet_hours_mode,
          quiet_hours_start = excluded.quiet_hours_start,
@@ -609,6 +633,7 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
       enabled ? 1 : 0,
       mode,
       styleOverride,
+      proactiveCallMode,
       cooldownMinutes,
       quietHoursMode,
       quietHoursStart,
@@ -797,11 +822,19 @@ export async function handleLocalRoute(
         scopedBotRoutes[aid] = route;
       }
     }
+    const scopedBotVoiceRoutes: Record<string, ScenarioRoute> = {};
+    for (const [aid, route] of Object.entries(cfg.botVoiceRoutes ?? {})) {
+      if (ownedAgentIds.has(aid) && route) {
+        scopedBotVoiceRoutes[aid] = route;
+      }
+    }
     sendJson(res, 200, {
       ok: true,
       revision: pub.reload.revision,
       defaultRoute: cfg.defaultRoute,
       botRoutes: scopedBotRoutes,
+      voiceCallRoute: cfg.scenarioRoutes?.voiceCall ?? null,
+      botVoiceRoutes: scopedBotVoiceRoutes,
       profiles,
       canEditDefaultRoute,
     });
@@ -849,6 +882,63 @@ export async function handleLocalRoute(
     sendJson(res, 200, {
       ok: true,
       defaultRoute: mutated.result,
+      revision: String(mutated.revision),
+    });
+    return true;
+  }
+
+  if (pathname === '/local/model/voice-call-route' && method === 'POST') {
+    if (auth.user.role !== 'admin' && !auth.hasAdminStepUp) {
+      throw forbidden('admin authorization required');
+    }
+    const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+    if (!('profileId' in body)) {
+      throw badRequest('profileId is required (string or null)');
+    }
+    const profileId =
+      body.profileId === null
+        ? null
+        : typeof body.profileId === 'string'
+          ? body.profileId.trim()
+          : undefined;
+    if (profileId === undefined || profileId === '') {
+      throw badRequest('profileId must be a non-empty string or null');
+    }
+    let effort: EffortLevel = 'default';
+    if (body.effort !== undefined) {
+      const parsedEffort = EffortLevelSchema.safeParse(body.effort);
+      if (!parsedEffort.success) {
+        throw badRequest(`invalid effort level: ${String(body.effort)}`);
+      }
+      effort = parsedEffort.data;
+    }
+
+    const mutated = deps.db.mutateModelConfig<ScenarioRoute | null>((cfg) => {
+      if (profileId !== null && !cfg.profiles.some((p) => p.id === profileId)) {
+        throw badRequest(`unknown profileId: ${profileId}`);
+      }
+      cfg.scenarioRoutes = cfg.scenarioRoutes ?? {};
+      if (profileId === null) {
+        delete cfg.scenarioRoutes.voiceCall;
+        return { config: cfg, result: null };
+      }
+      const nextRoute: ScenarioRoute = {
+        profileId,
+        effort: body.effort !== undefined ? effort : cfg.scenarioRoutes.voiceCall?.effort ?? 'default',
+      };
+      cfg.scenarioRoutes.voiceCall = nextRoute;
+      return { config: cfg, result: nextRoute };
+    });
+
+    deps.hotReloadConfig?.('models');
+    deps.bus.publish('model-config', {
+      revision: String(mutated.revision),
+      updatedAt: mutated.updatedAt,
+      scope: 'models',
+    });
+    sendJson(res, 200, {
+      ok: true,
+      voiceCallRoute: mutated.result,
       revision: String(mutated.revision),
     });
     return true;
@@ -999,22 +1089,71 @@ export async function handleLocalRoute(
     return true;
   }
 
-  const ctxMatch = /^\/local\/context\/([^/]+)(\/compact)?$/.exec(pathname);
+  const ctxWorkerMatch = /^\/local\/context\/([^/]+)\/workers\/(?:([^/]+)\/)?(compact|reset)$/.exec(pathname);
+  if (ctxWorkerMatch && method === 'POST') {
+    const agentId = decodeURIComponent(ctxWorkerMatch[1]!);
+    const subagentId = ctxWorkerMatch[2] ? decodeURIComponent(ctxWorkerMatch[2]) : undefined;
+    const action = ctxWorkerMatch[3]!;
+    deps.auth.assertAgentAccess(auth, agentId);
+    if (action === 'compact') {
+      if (!subagentId) {
+        sendJson(res, 200, await deps.kernel.compactAllWorkers(agentId));
+        return true;
+      }
+      sendJson(res, 200, await deps.kernel.compactWorkerContext(agentId, subagentId));
+      return true;
+    }
+    sendJson(res, 200, deps.kernel.resetWorkerContext(agentId, subagentId));
+    return true;
+  }
+
+  const ctxMatch = /^\/local\/context\/([^/]+)(\/compact|\/slim)?$/.exec(pathname);
   if (ctxMatch) {
     const agentId = decodeURIComponent(ctxMatch[1]!);
     if (ctxMatch[2] === '/compact' && method === 'POST') {
-      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
       deps.auth.assertAgentAccess(auth, agentId);
-      sendJson(res, 200, await deps.kernel.compactContext(agentId, body.force !== false));
+      const rawScope = typeof body.scope === 'string' ? body.scope : 'main';
+      const scope = rawScope === 'workers' || rawScope === 'all' ? rawScope : 'main';
+      sendJson(
+        res,
+        200,
+        await deps.kernel.compactScopedContext(agentId, scope, {
+          force: body.force !== false,
+          ...(typeof body.resetIdleWorkers === 'boolean' ? { resetIdleWorkers: body.resetIdleWorkers } : {}),
+        }),
+      );
+      return true;
+    }
+    if (ctxMatch[2] === '/slim' && method === 'POST') {
+      const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
+      deps.auth.assertAgentAccess(auth, agentId);
+      sendJson(
+        res,
+        200,
+        await deps.kernel.slimLegacyContext(agentId, {
+          ...(typeof body.keepRecentMessages === 'number'
+            ? { keepRecentMessages: body.keepRecentMessages }
+            : {}),
+          ...(typeof body.archiveToSubagentHistory === 'boolean'
+            ? { archiveToSubagentHistory: body.archiveToSubagentHistory }
+            : {}),
+        }),
+      );
       return true;
     }
     if (!ctxMatch[2] && method === 'GET') {
       const includeItems = url.searchParams.get('includeItems') === '1';
       const category = url.searchParams.get('category') ?? 'all';
+      const workerId = url.searchParams.get('workerId') ?? undefined;
       sendJson(
         res,
         200,
-        deps.rpc.internalLocalApplicationRpc('rokbot.context.inspect', { agentId, includeItems, category }, auth),
+        deps.rpc.internalLocalApplicationRpc(
+          'rokbot.context.inspect',
+          { agentId, includeItems, category, ...(workerId ? { workerId } : {}) },
+          auth,
+        ),
       );
       return true;
     }
@@ -1508,6 +1647,9 @@ export async function handleLocalRoute(
       if (entry && isEntryDeletable(entry)) allowedIds.push(id);
     }
     const deletedIds = deps.db.deleteTranscriptEntries(agentId, allowedIds);
+    if (deletedIds.length > 0) {
+      deps.kernel.invalidateSentPrefixState(agentId);
+    }
     const remainingCount = deps.db.countTranscriptEntries(agentId);
     const updatedRec = deps.db.recomputeLastActivityAt(agentId) ?? rec;
 
@@ -2049,6 +2191,7 @@ export async function handleLocalRoute(
       cuaRelay: deps.cuaRelay,
       auth: deps.auth,
       agyRuntime: deps.agyRuntime,
+      workbenchRuntime: deps.workbenchRuntime,
     });
     if (handled) return true;
   }
@@ -2235,7 +2378,7 @@ export async function handleLocalRoute(
     const to = url.searchParams.get('to') ?? undefined;
     const scope = url.searchParams.get('scope') ?? undefined;
     const filters: Record<string, string> = {};
-    for (const k of ['model', 'provider', 'profile', 'kind', 'agent', 'user', 'status']) {
+    for (const k of ['model', 'provider', 'profile', 'kind', 'role', 'subagentId', 'agent', 'user', 'status']) {
       const v = url.searchParams.get(k);
       if (v) filters[k] = v;
     }
@@ -2282,6 +2425,12 @@ export async function handleLocalRoute(
         'cacheWrite',
         'total',
         'durationMs',
+        'ttftMs',
+        'generationMs',
+        'cacheHitRate',
+        'outputTokensPerSec',
+        'totalTokensPerSec',
+        'subagentId',
       ];
       const lines = [headers.join(',')];
       for (const r of report.requests.items) {
@@ -2404,6 +2553,21 @@ export async function handleLocalRoute(
     if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
       throw forbidden('access denied to computer');
     }
+    const rawWait = Number(url.searchParams.get('waitMs') ?? 0);
+    const waitMs = Number.isFinite(rawWait) && rawWait > 0 ? Math.min(25_000, Math.round(rawWait)) : 0;
+    if (waitMs > 0) {
+      const ac = new AbortController();
+      const onClose = () => ac.abort();
+      req.once('close', onClose);
+      try {
+        const commands = await deps.cuaRelay.waitForPending(compId, waitMs, ac.signal);
+        if (res.writableEnded || req.destroyed) return true;
+        sendJson(res, 200, { ok: true, computerId: compId, commands });
+      } finally {
+        req.off('close', onClose);
+      }
+      return true;
+    }
     const commands = deps.cuaRelay.pullPending(compId);
     sendJson(res, 200, { ok: true, computerId: compId, commands });
     return true;
@@ -2455,7 +2619,12 @@ export async function handleLocalRoute(
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const action = String(body.action ?? body.command ?? 'screenshot');
     const timeoutMs = typeof body.timeoutMs === 'number' ? body.timeoutMs : 15_000;
-    const result = await deps.cuaRelay.dispatchCommand(compId, action, body, timeoutMs, {
+    const { action: _a, command: _c, timeoutMs: _t, args: rawArgs, ...rest } = body;
+    const dispatchArgs =
+      rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+        ? { ...rest, ...(rawArgs as Record<string, unknown>) }
+        : rest;
+    const result = await deps.cuaRelay.dispatchCommand(compId, action, dispatchArgs, timeoutMs, {
       userId: auth.user.id,
       role: auth.user.role,
     });
@@ -2518,8 +2687,9 @@ export async function handleLocalRoute(
           boxCuaReady = false;
         }
       }
+      const boxComputerId = endpoint ? 'boxd-primary' : 'local-virtual';
       extraComputers.push({
-        id: endpoint ? 'boxd-primary' : 'local-virtual',
+        id: boxComputerId,
         label: endpoint ? 'BoxD Execution Computer' : 'Local Host Computer',
         connected: boxConnected,
         platform: boxPlatform,
@@ -2527,7 +2697,7 @@ export async function handleLocalRoute(
         cuaReady: boxCuaReady,
         updatedAtMs: Date.now(),
         capabilities: endpoint ? ['gui', 'exec', 'files', 'vnc'] : ['gui', 'exec'],
-        localToolPermission: settings.localToolPermission ?? 'ask',
+        localToolPermission: resolveLocalToolPermission(settings, boxComputerId),
       });
     }
 
@@ -2557,6 +2727,7 @@ export async function handleLocalRoute(
       kind: dev?.clientKind ?? 'web',
       pushCapable: dev?.pushCapable ?? false,
       push: dev?.pushConfig ?? { provider: 'none' },
+      locale: dev ? (deps.db.getDeviceLocale(dev.id) ?? null) : null,
     });
     return true;
   }
@@ -2569,6 +2740,9 @@ export async function handleLocalRoute(
     if (provider !== 'none') {
       const hasTarget = Boolean(push.barkUrl || push.fcmToken || push.ntfyUrl || push.endpoint || push.webhookUrl || push.deviceToken);
       if (!hasTarget) throw badRequest(`push provider ${provider} requires a token or URL`);
+    }
+    if (typeof body.locale === 'string' && body.locale.trim().length > 0 && body.locale.trim().length <= 32) {
+      deps.db.setDeviceLocale(auth.device.id, body.locale.trim());
     }
     deps.db.db
       .prepare(
@@ -2590,6 +2764,7 @@ export async function handleLocalRoute(
       kind: updated.clientKind,
       pushCapable: updated.pushCapable,
       push: updated.pushConfig,
+      locale: deps.db.getDeviceLocale(updated.id) ?? null,
     });
     return true;
   }
@@ -2712,7 +2887,7 @@ export async function handleLocalRoute(
   /* ------------------------- 57-63. Audio & Voice ------------------------- */
   if (pathname === '/local/audio/transcriptions' && method === 'POST') {
     const contentType = String(req.headers['content-type'] ?? '');
-    let lang = 'en';
+    let lang = '';
     let audioBuf: Buffer | null = null;
     let mimeType = 'audio/wav';
     let filename = 'recording.wav';
@@ -2737,7 +2912,7 @@ export async function handleLocalRoute(
       }
     } else {
       const body = (await readJson(req, 26 * 1024 * 1024)) as Record<string, unknown>;
-      lang = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'en';
+      lang = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : '';
       const b64 =
         typeof body.audioBase64 === 'string'
           ? body.audioBase64
@@ -2760,17 +2935,23 @@ export async function handleLocalRoute(
         audio: audioBuf,
         mimeType,
         filename,
-        language: lang,
+        language: lang || undefined,
         fetchImpl: deps.fetchImpl,
       });
       if (stt) {
-        sendJson(res, 200, { ok: true, text: stt.text, language: stt.language ?? lang, provider: stt.provider });
+        const resolvedLang = stt.language ?? (lang || undefined);
+        sendJson(res, 200, {
+          ok: true,
+          text: stt.text,
+          ...(resolvedLang ? { language: resolvedLang } : {}),
+          provider: stt.provider,
+        });
         return true;
       }
     }
 
     if (deps.kernel?.isDemoLlmMode() || process.env.ROKBOT_ALLOW_DEMO_STT === '1') {
-      sendJson(res, 200, { text: 'Transcribed audio sample.', duration: 1.2, language: lang });
+      sendJson(res, 200, { text: 'Transcribed audio sample.', duration: 1.2, language: lang || 'en' });
       return true;
     }
     sendJson(res, 503, {
@@ -2844,6 +3025,10 @@ export async function handleLocalRoute(
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? '');
     deps.auth.assertAgentAccess(auth, agentId);
+    const incomingCallId =
+      typeof body.incomingCallId === 'string' && body.incomingCallId.trim()
+        ? body.incomingCallId.trim()
+        : undefined;
     const sess = deps.voice.createSession({
       agentId,
       userId: auth.user.id,
@@ -2851,8 +3036,39 @@ export async function handleLocalRoute(
       audioProcessing: typeof body.audioProcessing === 'string' ? body.audioProcessing : 'native-aec-v1',
       voice: body.voice,
       origin,
+      incomingCallId,
     });
     sendJson(res, 200, sess);
+    return true;
+  }
+
+  if (pathname === '/local/voice/incoming' && method === 'GET') {
+    sendJson(res, 200, { ok: true, call: deps.voice.getActiveIncomingCallForUser(auth.user.id) });
+    return true;
+  }
+
+  const incRespMatch = /^\/local\/voice\/incoming\/([^/]+)\/respond$/.exec(pathname);
+  if (incRespMatch && method === 'POST') {
+    const callId = decodeURIComponent(incRespMatch[1]!);
+    const body = (await readJson(req, 8 * 1024)) as Record<string, unknown>;
+    const action = body.action === 'accept' || body.action === 'decline' ? body.action : null;
+    if (!action) throw badRequest('action must be "accept" or "decline"');
+    const result = deps.voice.respondToIncomingCall({
+      callId,
+      userId: auth.user.id,
+      action,
+      deviceId: auth.device?.id ?? null,
+    });
+    if (!result.ok) {
+      throw new HttpError(result.status, result.error);
+    }
+    sendJson(res, 200, {
+      ok: true,
+      callId: result.call.callId,
+      status: result.call.status,
+      alreadyResolved: result.alreadyResolved,
+      call: result.call,
+    });
     return true;
   }
 
@@ -2897,6 +3113,25 @@ export async function handleLocalRoute(
     return true;
   }
 
+  if (pathname === '/local/voice/memo/retry' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
+    const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+    const agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+    const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
+    if (!agentId || !entryId) {
+      sendJson(res, 400, { ok: false, error: 'agentId and entryId are required' });
+      return true;
+    }
+    deps.auth.assertAgentAccess(auth, agentId);
+    const result = deps.kernel.tools.retryVoiceMemoSynthesis(agentId, entryId, auth.user.id);
+    if (!result.ok) {
+      sendJson(res, result.statusCode ?? 400, { ok: false, error: result.error ?? 'Retry failed' });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, status: result.status, entry: result.entry });
+    return true;
+  }
+
   /* ------------------------- 65. Avatar Generate ------------------------- */
   if (pathname === '/local/avatar/generate' && method === 'POST') {
     enforceMemberMediaQuota(deps.db, auth, 'avatar');
@@ -2924,6 +3159,20 @@ export async function handleLocalRoute(
     const png = generateArtisticAvatarPng(prompt, 256);
     const imageBase64 = png.toString('base64');
     sendJson(res, 200, { ok: true, imageBase64, dataUrl: `data:image/png;base64,${imageBase64}` });
+    return true;
+  }
+
+  /* ------------------------- 65b. Mobile Widget Deck ------------------------- */
+  if (pathname === '/local/widget/deck' && method === 'GET') {
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const deck = buildWidgetDeck(deps.db, {
+      userId: auth.user.id,
+      role: auth.user.role,
+      timeZone: url.searchParams.get('tz') ?? url.searchParams.get('timeZone'),
+      context: url.searchParams.get('ctx') ?? url.searchParams.get('context'),
+      limit: Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : undefined,
+    });
+    sendJson(res, 200, deck);
     return true;
   }
 
@@ -3019,6 +3268,7 @@ export async function handleLocalRoute(
         'enabled',
         'mode',
         'personaAdapt',
+        'proactiveCallEnabled',
         'quietHours',
         'maxDailyPerBot',
         'minIntervalMinutes',
@@ -3043,6 +3293,7 @@ export async function handleLocalRoute(
             ? { mode: mapCanonicalProactiveMode(dPatch.mode) === 'inherit' ? defaults.mode : (mapCanonicalProactiveMode(dPatch.mode) as 'off' | 'task_only' | 'full') }
             : {}),
           ...(typeof dPatch.personaAdapt === 'boolean' ? { personaAdapt: dPatch.personaAdapt } : {}),
+          ...(typeof dPatch.proactiveCallEnabled === 'boolean' ? { proactiveCallEnabled: dPatch.proactiveCallEnabled } : {}),
           ...(dPatch.quietHours && typeof dPatch.quietHours === 'object'
             ? {
                 quietHours: {
@@ -3108,6 +3359,7 @@ export async function handleLocalRoute(
           enabled: botCfg.enabled,
           mode: botCfg.mode,
           styleOverride: botCfg.styleOverride,
+          proactiveCallMode: botCfg.proactiveCallMode,
           quietHours: botCfg.quietHours,
           customHint: botCfg.customHint,
           maxDailyMessages: botCfg.maxDailyMessages,
@@ -3119,6 +3371,13 @@ export async function handleLocalRoute(
       const persona = inferPersonaArchetype(ag, botCfg?.styleOverride !== 'auto' ? botCfg?.styleOverride : undefined);
       const effectiveMode =
         !defaults.enabled ? 'off' : !botCfg || botCfg.mode === 'inherit' ? defaults.mode : botCfg.mode;
+      const effectiveProactiveCallEnabled = ag.isGroup
+        ? false
+        : botCfg?.proactiveCallMode === 'on'
+          ? true
+          : botCfg?.proactiveCallMode === 'off'
+            ? false
+            : Boolean(defaults.proactiveCallEnabled);
       const effectiveMaxDaily = botCfg ? botCfg.maxDailyMessages : defaults.maxDailyPerBot;
       const qhEnabled =
         botCfg?.quietHours.mode === 'off'
@@ -3153,6 +3412,7 @@ export async function handleLocalRoute(
         persona,
         effective: {
           mode: effectiveMode,
+          proactiveCallEnabled: effectiveProactiveCallEnabled,
           maxDaily: effectiveMaxDaily,
           quietHours: { enabled: qhEnabled, start: qhStart, end: qhEnd },
         },
@@ -3290,7 +3550,12 @@ export async function handleLocalRoute(
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
     const platform = typeof body.platform === 'string' && body.platform.trim() ? body.platform.trim() : 'all';
     const force = body.force !== false;
-    const result = await deps.updates.broadcastUpdateNotification(platform, undefined, { force });
+    const rawAccept = req.headers['accept-language'];
+    const fallbackLocale =
+      typeof body.locale === 'string' && body.locale.trim()
+        ? body.locale.trim()
+        : parseAcceptLanguageHeader(Array.isArray(rawAccept) ? rawAccept.join(',') : rawAccept);
+    const result = await deps.updates.broadcastUpdateNotification(platform, undefined, { force, fallbackLocale });
     sendJson(res, 200, { ok: true, ...result, status: deps.updates.getStatus() });
     return true;
   }
@@ -3550,7 +3815,29 @@ export async function handleLocalRoute(
   if (pathname === '/local/memory') {
     if (method === 'GET') {
       const mem = deps.db.getUserMemory(auth.user.id);
-      sendJson(res, 200, { ok: true, userId: auth.user.id, content: mem.content, updatedAtMs: mem.updatedAtMs });
+      const items = deps.db.listMemoryItems({
+        owners: [{ scope: 'user', ownerId: auth.user.id }],
+        status: 'all',
+        limit: 200,
+      });
+      const activeCount = items.filter((i) => i.status === 'active').length;
+      const archivedCount = items.filter((i) => i.status === 'archived' || i.status === 'superseded').length;
+      const pubCfg = deps.db.getMemoryConfigPublic();
+      sendJson(res, 200, {
+        ok: true,
+        userId: auth.user.id,
+        content: mem.content,
+        entries: items,
+        activeCount,
+        archivedCount,
+        settings: {
+          enabled: pubCfg.enabled,
+          autoDreamEnabled: pubCfg.autoDreamEnabled,
+          externalProviderKind: pubCfg.externalProvider.provider,
+          externalProviderMode: pubCfg.externalProvider.mode,
+        },
+        updatedAtMs: mem.updatedAtMs,
+      });
       return true;
     }
     if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
@@ -3558,7 +3845,127 @@ export async function handleLocalRoute(
       const content = typeof body.content === 'string' ? body.content : typeof body.memory === 'string' ? body.memory : null;
       if (content === null) throw badRequest('content must be a string');
       const saved = deps.db.setUserMemory(auth.user.id, content);
-      sendJson(res, 200, { ok: true, userId: auth.user.id, content: saved.content, updatedAtMs: saved.updatedAtMs });
+      const items = deps.db.listMemoryItems({
+        owners: [{ scope: 'user', ownerId: auth.user.id }],
+        status: 'all',
+        limit: 200,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        userId: auth.user.id,
+        content: saved.content,
+        entries: items,
+        activeCount: items.filter((i) => i.status === 'active').length,
+        archivedCount: items.filter((i) => i.status === 'archived' || i.status === 'superseded').length,
+        updatedAtMs: saved.updatedAtMs,
+      });
+      return true;
+    }
+  }
+
+  if (pathname === '/local/memory/dream' && method === 'POST') {
+    const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (agentId) deps.auth.assertAgentAccess(auth, agentId);
+    const result = await deps.kernel.memoryExtractor.runDreamConsolidation({
+      agentId,
+      userId: auth.user.id,
+      force: body.force !== false,
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (pathname === '/local/memory/items') {
+    if (method === 'GET') {
+      const scopeParam = url.searchParams.get('scope');
+      const agentId = url.searchParams.get('agentId');
+      const statusParam = url.searchParams.get('status') ?? 'all';
+      const categoryParam = url.searchParams.get('category') ?? undefined;
+      const limit = Math.min(300, Math.max(1, Number(url.searchParams.get('limit') ?? 200) || 200));
+      const owners: Array<{ scope: 'agent' | 'user'; ownerId: string }> = [];
+      if (agentId) {
+        deps.auth.assertAgentAccess(auth, agentId);
+        if (scopeParam !== 'user') owners.push({ scope: 'agent', ownerId: agentId });
+      }
+      if (scopeParam !== 'agent' || !agentId) {
+        owners.push({ scope: 'user', ownerId: auth.user.id });
+      }
+      const items = deps.db.listMemoryItems({
+        owners,
+        status: statusParam === 'active' || statusParam === 'archived' || statusParam === 'superseded' || statusParam === 'rejected'
+          ? statusParam
+          : 'all',
+        category: categoryParam,
+        limit,
+      });
+      sendJson(res, 200, { ok: true, items });
+      return true;
+    }
+    if (method === 'POST') {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const content = typeof body.content === 'string' ? body.content.trim() : '';
+      if (!content) throw badRequest('content is required');
+      const scope: 'agent' | 'user' = body.scope === 'user' ? 'user' : 'agent';
+      const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : '';
+      if (scope === 'agent') {
+        if (!agentId) throw badRequest('agentId is required for agent-scoped memory item');
+        deps.auth.assertAgentAccess(auth, agentId);
+      }
+      const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+      const category = typeof body.category === 'string' && validCats.has(body.category)
+        ? (body.category as 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference')
+        : scope === 'user' ? 'preference' : 'fact';
+      const item = deps.kernel.memoryEngine.upsertItem({
+        scope,
+        ownerId: scope === 'user' ? auth.user.id : agentId,
+        category,
+        title: typeof body.title === 'string' ? body.title : '',
+        content,
+        tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : [],
+        importance: typeof body.importance === 'number' ? body.importance : 1.0,
+        confidence: 1.0,
+        pinned: Boolean(body.pinned),
+        source: 'manual',
+      });
+      sendJson(res, 201, { ok: true, item });
+      return true;
+    }
+  }
+
+  const memItemMatch = /^\/local\/memory\/items\/([^/]+)$/.exec(pathname);
+  if (memItemMatch) {
+    const itemId = decodeURIComponent(memItemMatch[1]!);
+    const existing = deps.db.getMemoryItemById(itemId);
+    if (!existing) throw notFound(`memory item not found: ${itemId}`);
+    if (existing.scope === 'user') {
+      if (existing.ownerId !== auth.user.id && auth.user.role !== 'admin') throw forbidden('access denied');
+    } else {
+      deps.auth.assertAgentAccess(auth, existing.ownerId);
+    }
+    if (method === 'PATCH' || method === 'PUT') {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+      const validStatuses = new Set(['active', 'superseded', 'archived', 'rejected']);
+      const updated = deps.db.updateMemoryItem(itemId, {
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(typeof body.content === 'string' && body.content.trim() ? { content: body.content.trim() } : {}),
+        ...(typeof body.category === 'string' && validCats.has(body.category)
+          ? { category: body.category as 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference' }
+          : {}),
+        ...(typeof body.status === 'string' && validStatuses.has(body.status)
+          ? { status: body.status as 'active' | 'superseded' | 'archived' | 'rejected' }
+          : {}),
+        ...(Array.isArray(body.tags) ? { tags: body.tags.filter((t): t is string => typeof t === 'string') } : {}),
+        ...(typeof body.importance === 'number' ? { importance: body.importance } : {}),
+        ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+      });
+      sendJson(res, 200, { ok: true, item: updated });
+      return true;
+    }
+    if (method === 'DELETE') {
+      deps.db.deleteMemoryItem(itemId);
+      sendJson(res, 200, { ok: true, id: itemId });
       return true;
     }
   }
@@ -3655,44 +4062,15 @@ export async function handleLocalRoute(
   const sharedBrowserMatch = /^\/local\/agents\/([^/]+)\/box\/shared-browser\/(export|import)$/.exec(pathname);
   if (sharedBrowserMatch && method === 'POST') {
     const agentId = decodeURIComponent(sharedBrowserMatch[1]!);
-    const action = sharedBrowserMatch[2]!;
+    const action = sharedBrowserMatch[2]! as 'export' | 'import';
     deps.auth.assertAgentAccess(auth, agentId);
     const body = (await readJson(req, action === 'import' ? 6 * 1024 * 1024 : 64 * 1024)) as Record<string, unknown>;
 
-    const rawHosts = Array.isArray(body.allowedHosts) ? body.allowedHosts : [];
-    const cleanedHosts: string[] = [];
-    const seenHosts = new Set<string>();
-    for (const item of rawHosts) {
-      let host = String(item ?? '').trim().toLowerCase();
-      if (!host) continue;
-      if (host.includes('://')) {
-        try {
-          host = new URL(host).hostname.toLowerCase();
-        } catch {
-          throw badRequest(`invalid allowedHosts entry: ${String(item).slice(0, 80)}`);
-        }
-      }
-      host = host.replace(/^\.+/, '').replace(/\.+$/, '').replace(/:\d+$/, '');
-      if (
-        !host ||
-        host.includes('*') ||
-        !/^[a-z0-9.-]+$/.test(host) ||
-        !host.includes('.') ||
-        host === 'localhost' ||
-        host === '127.0.0.1' ||
-        /^10\./.test(host) ||
-        /^192\.168\./.test(host) ||
-        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-      ) {
-        throw badRequest(`invalid or disallowed host: ${String(item).slice(0, 80)}`);
-      }
-      if (!seenHosts.has(host)) {
-        seenHosts.add(host);
-        cleanedHosts.push(host);
-      }
-    }
-    if (cleanedHosts.length === 0 || cleanedHosts.length > 32) {
-      throw badRequest('allowedHosts must contain 1 to 32 valid public hostnames');
+    let cleanedHosts: string[];
+    try {
+      cleanedHosts = cleanAllowedHosts(body.allowedHosts);
+    } catch (err) {
+      throw badRequest(err instanceof Error ? err.message : 'invalid allowedHosts');
     }
 
     const boxClient = deps.boxManager.getClientForAgent(agentId, auth.user.id);
@@ -3701,50 +4079,58 @@ export async function handleLocalRoute(
     }
 
     if (action === 'export') {
-      const execRes = await boxClient.exec({
-        cmd: ['/usr/local/bin/rokbot-shared-browser', 'export', '--hosts', cleanedHosts.join(',')],
-        timeoutMs: 25_000,
-      });
-      if (execRes.exitCode !== 0) {
-        throw new HttpError(502, (execRes.stderr || execRes.stdout || 'shared browser export failed').slice(0, 500));
-      }
-      let parsed: Record<string, unknown>;
       try {
-        parsed = JSON.parse(execRes.stdout || '{}') as Record<string, unknown>;
-      } catch {
-        throw new HttpError(502, 'shared browser export returned invalid JSON');
+        const result =
+          boxClient instanceof HostLocalBoxClient
+            ? await syncSharedBrowserOnHost({
+                action: 'export',
+                hostDataDir: deps.db.dataDir,
+                agentId,
+                ownerUserId: auth.user.id,
+                allowedHosts: cleanedHosts,
+                guiAvailable: boxClient.getGuiCapability().available,
+              })
+            : await syncSharedBrowserInContainerBox(boxClient, 'export', { allowedHosts: cleanedHosts });
+        sendJson(res, 200, result);
+        return true;
+      } catch (err) {
+        throw new HttpError(502, (err instanceof Error ? err.message : 'shared browser export failed').slice(0, 500));
       }
-      sendJson(res, 200, { ok: true, ...parsed });
-      return true;
     }
 
-    const cookies = Array.isArray(body.cookies) ? body.cookies : [];
-    const storage = Array.isArray(body.storage) ? body.storage : [];
-    if (cookies.length > 500) {
-      throw badRequest('too many cookies (max 500)');
-    }
-    if (storage.length > 300) {
-      throw badRequest('too many storage entries (max 300)');
-    }
-    const execRes = await boxClient.exec({
-      cmd: ['/usr/local/bin/rokbot-shared-browser', 'import'],
-      stdin: JSON.stringify({ allowedHosts: cleanedHosts, cookies, storage }),
-      timeoutMs: 30_000,
-    });
-    if (execRes.exitCode !== 0) {
-      throw new HttpError(502, (execRes.stderr || execRes.stdout || 'shared browser import failed').slice(0, 500));
-    }
-    let parsed: Record<string, unknown>;
+    let validated;
     try {
-      parsed = JSON.parse(execRes.stdout || '{}') as Record<string, unknown>;
-    } catch {
-      throw new HttpError(502, 'shared browser import returned invalid JSON');
+      validated = validateSharedBrowserPayload({
+        allowedHosts: cleanedHosts,
+        cookies: body.cookies,
+        storage: body.storage,
+      });
+    } catch (err) {
+      throw badRequest(err instanceof Error ? err.message : 'invalid shared browser payload');
     }
-    sendJson(res, 200, { ok: true, ...parsed });
-    return true;
+
+    try {
+      const result =
+        boxClient instanceof HostLocalBoxClient
+          ? await syncSharedBrowserOnHost({
+              action: 'import',
+              hostDataDir: deps.db.dataDir,
+              agentId,
+              ownerUserId: auth.user.id,
+              allowedHosts: validated.allowedHosts,
+              cookies: validated.cookies,
+              storage: validated.storage,
+              guiAvailable: boxClient.getGuiCapability().available,
+            })
+          : await syncSharedBrowserInContainerBox(boxClient, 'import', validated);
+      sendJson(res, 200, result);
+      return true;
+    } catch (err) {
+      throw new HttpError(502, (err instanceof Error ? err.message : 'shared browser import failed').slice(0, 500));
+    }
   }
 
-  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/memory|\/tool-permissions|\/voice-nudge|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
+  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/memory(?:\/extract|\/settings)?|\/tool-permissions|\/voice-nudge|\/proactive-call|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
   if (agentSubMatch) {
     const agentId = decodeURIComponent(agentSubMatch[1]!);
     const sub = agentSubMatch[2] ?? '';
@@ -3852,10 +4238,92 @@ export async function handleLocalRoute(
       return true;
     }
 
+    if (sub === '/voice-model' && method === 'POST') {
+      const rec = deps.db.getAgentRecord(agentId);
+      if (!rec) throw notFound(`agent not found: ${agentId}`);
+      if (rec.ownerUserId !== auth.user.id && auth.user.role !== 'admin') {
+        throw forbidden('cannot configure voice model for another user bot');
+      }
+      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      if (!('profileId' in body)) {
+        throw badRequest('profileId is required (string or null)');
+      }
+      const profileId =
+        body.profileId === null
+          ? null
+          : typeof body.profileId === 'string'
+            ? body.profileId.trim()
+            : undefined;
+      if (profileId === undefined || profileId === '') {
+        throw badRequest('profileId must be a non-empty string or null');
+      }
+      let effort: EffortLevel = 'default';
+      if (body.effort !== undefined) {
+        const parsedEffort = EffortLevelSchema.safeParse(body.effort);
+        if (!parsedEffort.success) {
+          throw badRequest(`invalid effort level: ${String(body.effort)}`);
+        }
+        effort = parsedEffort.data;
+      }
+
+      const mutated = deps.db.mutateModelConfig<ScenarioRoute | null>((cfg) => {
+        if (profileId !== null && !cfg.profiles.some((p) => p.id === profileId)) {
+          throw badRequest(`unknown profileId: ${profileId}`);
+        }
+        cfg.botVoiceRoutes = cfg.botVoiceRoutes ?? {};
+        if (profileId === null) {
+          delete cfg.botVoiceRoutes[agentId];
+          return { config: cfg, result: null };
+        }
+        const prevRoute = cfg.botVoiceRoutes[agentId];
+        const nextRoute: ScenarioRoute = {
+          profileId,
+          effort: body.effort !== undefined ? effort : prevRoute?.effort ?? 'default',
+        };
+        cfg.botVoiceRoutes[agentId] = nextRoute;
+        return { config: cfg, result: nextRoute };
+      });
+
+      const revision = String(mutated.revision);
+      deps.hotReloadConfig?.('models', agentId);
+      deps.bus.publish('model-config', {
+        revision,
+        updatedAt: mutated.updatedAt,
+        changedAgentId: agentId,
+        scope: 'models',
+      });
+      sendJson(res, 200, {
+        ok: true,
+        agentId,
+        route: mutated.result,
+        revision,
+      });
+      return true;
+    }
+
     if (sub === '/memory') {
       if (method === 'GET') {
         const mem = deps.db.getAgentMemory(agentId);
-        sendJson(res, 200, { ok: true, agentId, content: mem.content, entries: [], updatedAtMs: mem.updatedAtMs });
+        const items = deps.db.listMemoryItems({
+          owners: [{ scope: 'agent', ownerId: agentId }],
+          status: 'all',
+          limit: 200,
+        });
+        const cursor = deps.db.getMemoryExtractionCursor(agentId);
+        const activeCount = items.filter((i) => i.status === 'active').length;
+        const archivedCount = items.filter((i) => i.status === 'archived' || i.status === 'superseded').length;
+        sendJson(res, 200, {
+          ok: true,
+          agentId,
+          content: mem.content,
+          entries: items,
+          activeCount,
+          archivedCount,
+          learnEnabled: deps.db.isAgentMemoryLearnEnabled(agentId),
+          lastExtractedAtMs: cursor.lastExtractedAtMs || null,
+          lastDreamAtMs: cursor.lastDreamAtMs || null,
+          updatedAtMs: mem.updatedAtMs,
+        });
         return true;
       }
       if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
@@ -3863,9 +4331,45 @@ export async function handleLocalRoute(
         const content = typeof body.content === 'string' ? body.content : typeof body.memory === 'string' ? body.memory : null;
         if (content === null) throw badRequest('content must be a string');
         const saved = deps.db.setAgentMemory(agentId, content);
-        sendJson(res, 200, { ok: true, agentId, content: saved.content, entries: [], updatedAtMs: saved.updatedAtMs });
+        const items = deps.db.listMemoryItems({
+          owners: [{ scope: 'agent', ownerId: agentId }],
+          status: 'all',
+          limit: 200,
+        });
+        const cursor = deps.db.getMemoryExtractionCursor(agentId);
+        sendJson(res, 200, {
+          ok: true,
+          agentId,
+          content: saved.content,
+          entries: items,
+          activeCount: items.filter((i) => i.status === 'active').length,
+          archivedCount: items.filter((i) => i.status === 'archived' || i.status === 'superseded').length,
+          learnEnabled: deps.db.isAgentMemoryLearnEnabled(agentId),
+          lastExtractedAtMs: cursor.lastExtractedAtMs || null,
+          lastDreamAtMs: cursor.lastDreamAtMs || null,
+          updatedAtMs: saved.updatedAtMs,
+        });
         return true;
       }
+    }
+
+    if (sub === '/memory/extract' && method === 'POST') {
+      const result = await deps.kernel.memoryExtractor.extractIncrementalForAgent(agentId, {
+        force: true,
+        source: 'manual_extract',
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (sub === '/memory/settings' && (method === 'PATCH' || method === 'PUT')) {
+      const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      if (typeof body.learnEnabled !== 'boolean') {
+        throw badRequest('learnEnabled must be a boolean');
+      }
+      deps.db.setAgentMemoryLearnEnabled(agentId, body.learnEnabled);
+      sendJson(res, 200, { ok: true, agentId, learnEnabled: deps.db.isAgentMemoryLearnEnabled(agentId) });
+      return true;
     }
 
     if (!sub && method === 'PATCH') {
@@ -4001,6 +4505,35 @@ export async function handleLocalRoute(
       return true;
     }
 
+    if (sub === '/proactive-call' && method === 'POST') {
+      if (rec.isGroup) {
+        throw badRequest('Proactive voice calls are only supported for individual bots');
+      }
+      const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      const isTest = body.test === true;
+      if (!isTest && !resolveEffectiveProactiveCallEnabled(deps.db, agentId, auth.user.id)) {
+        throw new HttpError(403, 'Proactive Bot calls are disabled in settings');
+      }
+      const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
+      const openingLine =
+        typeof body.openingLine === 'string' && body.openingLine.trim()
+          ? body.openingLine.trim()
+          : undefined;
+      const urgent = body.urgent === true;
+      const result = deps.voice.initiateIncomingCall({
+        agentId,
+        userId: auth.user.id,
+        reason: reason ?? (isTest ? `${rec.name} 正在向你发起测试通话` : undefined),
+        openingLine: openingLine ?? (isTest ? `你好，我是 ${rec.name}，这是一次主动来电测试，有什么我可以帮你的吗？` : undefined),
+        urgent,
+      });
+      if (!result.ok) {
+        throw new HttpError(result.status, result.error);
+      }
+      sendJson(res, 200, { ok: true, call: result.call });
+      return true;
+    }
+
     if (sub === '/proactive') {
       if (method === 'GET') {
         const cfg = readProactiveBotRow(deps.db, agentId);
@@ -4011,6 +4544,7 @@ export async function handleLocalRoute(
             enabled: false,
             mode: 'inherit',
             styleOverride: 'auto',
+            proactiveCallMode: 'inherit',
             cooldownMinutes: 60,
             quietHours: { mode: 'inherit', enabled: true },
             customHint: '',

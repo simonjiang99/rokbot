@@ -17,16 +17,21 @@ import {
 import {
   buildDemoPluginRuntime,
   buildDemoUsageReport,
+  buildDualBrainCasualReply,
+  buildDualBrainProgressReply,
   buildUsageCanvasHtml,
   createDemoDataset,
+  DEMO_DUAL_BRAIN_030,
+  DEMO_MULTI_THREAD_CONTEXT_030,
   type DemoAutomationRecord,
   type DemoCanvasAnnotation,
   type DemoDataset,
   type DemoLang,
+  type DemoThreadContext,
 } from './demo-fixtures';
 
 const DEMO_CHANNEL_NAME = 'rokbot-website-demo-v1';
-const DEMO_VERSION = typeof __ROKBOT_WEB_VERSION__ !== 'undefined' ? __ROKBOT_WEB_VERSION__ : '0.1.31';
+const DEMO_VERSION = typeof __ROKBOT_WEB_VERSION__ !== 'undefined' ? __ROKBOT_WEB_VERSION__ : '0.3.0';
 
 declare const __ROKBOT_WEB_VERSION__: string | undefined;
 
@@ -83,9 +88,20 @@ function parseUrlPath(rawPath: string): { pathname: string; params: URLSearchPar
   };
 }
 
-function pickContextualReply(agentId: string, prompt: string, lang: DemoLang): string {
+function pickContextualReply(
+  agentId: string,
+  prompt: string,
+  lang: DemoLang,
+  opts?: { dualBrainActive?: boolean; dualBrainStepIdx?: number },
+): string {
   const p = prompt.toLowerCase();
   const isEn = lang === 'en';
+  if (/进展如何|进度如何|how'?s it going|any update|build status/.test(p)) {
+    return buildDualBrainProgressReply(opts?.dualBrainStepIdx ?? 0, lang);
+  }
+  if (/发布会标题|launch tagline|tagline|slogan/.test(p) || opts?.dualBrainActive) {
+    return buildDualBrainCasualReply(prompt, lang);
+  }
   if (/^\[canvas feedback\]/i.test(prompt.trim())) {
     return isEn
       ? `Applied your **Canvas pin annotation** and published the next version. Click **Open** on the card to inspect the updated layout or drop another pin.`
@@ -176,6 +192,9 @@ export class DemoTransport implements RokBotTransport {
   private senderId = `demo-${Math.random().toString(36).slice(2, 10)}`;
   private channel: BroadcastChannel | null = null;
   private activeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private dualBrainActive = false;
+  private dualBrainStepIdx = 0;
+  private threadContexts: Record<'main' | 'worker', DemoThreadContext> = clone(DEMO_MULTI_THREAD_CONTEXT_030);
 
   constructor(opts: DemoTransportOptions = {}) {
     this.lang = opts.lang === 'en' ? 'en' : 'zh-CN';
@@ -209,9 +228,43 @@ export class DemoTransport implements RokBotTransport {
     this.dataset.lang = lang;
   }
 
+  setDualBrainActive(active: boolean): void {
+    this.dualBrainActive = active;
+    if (!active) this.dualBrainStepIdx = 0;
+  }
+
+  setDualBrainStep(stepIdx: number): void {
+    this.dualBrainStepIdx = Math.max(0, stepIdx);
+  }
+
+  isDualBrainActive(): boolean {
+    return this.dualBrainActive;
+  }
+
+  getThreadContexts(): Record<'main' | 'worker', DemoThreadContext> {
+    return clone(this.threadContexts);
+  }
+
+  compactThreadContext(threadId: 'main' | 'worker'): DemoThreadContext {
+    const cur = this.threadContexts[threadId];
+    const nextHistory = Math.max(4_000, Math.round(cur.breakdown.history * 0.35));
+    const nextBreakdown = { ...cur.breakdown, history: nextHistory };
+    const usedTokens =
+      nextBreakdown.system + nextBreakdown.memory + nextBreakdown.tools + nextBreakdown.history;
+    this.threadContexts[threadId] = {
+      ...cur,
+      usedTokens,
+      breakdown: nextBreakdown,
+    };
+    return clone(this.threadContexts[threadId]);
+  }
+
   reset(opts?: { broadcast?: boolean }): void {
     for (const t of this.activeTimers) clearTimeout(t);
     this.activeTimers.clear();
+    this.dualBrainActive = false;
+    this.dualBrainStepIdx = 0;
+    this.threadContexts = clone(DEMO_MULTI_THREAD_CONTEXT_030);
     this.dataset = createDemoDataset(this.lang);
     this.emit({ channel: 'agents', payload: { agents: clone(this.dataset.agents) } } as HostSseEnvelope, false);
     this.emit({ channel: 'host-settings', payload: clone(this.dataset.hostSettings) } as HostSseEnvelope, false);
@@ -531,11 +584,33 @@ export class DemoTransport implements RokBotTransport {
         return clone(this.dataset.hostSettings) as T;
 
       case 'setHostSettings': {
-        const patch = (args.settings ?? args) as Partial<HostSettings>;
-        this.dataset.hostSettings = {
-          ...this.dataset.hostSettings,
-          ...patch,
+        const patch = (args.settings ?? args) as Partial<HostSettings> & {
+          localToolPermissionMachineId?: string;
         };
+        const machineId =
+          typeof patch.localToolPermissionMachineId === 'string'
+            ? patch.localToolPermissionMachineId.trim()
+            : '';
+        const { localToolPermissionMachineId: _dropMid, ...rest } = patch;
+        if (
+          machineId &&
+          (rest.localToolPermission === 'ask' ||
+            rest.localToolPermission === 'always' ||
+            rest.localToolPermission === 'never')
+        ) {
+          this.dataset.hostSettings = {
+            ...this.dataset.hostSettings,
+            localToolPermissionByMachineId: {
+              ...(this.dataset.hostSettings.localToolPermissionByMachineId ?? {}),
+              [machineId]: rest.localToolPermission,
+            },
+          };
+        } else {
+          this.dataset.hostSettings = {
+            ...this.dataset.hostSettings,
+            ...rest,
+          };
+        }
         this.postSync({
           type: 'dataset-patch',
           senderId: this.senderId,
@@ -813,10 +888,33 @@ export class DemoTransport implements RokBotTransport {
           timestampMs: now,
         } as TolerantTranscriptEntry;
         this.appendEntry(targetId, userEntry);
-        const replyText = pickContextualReply(targetId, prompt, this.lang);
-        this.streamAssistantReply(targetId, replyText);
+        const replyText = pickContextualReply(targetId, prompt, this.lang, {
+          dualBrainActive: this.dualBrainActive,
+          dualBrainStepIdx: this.dualBrainStepIdx,
+        });
+        const isFastDualBrain =
+          this.dualBrainActive ||
+          /进展如何|进度如何|how'?s it going|any update|发布会标题|launch tagline/i.test(prompt);
+        if (isFastDualBrain) {
+          this.schedule(() => {
+            this.appendEntry(targetId, {
+              id: `${targetId}-sidecar-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              seq: (this.dataset.transcripts[targetId]?.length ?? 0) + 1,
+              kind: 'message',
+              role: 'assistant',
+              content: replyText,
+              timestampMs: Date.now(),
+              author: { id: targetId, name: this.dataset.agents.find((a) => a.id === targetId)?.name ?? targetId },
+            } as TolerantTranscriptEntry);
+          }, DEMO_DUAL_BRAIN_030.routingMs);
+        } else {
+          this.streamAssistantReply(targetId, replyText);
+        }
         return { ok: true, accepted: true, entryId: userEntry.id } as T;
       }
+
+      case 'respondIncomingCall':
+        return { ok: true, callId: args.callId, decision: args.decision } as T;
 
       case 'promptAcceptanceStatus':
         return { ok: true, accepted: true, outcome: 'accepted' } as T;
@@ -1073,7 +1171,12 @@ export class DemoTransport implements RokBotTransport {
     const ctxMatch = /^\/local\/context\/([^/]+)(\/compact)?$/.exec(pathname);
     if (ctxMatch) {
       const aid = decodeURIComponent(ctxMatch[1]!);
+      const threadParam = params.get('thread');
       if (ctxMatch[2] === '/compact') {
+        if (threadParam === 'main' || threadParam === 'worker') {
+          const compacted = this.compactThreadContext(threadParam);
+          return ok({ ok: true, compacted: true, thread: threadParam, context: compacted, threads: clone(this.threadContexts) } as T);
+        }
         const cur = this.dataset.contextByAgent[aid];
         if (cur) {
           cur.usedTokens = Math.max(8_000, Math.round(cur.usedTokens * 0.48));
@@ -1081,7 +1184,8 @@ export class DemoTransport implements RokBotTransport {
         }
         return ok({ ok: true, compacted: true } as T);
       }
-      return ok(clone(this.dataset.contextByAgent[aid] ?? this.dataset.contextByAgent.nova) as T);
+      const base = clone(this.dataset.contextByAgent[aid] ?? this.dataset.contextByAgent.nova);
+      return ok({ ...base, threads: clone(this.threadContexts) } as T);
     }
 
     // Memory, Library, Files, Docs, Skills
@@ -1119,11 +1223,18 @@ export class DemoTransport implements RokBotTransport {
     if (pathname === '/local/secrets') return ok({ ok: true, secrets: [] } as T);
     if (pathname === '/local/templates') return ok({ ok: true, templates: [] } as T);
     if (pathname.startsWith('/local/suggestions')) {
+      const isEn = this.lang === 'en';
+      const dualChip = isEn
+        ? DEMO_DUAL_BRAIN_030.progressChipEn
+        : DEMO_DUAL_BRAIN_030.progressChipZh;
+      const suggestions = this.dualBrainActive
+        ? [{ id: 'sugg-dual-progress', text: dualChip, label: dualChip }]
+        : [];
       return ok({
         ok: true,
         enabled: true,
         inlineEnabled: true,
-        suggestions: [],
+        suggestions,
         phrases: [],
       } as T);
     }
@@ -1437,12 +1548,15 @@ export class DemoTransport implements RokBotTransport {
 
     // Computers, Connectors, Webhooks, Proactive, Migrate
     if (pathname === '/local/computers') {
+      const demoCompId = 'boxd-demo';
+      const byMachine = this.dataset.hostSettings.localToolPermissionByMachineId;
+      const perm = byMachine?.[demoCompId] ?? this.dataset.hostSettings.localToolPermission ?? 'ask';
       return ok({
         ok: true,
         available: true,
         computers: [
           {
-            id: 'boxd-demo',
+            id: demoCompId,
             label: 'boxd-ubuntu-24.04',
             connected: true,
             platform: 'linux',
@@ -1450,8 +1564,29 @@ export class DemoTransport implements RokBotTransport {
             arch: 'arm64',
             cuaEnabled: true,
             cuaReady: true,
+            localToolPermission: perm,
           },
         ],
+      } as T);
+    }
+    if (/^\/local\/computers\/[^/]+\/cua$/.test(pathname) && method === 'POST') {
+      const svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">' +
+        '<rect width="640" height="360" rx="16" fill="#111827"/>' +
+        '<rect x="24" y="24" width="592" height="28" rx="8" fill="#1f2937"/>' +
+        '<circle cx="44" cy="38" r="5" fill="#ef4444"/><circle cx="62" cy="38" r="5" fill="#f59e0b"/><circle cx="80" cy="38" r="5" fill="#10b981"/>' +
+        '<text x="320" y="185" text-anchor="middle" fill="#e5e7eb" font-family="sans-serif" font-size="22" font-weight="600">Demo Screen Preview</text>' +
+        '<text x="320" y="216" text-anchor="middle" fill="#9ca3af" font-family="sans-serif" font-size="13">boxd-ubuntu-24.04 · 640×360</text>' +
+        '</svg>';
+      const encoded =
+        typeof btoa === 'function' ? btoa(svg) : Buffer.from(svg, 'utf8').toString('base64');
+      return ok({
+        ok: true,
+        action: 'cua_observe',
+        width: 640,
+        height: 360,
+        mimeType: 'image/svg+xml',
+        dataUrl: `data:image/svg+xml;base64,${encoded}`,
       } as T);
     }
     if (pathname.startsWith('/local/connectors')) {

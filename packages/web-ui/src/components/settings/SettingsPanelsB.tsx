@@ -3,6 +3,8 @@ import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { RokBotCheckbox } from '@/components/common/RokBotCheckbox';
 import { RokBotTimePicker } from '@/components/common/RokBotDateTimePickers';
 import {
+  AlertOctagon,
+  Camera,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -12,13 +14,18 @@ import {
   DatabaseBackup,
   Download,
   HardDrive,
+  History,
   Loader2,
+  Maximize2,
   Pencil,
   Plug,
   Plus,
   RefreshCw,
+  Shield,
+  ShieldCheck,
   Sparkles,
   Trash2,
+  TreePine,
   Upload,
   Wifi,
   X,
@@ -29,8 +36,8 @@ import type {
   QuickPhrase,
   SuggestionsSettings,
 } from '@rokbot/protocol';
-import { isNewerSemver, WEB_UI_VERSION } from '@/lib/app-version';
-import { bi } from '@/lib/i18n';
+import { compareSemver, isNewerSemver, WEB_UI_VERSION } from '@/lib/app-version';
+import { bi, type Lang } from '@/lib/i18n';
 import { isAdminAccount, isMemberAccount } from '@/lib/permissions';
 import { useSessionStore } from '@/stores/session-store';
 import { useRosterStore } from '@/stores/roster-store';
@@ -40,6 +47,7 @@ import { isPluginEnabledInRuntime, usePluginRuntime } from '@/components/plugins
 import {
   getDesktopBridge,
   openHostAdminUrl,
+  type CuaActionLogEntry,
   type DesktopTailcatStatus,
   type DesktopUpdateInfo,
   type DesktopUpdatePreferences,
@@ -51,7 +59,156 @@ import { RokBotLivingLogo } from '@/components/common/LivingLogo';
 import { Modal } from '@/components/common/Modal';
 import { RokBotSwitch } from '@/components/common/RokBotSwitch';
 import { PluginMarketplacePanel } from '@/components/plugins/PluginMarketplacePanel';
+import { ConnectorsCenterContent } from '@/components/workspace/ConnectorsModal';
 import { ChangelogList } from './ChangelogModal';
+
+interface ComputerShotPreview {
+  dataUrl: string;
+  width?: number;
+  height?: number;
+  activeWindowLabel?: string;
+  capturedAtMs: number;
+}
+
+function extractComputerScreenshot(
+  res: Record<string, unknown>,
+  fallbackError: string,
+): ComputerShotPreview | null {
+  if (res.ok === false) {
+    throw new Error(typeof res.error === 'string' && res.error ? res.error : fallbackError);
+  }
+  const nested =
+    res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+      ? (res.data as Record<string, unknown>)
+      : undefined;
+  const rawDataUrl =
+    (typeof res.dataUrl === 'string' && res.dataUrl) ||
+    (typeof nested?.dataUrl === 'string' && nested.dataUrl) ||
+    '';
+  const rawBase64 =
+    (typeof res.screenshotBase64 === 'string' && res.screenshotBase64) ||
+    (typeof nested?.screenshotBase64 === 'string' && nested.screenshotBase64) ||
+    '';
+  const mimeType =
+    (typeof res.mimeType === 'string' && res.mimeType) ||
+    (typeof nested?.mimeType === 'string' && nested.mimeType) ||
+    'image/jpeg';
+  const dataUrl = rawDataUrl || (rawBase64 ? `data:${mimeType};base64,${rawBase64}` : '');
+  if (!dataUrl) return null;
+
+  const width =
+    typeof res.width === 'number'
+      ? res.width
+      : typeof nested?.width === 'number'
+        ? nested.width
+        : undefined;
+  const height =
+    typeof res.height === 'number'
+      ? res.height
+      : typeof nested?.height === 'number'
+        ? nested.height
+        : undefined;
+  const win = res.activeWindow ?? nested?.activeWindow;
+  let activeWindowLabel: string | undefined;
+  if (win && typeof win === 'object' && !Array.isArray(win)) {
+    const w = win as { appName?: unknown; title?: unknown };
+    const parts = [
+      typeof w.appName === 'string' ? w.appName.trim() : '',
+      typeof w.title === 'string' ? w.title.trim() : '',
+    ].filter(Boolean);
+    if (parts.length > 0) activeWindowLabel = parts.join(' — ');
+  }
+  return {
+    dataUrl,
+    ...(width ? { width } : {}),
+    ...(height ? { height } : {}),
+    ...(activeWindowLabel ? { activeWindowLabel } : {}),
+    capturedAtMs: Date.now(),
+  };
+}
+
+const ComputerScreenshotPreview: React.FC<{
+  computerId: string;
+  label: string;
+  shot: ComputerShotPreview;
+  busy?: boolean;
+  lang: Lang;
+  onRefresh: () => void;
+  onZoom: () => void;
+  onClose: () => void;
+}> = ({ computerId, label, shot, busy = false, lang, onRefresh, onZoom, onClose }) => {
+  const timeText = new Date(shot.capturedAtMs).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  return (
+    <div
+      data-testid={`computer-screenshot-preview-${computerId}`}
+      className="mt-2.5 p-2.5 rounded-[12px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2"
+    >
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="min-w-0 flex items-center gap-2 text-[11px] text-[var(--rok-text-muted)] flex-wrap">
+          <span className="font-semibold text-[var(--rok-text-secondary)]">
+            {bi('屏幕截图', 'Screenshot', lang)}
+          </span>
+          {shot.width && shot.height && (
+            <span className="font-mono tabular-nums">
+              {shot.width}×{shot.height}
+            </span>
+          )}
+          <span className="tabular-nums">{timeText}</span>
+          {shot.activeWindowLabel && (
+            <span className="truncate max-w-[220px]" title={shot.activeWindowLabel}>
+              {shot.activeWindowLabel}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onRefresh}
+            title={bi('重新截屏', 'Refresh screenshot', lang)}
+            aria-label={bi('重新截屏', 'Refresh screenshot', lang)}
+            className="w-6 h-6 rounded-full hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] flex items-center justify-center cursor-pointer disabled:opacity-40"
+          >
+            <RefreshCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} />
+          </button>
+          <button
+            type="button"
+            onClick={onZoom}
+            title={bi('查看大图', 'Expand screenshot', lang)}
+            aria-label={bi('查看大图', 'Expand screenshot', lang)}
+            className="w-6 h-6 rounded-full hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] flex items-center justify-center cursor-pointer"
+          >
+            <Maximize2 className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            title={bi('关闭截图预览', 'Close screenshot preview', lang)}
+            aria-label={bi('关闭截图预览', 'Close screenshot preview', lang)}
+            className="w-6 h-6 rounded-full hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={onZoom}
+        className="block w-full rounded-[10px] overflow-hidden border border-[var(--rok-border-subtle)] bg-black/5 cursor-zoom-in"
+      >
+        <img
+          src={shot.dataUrl}
+          alt={`${label} screenshot`}
+          className="max-h-56 w-auto max-w-full mx-auto object-contain"
+        />
+      </button>
+    </div>
+  );
+};
 
 export const AutoReviewSettingsPanel: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
@@ -267,69 +424,25 @@ export const AutoReviewSettingsPanel: React.FC = () => {
   );
 };
 
-export const ConnectorsSettingsPanel: React.FC = () => {
-  const lang = useSessionStore((s) => s.lang);
-  const openConnectors = useUiStore((s) => s.openConnectors);
-  const openSettings = useUiStore((s) => s.openSettings);
-  const closeSettings = useUiStore((s) => s.closeSettings);
-  const [connectors, setConnectors] = useState<unknown[]>([]);
+export const PluginsSettingsPanel: React.FC = () => (
+  <div
+    data-testid="settings-panel-plugins"
+    data-setting-item-id="plugins.marketplace"
+    className="space-y-4"
+  >
+    <PluginMarketplacePanel />
+  </div>
+);
 
-  useEffect(() => {
-    void api
-      .listConnectors()
-      .then((c) => setConnectors(Array.isArray(c) ? c : []))
-      .catch(() => setConnectors([]));
-  }, []);
-
-  return (
-    <div data-testid="settings-panel-connectors" className="space-y-4">
-      {/* 1. Unified Plugin Platform + UI Slots + Marketplace + Plugin Studio */}
-      <div data-setting-item-id="connectors.plugins">
-        <PluginMarketplacePanel />
-      </div>
-
-      {/* 2. Connected Apps (MCP / OAuth) — Native Computer Control moved to Settings -> Computers */}
-      <div data-setting-item-id="connectors.apps" className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
-        <div className="flex items-center justify-between gap-2" data-setting-item-id="connectors.cua">
-          <div>
-            <div className="text-sm font-bold flex items-center gap-2">
-              <Plug className="w-4 h-4 text-[var(--rok-text-primary)]" />
-              <span>{bi('连接应用 (MCP / OAuth)', 'Connected Apps (MCP / OAuth)', lang)}</span>
-            </div>
-            <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
-              {bi(
-                `已配置 ${connectors.length} 个外部连接器 · 原生电脑控制已内化至「电脑与桌面控制」`,
-                `${connectors.length} external connectors configured · Native computer control lives in Computers & Desktop Control`,
-                lang,
-              )}
-            </div>
-          </div>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            data-testid="settings-open-connectors-modal-btn"
-            onClick={() => {
-              closeSettings();
-              openConnectors('catalog');
-            }}
-            className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold cursor-pointer"
-          >
-            {bi('打开连接应用中心 (MCP / OAuth)', 'Open Connectors Center', lang)}
-          </button>
-          <button
-            type="button"
-            data-testid="settings-jump-computers-btn"
-            onClick={() => openSettings('computers')}
-            className="h-8 px-4 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] border border-[var(--rok-border-subtle)] text-xs font-semibold cursor-pointer"
-          >
-            {bi('前往电脑与桌面控制', 'Open Computers & Desktop Control', lang)}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-};
+export const ConnectorsSettingsPanel: React.FC = () => (
+  <div
+    data-testid="settings-panel-connectors"
+    data-setting-item-id="connectors.apps"
+    className="space-y-4"
+  >
+    <ConnectorsCenterContent embedded />
+  </div>
+);
 
 export const SuggestionsSettingsPanel: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
@@ -753,6 +866,7 @@ interface ProactiveDefaultsShape {
   enabled: boolean;
   mode: 'off' | 'task_only' | 'full';
   personaAdapt: boolean;
+  proactiveCallEnabled: boolean;
   quietHours: { enabled: boolean; start: string; end: string };
   maxDailyPerBot: number;
   minIntervalMinutes: number;
@@ -762,7 +876,7 @@ interface ProactiveBotItem {
   agentId: string;
   name: string;
   persona?: { labelZh?: string; labelEn?: string };
-  effective?: { mode?: string; maxDaily?: number };
+  effective?: { mode?: string; proactiveCallEnabled?: boolean; maxDaily?: number };
   state?: { dailySentCount?: number; inQuietHours?: boolean; backedOff?: boolean };
 }
 
@@ -770,6 +884,7 @@ const DEFAULT_UI_PROACTIVE: ProactiveDefaultsShape = {
   enabled: false,
   mode: 'full',
   personaAdapt: true,
+  proactiveCallEnabled: false,
   quietHours: { enabled: true, start: '22:30', end: '08:00' },
   maxDailyPerBot: 3,
   minIntervalMinutes: 60,
@@ -792,6 +907,7 @@ function parseProactiveDefaults(res: Record<string, unknown> | null | undefined)
     enabled: Boolean(raw.enabled),
     mode: modeVal,
     personaAdapt: typeof raw.personaAdapt === 'boolean' ? raw.personaAdapt : true,
+    proactiveCallEnabled: raw.proactiveCallEnabled === true,
     quietHours: {
       enabled: typeof qh.enabled === 'boolean' ? qh.enabled : true,
       start: typeof qh.start === 'string' && qh.start ? qh.start : '22:30',
@@ -932,6 +1048,27 @@ export const ProactiveSettingsPanel: React.FC = () => {
           />
         </div>
 
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3" data-setting-item-id="proactive.call">
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-[var(--rok-text-primary)]">
+              {bi('允许 Bot 主动打电话', 'Allow Proactive Bot Calls', lang)}
+            </div>
+            <p className="text-xs text-[var(--rok-text-muted)] mt-0.5">
+              {bi(
+                '默认关闭。开启后，Bot 遇到紧急阻塞或重要确认时会发起语音来电并弹出电话弹窗。',
+                'Off by default. When enabled, Bots can ring you with an incoming call popup for urgent updates or confirmations.',
+                lang,
+              )}
+            </p>
+          </div>
+          <RokBotSwitch
+            testId="proactive-call-switch"
+            checked={defaults.proactiveCallEnabled}
+            disabled={saving}
+            onChange={(checked) => void patchDefaults({ proactiveCallEnabled: checked })}
+          />
+        </div>
+
         <div className="pt-3 border-t border-[var(--rok-border-subtle)] space-y-2">
           <div className="text-xs font-medium text-[var(--rok-text-secondary)]">
             {bi('默认主动模式', 'Default Mode', lang)}
@@ -1063,15 +1200,41 @@ export const ProactiveSettingsPanel: React.FC = () => {
                     )}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  data-testid={`proactive-trigger-${bot.agentId}`}
-                  disabled={triggeringId === bot.agentId}
-                  onClick={() => void handleTrigger(bot.agentId, bot.name)}
-                  className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-ripple)] text-[11.5px] font-medium cursor-pointer shrink-0 disabled:opacity-50"
-                >
-                  {triggeringId === bot.agentId ? bi('触发中…', 'Running…', lang) : bi('立即测试', 'Test', lang)}
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    data-testid={`proactive-call-test-${bot.agentId}`}
+                    onClick={() => {
+                      void api
+                        .triggerProactiveCall(bot.agentId, {
+                          test: true,
+                          reason: bi(
+                            `${bot.name} 正在向你发起测试通话`,
+                            `${bot.name} is placing a test call`,
+                            lang,
+                          ),
+                        })
+                        .then(() =>
+                          pushToast(bi(`已发起 ${bot.name} 测试来电`, `Started test call from ${bot.name}`, lang), 'success'),
+                        )
+                        .catch((err) =>
+                          pushToast(err instanceof Error ? err.message : bi('发起测试来电失败', 'Test call failed', lang), 'danger'),
+                        );
+                    }}
+                    className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-ripple)] text-[11.5px] font-medium cursor-pointer shrink-0"
+                  >
+                    {bi('测试来电', 'Test Call', lang)}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`proactive-trigger-${bot.agentId}`}
+                    disabled={triggeringId === bot.agentId}
+                    onClick={() => void handleTrigger(bot.agentId, bot.name)}
+                    className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-ripple)] text-[11.5px] font-medium cursor-pointer shrink-0 disabled:opacity-50"
+                  >
+                    {triggeringId === bot.agentId ? bi('触发中…', 'Running…', lang) : bi('立即测试', 'Test', lang)}
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -1140,6 +1303,530 @@ export const ProactiveSettingsPanel: React.FC = () => {
   );
 };
 
+export const NativeComputerControlSettingsPanel: React.FC = () => {
+  const lang = useSessionStore((s) => s.lang);
+  const cuaStatus = useUiStore((s) => s.cuaStatus);
+  const setCuaStatus = useUiStore((s) => s.setCuaStatus);
+  const cuaIndicatorEnabled = useUiStore((s) => s.cuaIndicatorEnabled);
+  const setCuaIndicatorEnabled = useUiStore((s) => s.setCuaIndicatorEnabled);
+  const openLightbox = useUiStore((s) => s.openLightbox);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const bridge = getDesktopBridge();
+
+  const [computers, setComputers] = useState<ComputerNodeInfo[]>([]);
+  const [selectedDisplayId, setSelectedDisplayId] = useState<string>('');
+  const [cuaBusy, setCuaBusy] = useState(false);
+  const [cuaBusyId, setCuaBusyId] = useState<string | null>(null);
+  const [shotDataUrl, setShotDataUrl] = useState<string | null>(null);
+  const [remoteShots, setRemoteShots] = useState<Record<string, ComputerShotPreview>>({});
+  const [uiTreePreview, setUiTreePreview] = useState<string | null>(null);
+  const [actionLogOpen, setActionLogOpen] = useState(false);
+  const [actionLogLoading, setActionLogLoading] = useState(false);
+  const [actionLog, setActionLog] = useState<CuaActionLogEntry[]>([]);
+
+  const loadActionLog = async () => {
+    if (!bridge?.cua?.actionLog) return;
+    setActionLogLoading(true);
+    try {
+      const entries = await bridge.cua.actionLog();
+      setActionLog(Array.isArray(entries) ? [...entries].reverse() : []);
+    } catch {
+      // ignore
+    } finally {
+      setActionLogLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (bridge?.cua?.status) {
+      void bridge.cua.status().then(setCuaStatus).catch(() => undefined);
+    }
+    if (!bridge?.cua) {
+      void api
+        .getComputers()
+        .then((r) => setComputers(r.computers ?? []))
+        .catch(() => undefined);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleTestScreenshot = async () => {
+    if (!bridge?.cua?.screenshot) return;
+    setCuaBusy(true);
+    try {
+      const res = await bridge.cua.screenshot(selectedDisplayId ? { displayId: selectedDisplayId } : undefined);
+      const b64 = typeof res.screenshotBase64 === 'string' ? res.screenshotBase64 : '';
+      const dataUrl =
+        typeof res.dataUrl === 'string' && res.dataUrl
+          ? res.dataUrl
+          : b64
+            ? `data:${typeof res.mimeType === 'string' ? res.mimeType : 'image/png'};base64,${b64}`
+            : null;
+      if (dataUrl) {
+        setShotDataUrl(dataUrl);
+        pushToast(bi('截屏测试成功', 'Screenshot captured', lang), 'success');
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('截屏测试失败', 'Screenshot failed', lang), 'danger');
+    } finally {
+      setCuaBusy(false);
+    }
+  };
+
+  const handleInspectUiTree = async () => {
+    if (!bridge?.cua?.uiTree) return;
+    setCuaBusy(true);
+    try {
+      const res = await bridge.cua.uiTree({ maxDepth: 3, maxNodes: 40 });
+      setUiTreePreview(JSON.stringify(res, null, 2));
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('获取 UI 树失败', 'Failed to inspect UI tree', lang), 'danger');
+    } finally {
+      setCuaBusy(false);
+    }
+  };
+
+  const handleRemoteStopComputer = async (computerId: string) => {
+    setCuaBusyId(computerId);
+    try {
+      await api.emergencyStopComputer(computerId, 'settings-panel');
+      pushToast(bi('已发送急停指令', 'Emergency stop sent', lang), 'warning');
+      const r = await api.getComputers().catch(() => null);
+      if (r) setComputers(r.computers ?? []);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('急停失败', 'Emergency stop failed', lang), 'danger');
+    } finally {
+      setCuaBusyId(null);
+    }
+  };
+
+  const handleCaptureComputerScreenshot = async (computerId: string) => {
+    setCuaBusyId(computerId);
+    try {
+      const res = await api.sendComputerCuaCommand(computerId, 'computer_observe', {
+        format: 'jpeg',
+        quality: 80,
+      });
+      const shot = extractComputerScreenshot(res, bi('截屏失败', 'Screenshot failed', lang));
+      if (!shot) {
+        pushToast(bi('未返回屏幕截图', 'No screenshot returned', lang), 'warning');
+        return;
+      }
+      setRemoteShots((prev) => ({ ...prev, [computerId]: shot }));
+      pushToast(bi('已获取屏幕截图', 'Screenshot captured', lang), 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('截屏失败', 'Screenshot failed', lang), 'danger');
+    } finally {
+      setCuaBusyId(null);
+    }
+  };
+
+  const remoteDesktops = computers.filter(
+    (c) => c.connected && c.id !== 'boxd-primary' && !c.id.startsWith('boxd'),
+  );
+
+  return (
+    <div data-testid="settings-panel-computer-control" className="space-y-5">
+      {/* 1. 概览与急停 (Always-on Native CUA v2, no master toggle) */}
+      <section className="space-y-2" data-setting-item-id="computer-control.overview">
+        <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
+          {bi('状态与急停', 'Status & Emergency Stop', lang)}
+        </div>
+        <div
+          data-testid="computer-control-status-card"
+          className="p-4 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] space-y-3"
+        >
+          <div className="flex items-start justify-between gap-3 flex-wrap">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[13.5px] font-semibold text-[var(--rok-text-primary)]">
+                  {bi('桌面视觉与键鼠控制 (Native CUA v2)', 'Desktop Vision & Input Control (Native CUA v2)', lang)}
+                </span>
+                {cuaStatus?.engine && (
+                  <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-mono">
+                    {cuaStatus.engine}
+                  </span>
+                )}
+                {cuaStatus?.emergencyStopped ? (
+                  <span
+                    data-testid="computer-control-always-on-badge"
+                    className="text-[10.5px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-500 font-semibold"
+                  >
+                    {bi('已急停', 'Emergency Stopped', lang)}
+                  </span>
+                ) : (
+                  <span
+                    data-testid="computer-control-always-on-badge"
+                    className="text-[10.5px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 font-semibold"
+                  >
+                    {bi('默认已开启', 'Enabled by default', lang)}
+                  </span>
+                )}
+              </div>
+              <div className="text-[12px] text-[var(--rok-text-muted)]">
+                {bi(
+                  '已内化为核心能力并默认开启，支持 computer_observe / zoom / act（批量动作与 0–999 归一化坐标）、AX 无障碍树与 ⌘/Ctrl+Shift+. 一键急停。',
+                  'Built-in core capability enabled by default with computer_observe / zoom / act, AX tree & Cmd/Ctrl+Shift+. emergency stop.',
+                  lang,
+                )}
+              </div>
+            </div>
+
+            {bridge?.cua && cuaStatus && (
+              cuaStatus.emergencyStopped ? (
+                <button
+                  type="button"
+                  data-testid="computer-control-reset-stop-btn"
+                  onClick={() => void bridge.cua?.resetEmergencyStop().then(setCuaStatus)}
+                  className="h-8 px-3.5 rounded-full bg-emerald-500 text-white text-[12px] font-semibold cursor-pointer shrink-0"
+                >
+                  {bi('恢复控制', 'Resume Control', lang)}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="computer-control-stop-btn"
+                  onClick={() => void bridge.cua?.emergencyStop('settings').then(setCuaStatus)}
+                  className="h-8 px-3.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25 text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <AlertOctagon className="w-3.5 h-3.5" />
+                  <span>{bi('急停本机', 'Stop Local', lang)}</span>
+                </button>
+              )
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* 2. 展示配置 */}
+      <section className="space-y-2" data-setting-item-id="computer-control.cua-indicator">
+        <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
+          {bi('展示配置', 'Indicator Display', lang)}
+        </div>
+        <div className="p-4 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-4">
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-[13.5px] font-medium text-[var(--rok-text-primary)]">
+              {bi('显示 CUA 运行状态提示', 'Show CUA running indicator', lang)}
+            </div>
+            <div className="text-[12px] text-[var(--rok-text-muted)]">
+              {bi(
+                '仅在长耗时 CUA 任务（≥ 3 秒）期间于底部悬浮条和当前 Bot 胶囊右侧展示；关闭后仅隐藏展示，不影响执行与 ⌘/Ctrl+Shift+. 急停',
+                'Shown only during long-running CUA tasks (≥ 3s) in the bottom floating bar and active Bot header; hiding does not pause execution or Cmd/Ctrl+Shift+. stop',
+                lang,
+              )}
+            </div>
+          </div>
+          <RokBotSwitch
+            testId="computer-control-cua-indicator-switch"
+            checked={cuaIndicatorEnabled}
+            onChange={(checked) => {
+              setCuaIndicatorEnabled(checked);
+              void bridge?.app?.setCuaIndicatorEnabled?.(checked).catch(() => undefined);
+            }}
+          />
+        </div>
+      </section>
+
+      {/* 3. 系统权限 (Desktop) */}
+      {bridge?.cua && cuaStatus && (
+        <section className="space-y-2" data-setting-item-id="computer-control.permissions">
+          <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
+            {bi('系统权限', 'System Permissions', lang)}
+          </div>
+          <div className="rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] divide-y divide-[var(--rok-border-subtle)] overflow-hidden">
+            <div className="p-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ShieldCheck className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-medium text-[var(--rok-text-primary)]">
+                    {bi('屏幕录制', 'Screen Recording', lang)}
+                  </div>
+                  <div className="text-[12px] text-[var(--rok-text-muted)]">
+                    {bi('用于截图观测与视觉理解当前桌面内容', 'Required for screenshot observation and visual grounding', lang)}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void bridge.cua?.openPermissionSettings('screenRecording')}
+                className={`h-7 px-3 rounded-full text-[11.5px] font-semibold cursor-pointer border shrink-0 ${
+                  cuaStatus.permissions.screenRecording === 'granted'
+                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25'
+                    : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25'
+                }`}
+              >
+                {cuaStatus.permissions.screenRecording}
+              </button>
+            </div>
+
+            <div className="p-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Shield className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-medium text-[var(--rok-text-primary)]">
+                    {bi('辅助功能', 'Accessibility', lang)}
+                  </div>
+                  <div className="text-[12px] text-[var(--rok-text-muted)]">
+                    {bi('用于读取 AX 无障碍元素树与执行键鼠操控', 'Required for AX UI tree inspection and pointer/keyboard control', lang)}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void bridge.cua?.openPermissionSettings('accessibility')}
+                className={`h-7 px-3 rounded-full text-[11.5px] font-semibold cursor-pointer border shrink-0 ${
+                  cuaStatus.permissions.accessibility === 'granted'
+                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25'
+                    : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25'
+                }`}
+              >
+                {cuaStatus.permissions.accessibility}
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 4. 显示器与自检诊断 (Desktop) */}
+      {bridge?.cua && (
+        <section className="space-y-2" data-setting-item-id="computer-control.diagnostics">
+          <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
+            {bi('显示器与自检诊断', 'Displays & Diagnostics', lang)}
+          </div>
+          <div className="p-4 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] space-y-3">
+            {(cuaStatus?.displays?.length ?? 0) > 0 && (
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <label
+                  htmlFor="computer-control-display-select"
+                  className="text-[13px] font-medium text-[var(--rok-text-primary)] shrink-0"
+                >
+                  {bi('目标显示器', 'Target Display', lang)} ({cuaStatus!.displays.length})
+                </label>
+                <RokBotSelect
+                  id="computer-control-display-select"
+                  size="sm"
+                  testId="computer-control-display-select"
+                  value={selectedDisplayId}
+                  options={[
+                    { value: '', label: bi('默认主显示器', 'Primary display (auto)', lang) },
+                    ...cuaStatus!.displays.map((d, idx) => ({
+                      value: d.id,
+                      label: `${d.name || `${bi('显示器', 'Display', lang)} ${idx + 1}`} · ${d.width}×${d.height}${d.isPrimary ? ` (${bi('主屏', 'Primary', lang)})` : ''}`,
+                    })),
+                  ]}
+                  onChange={(val) => setSelectedDisplayId(val)}
+                  className="max-w-[280px]"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                data-testid="computer-control-test-screenshot-btn"
+                disabled={cuaBusy}
+                onClick={() => void handleTestScreenshot()}
+                className="h-8 px-3.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] hover:bg-[var(--rok-bg-surface-2)] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>{bi('测试截屏', 'Test Screenshot', lang)}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="computer-control-ui-tree-btn"
+                disabled={cuaBusy}
+                onClick={() => void handleInspectUiTree()}
+                className="h-8 px-3.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] hover:bg-[var(--rok-bg-surface-2)] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <TreePine className="w-3.5 h-3.5" />
+                <span>{bi('检查 UI 树', 'Inspect UI Tree', lang)}</span>
+              </button>
+            </div>
+
+            {shotDataUrl && (
+              <button
+                type="button"
+                onClick={() => openLightbox([{ id: 'cua-shot', src: shotDataUrl, name: 'cua-screenshot.png' }], 0)}
+                className="block rounded-[12px] overflow-hidden border border-[var(--rok-border)] cursor-zoom-in"
+              >
+                <img src={shotDataUrl} alt="CUA test screenshot" className="max-h-48 object-contain" />
+              </button>
+            )}
+            {uiTreePreview && (
+              <pre className="p-2.5 rounded-[12px] bg-[var(--rok-bg-code-block)] text-[11.5px] font-mono max-h-40 overflow-auto m-0">
+                {uiTreePreview}
+              </pre>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* 5. 最近 CUA 操作日志 (Desktop) */}
+      {bridge?.cua && (
+        <section className="space-y-2" data-setting-item-id="computer-control.action-log">
+          <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
+            {bi('操作记录', 'Action History', lang)}
+          </div>
+          <div
+            data-testid="computer-control-action-log"
+            className="p-4 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                data-testid="computer-control-action-log-toggle"
+                onClick={() => {
+                  const next = !actionLogOpen;
+                  setActionLogOpen(next);
+                  if (next) void loadActionLog();
+                }}
+                className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--rok-text-primary)] cursor-pointer"
+              >
+                <History className="w-4 h-4 text-[var(--rok-text-secondary)]" />
+                <span>
+                  {bi('最近 CUA 操作日志', 'Recent CUA Action Log', lang)} (
+                  {actionLog.length || cuaStatus?.actionLogCount || 0})
+                </span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                    actionLogOpen ? '' : '-rotate-90'
+                  }`}
+                />
+              </button>
+              {actionLogOpen && (
+                <button
+                  type="button"
+                  data-testid="computer-control-action-log-refresh"
+                  disabled={actionLogLoading}
+                  onClick={() => void loadActionLog()}
+                  className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${actionLogLoading ? 'animate-spin' : ''}`} />
+                  <span>{bi('刷新', 'Refresh', lang)}</span>
+                </button>
+              )}
+            </div>
+
+            {actionLogOpen && (
+              <div className="rounded-[12px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] max-h-48 overflow-y-auto divide-y divide-[var(--rok-border-subtle)] text-[11.5px]">
+                {actionLog.length === 0 ? (
+                  <div className="py-4 text-center text-[var(--rok-text-muted)]">
+                    {bi('暂无 CUA 操作记录', 'No CUA actions recorded yet', lang)}
+                  </div>
+                ) : (
+                  actionLog.map((entry) => (
+                    <div key={entry.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`px-1.5 py-0 rounded text-[10px] font-bold uppercase ${
+                              entry.ok
+                                ? 'bg-[var(--rok-success)]/15 text-[var(--rok-success)]'
+                                : 'bg-[var(--rok-danger)]/15 text-[var(--rok-danger)]'
+                            }`}
+                          >
+                            {entry.ok ? 'OK' : 'ERR'}
+                          </span>
+                          <span className="font-mono font-semibold truncate">{entry.action}</span>
+                        </div>
+                        {entry.summary && (
+                          <div className="text-[var(--rok-text-muted)] truncate mt-0.5">{entry.summary}</div>
+                        )}
+                      </div>
+                      <span className="font-mono text-[10.5px] text-[var(--rok-text-muted)] shrink-0">
+                        {entry.durationMs}ms
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* 6. 远程已连接桌面控制 (Web) */}
+      {!bridge?.cua && (
+        <section className="space-y-2">
+          <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
+            {bi('远程桌面控制节点', 'Connected Desktop Nodes', lang)}
+          </div>
+          <div className="rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] divide-y divide-[var(--rok-border-subtle)] overflow-hidden">
+            {remoteDesktops.length === 0 ? (
+              <div className="p-4 text-[12.5px] text-[var(--rok-text-muted)]">
+                {bi(
+                  '当前暂无在线桌面端连接。在桌面端登录后，可在此截屏或急停对应设备。',
+                  'No desktop clients connected. Sign in on RokBot Desktop to capture screenshots or stop it from here.',
+                  lang,
+                )}
+              </div>
+            ) : (
+              remoteDesktops.map((c) => {
+                const shot = remoteShots[c.id];
+                return (
+                  <div key={c.id} className="p-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[13.5px] font-medium truncate">{c.label}</div>
+                        <div className="text-[12px] text-[var(--rok-text-muted)] truncate">
+                          {[c.platform, c.arch, c.hostname].filter(Boolean).join(' · ')}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          data-testid={`remote-cua-screenshot-btn-${c.id}`}
+                          title={bi('截取该电脑当前屏幕画面', 'Capture current screen of this computer', lang)}
+                          disabled={cuaBusyId === c.id}
+                          onClick={() => void handleCaptureComputerScreenshot(c.id)}
+                          className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                        >
+                          {cuaBusyId === c.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Camera className="w-3 h-3" />
+                          )}
+                          <span>{bi('截屏', 'Screenshot', lang)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={cuaBusyId === c.id}
+                          onClick={() => void handleRemoteStopComputer(c.id)}
+                          className="h-7 px-3 rounded-full bg-rose-500/12 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 text-[11.5px] font-semibold cursor-pointer disabled:opacity-40"
+                        >
+                          {bi('急停', 'Stop', lang)}
+                        </button>
+                      </div>
+                    </div>
+                    {shot && (
+                      <ComputerScreenshotPreview
+                        computerId={c.id}
+                        label={c.label}
+                        shot={shot}
+                        busy={cuaBusyId === c.id}
+                        lang={lang}
+                        onRefresh={() => void handleCaptureComputerScreenshot(c.id)}
+                        onZoom={() => openLightbox([{ id: `cua-remote-${c.id}`, src: shot.dataUrl, name: `${c.label}.jpg` }], 0)}
+                        onClose={() =>
+                          setRemoteShots((prev) => {
+                            const next = { ...prev };
+                            delete next[c.id];
+                            return next;
+                          })
+                        }
+                      />
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+};
+
 export const ComputersSettingsPanel: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
   const activeAccount = useSessionStore((s) => s.activeAccount);
@@ -1148,22 +1835,33 @@ export const ComputersSettingsPanel: React.FC = () => {
   const hostSettings = useSessionStore((s) => s.hostSettings);
   const updateHostSettings = useSessionStore((s) => s.updateHostSettings);
   const openSettings = useUiStore((s) => s.openSettings);
+  const openLightbox = useUiStore((s) => s.openLightbox);
   const openWorkbenchTab = useUiStore((s) => s.openWorkbenchTab);
-  const cuaStatus = useUiStore((s) => s.cuaStatus);
-  const setCuaStatus = useUiStore((s) => s.setCuaStatus);
   const pushToast = useUiStore((s) => s.pushToast);
   const { runtime: pluginRuntime } = usePluginRuntime();
   const agyRemoteEnabled = isPluginEnabledInRuntime(pluginRuntime, 'agy-remote');
+  const codingWorkbenchEnabled = isPluginEnabledInRuntime(pluginRuntime, 'coding-workbench');
   const [computers, setComputers] = useState<ComputerNodeInfo[]>([]);
-  const [computerControlEnabled, setComputerControlEnabled] = useState<boolean>(true);
   const [cuaBusyId, setCuaBusyId] = useState<string | null>(null);
+  const [permBusyId, setPermBusyId] = useState<string | null>(null);
+  const [shotsByComputerId, setShotsByComputerId] = useState<Record<string, ComputerShotPreview>>({});
   const [agyMachines, setAgyMachines] = useState<AgyMachineInfo[]>([]);
   const [agyBusyId, setAgyBusyId] = useState<string | null>(null);
+  const [wbMachines, setWbMachines] = useState<
+    Array<{
+      machineId: string;
+      label: string;
+      platform: string;
+      hubOnline: boolean;
+      runningCount?: number;
+      waitingCount?: number;
+      engines?: { codex?: boolean; claude?: boolean; agy?: boolean; acp?: boolean };
+      transport?: string;
+    }>
+  >([]);
   const [refreshing, setRefreshing] = useState(false);
   const [otherExpanded, setOtherExpanded] = useState(true);
-  const [codexInfo, setCodexInfo] = useState<{ available: boolean; path?: string; version?: string } | null>(null);
   const [desktopLocalPerm, setDesktopLocalPerm] = useState<LocalToolPermission | null>(null);
-  const bridge = getDesktopBridge();
 
   const loadComputers = () => {
     setRefreshing(true);
@@ -1171,17 +1869,9 @@ export const ComputersSettingsPanel: React.FC = () => {
       .getComputers()
       .then((r) => {
         setComputers(r.computers ?? []);
-        if (typeof r.computerControlEnabled === 'boolean') {
-          setComputerControlEnabled(r.computerControlEnabled);
-        } else if (typeof r.cuaPluginEnabled === 'boolean') {
-          setComputerControlEnabled(r.cuaPluginEnabled);
-        }
       })
       .catch(() => undefined)
       .finally(() => setRefreshing(false));
-    if (bridge?.cua) {
-      void bridge.cua.status().then(setCuaStatus).catch(() => undefined);
-    }
     if (agyRemoteEnabled) {
       void api
         .listAgyMachines()
@@ -1190,26 +1880,13 @@ export const ComputersSettingsPanel: React.FC = () => {
     } else {
       setAgyMachines([]);
     }
-  };
-
-  const handleToggleGlobalComputerControl = async (next: boolean) => {
-    setComputerControlEnabled(next);
-    if (bridge?.cua) {
-      void bridge.cua.setEnabled(next).then(setCuaStatus).catch(() => undefined);
-    }
-    if (isStrictAdmin) {
-      try {
-        await api.setComputerControlEnabled(next);
-        pushToast(
-          next
-            ? bi('原生电脑控制已开启', 'Computer control enabled', lang)
-            : bi('原生电脑控制已暂停', 'Computer control paused', lang),
-          'success',
-        );
-      } catch (err) {
-        setComputerControlEnabled(!next);
-        pushToast(err instanceof Error ? err.message : bi('切换失败', 'Toggle failed', lang), 'danger');
-      }
+    if (codingWorkbenchEnabled && typeof api.listWorkbenchProxyMachines === 'function') {
+      void api
+        .listWorkbenchProxyMachines()
+        .then((list) => setWbMachines(list))
+        .catch(() => setWbMachines([]));
+    } else {
+      setWbMachines([]);
     }
   };
 
@@ -1226,15 +1903,55 @@ export const ComputersSettingsPanel: React.FC = () => {
     }
   };
 
-  const handleTestObserveComputer = async (computerId: string) => {
+  const handleCaptureComputerScreenshot = async (computerId: string) => {
     setCuaBusyId(computerId);
     try {
-      await api.sendComputerCuaCommand(computerId, 'computer_observe', {});
-      pushToast(bi('屏幕观测成功', 'Observe succeeded', lang), 'success');
+      const res = await api.sendComputerCuaCommand(computerId, 'computer_observe', {
+        format: 'jpeg',
+        quality: 80,
+      });
+      const shot = extractComputerScreenshot(res, bi('截屏失败', 'Screenshot failed', lang));
+      if (!shot) {
+        pushToast(bi('未返回屏幕截图', 'No screenshot returned', lang), 'warning');
+        return;
+      }
+      setShotsByComputerId((prev) => ({ ...prev, [computerId]: shot }));
+      pushToast(bi('已获取屏幕截图', 'Screenshot captured', lang), 'success');
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : bi('观测失败', 'Observe failed', lang), 'danger');
+      pushToast(err instanceof Error ? err.message : bi('截屏失败', 'Screenshot failed', lang), 'danger');
     } finally {
       setCuaBusyId(null);
+    }
+  };
+
+  const handleUpdateComputerPermission = async (computer: ComputerNodeInfo, mode: LocalToolPermission) => {
+    setPermBusyId(computer.id);
+    setComputers((prev) =>
+      prev.map((item) => (item.id === computer.id ? { ...item, localToolPermission: mode } : item)),
+    );
+    try {
+      await updateHostSettings({
+        localToolPermission: mode,
+        localToolPermissionMachineId: computer.id,
+      });
+      const modeLabel =
+        mode === 'always'
+          ? bi('始终允许', 'Always', lang)
+          : mode === 'never'
+            ? bi('从不允许', 'Never', lang)
+            : bi('每次询问', 'Ask', lang);
+      pushToast(
+        bi(`${computer.label} 执行权限已设为「${modeLabel}」`, `${computer.label} permission set to ${modeLabel}`, lang),
+        'success',
+      );
+    } catch (err) {
+      loadComputers();
+      pushToast(
+        err instanceof Error ? err.message : bi('更新电脑执行权限失败', 'Failed to update computer permission', lang),
+        'danger',
+      );
+    } finally {
+      setPermBusyId(null);
     }
   };
 
@@ -1273,12 +1990,8 @@ export const ComputersSettingsPanel: React.FC = () => {
 
   useEffect(() => {
     loadComputers();
-    const bridge = getDesktopBridge();
-    if (bridge) {
-      void bridge.codex.status().then(setCodexInfo).catch(() => undefined);
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agyRemoteEnabled]);
+  }, [agyRemoteEnabled, codingWorkbenchEnabled]);
 
   useEffect(() => {
     const bridge = getDesktopBridge();
@@ -1307,98 +2020,7 @@ export const ComputersSettingsPanel: React.FC = () => {
 
   return (
     <div data-testid="settings-panel-computers" className="space-y-5">
-      {/* 1. 原生电脑控制 (Unified Native CUA v2 Control Card) */}
-      <section className="space-y-2">
-        <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
-          {bi('原生电脑控制', 'Native Computer Control', lang)}
-        </div>
-        <div
-          data-testid="computers-cua-control-card"
-          className="p-4 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] space-y-3"
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0 space-y-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[13.5px] font-semibold text-[var(--rok-text-primary)]">
-                  {bi('桌面视觉与键鼠控制 (Native CUA v2)', 'Desktop Vision & Input Control (Native CUA v2)', lang)}
-                </span>
-                {cuaStatus?.engine && (
-                  <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-mono">
-                    {cuaStatus.engine}
-                  </span>
-                )}
-                {cuaStatus?.emergencyStopped && (
-                  <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-500 font-semibold">
-                    {bi('已急停', 'Emergency Stopped', lang)}
-                  </span>
-                )}
-              </div>
-              <div className="text-[12px] text-[var(--rok-text-muted)]">
-                {bi(
-                  '已彻底内化为内核能力，支持 computer_observe / zoom / act（批量动作与 0–999 归一化坐标）、AX 无障碍树与运行中 Esc 急停。',
-                  'Built-in core capability with computer_observe / zoom / act, AX tree & dynamic Esc emergency stop.',
-                  lang,
-                )}
-              </div>
-            </div>
-            {(isStrictAdmin || Boolean(bridge?.cua)) && (
-              <RokBotSwitch
-                testId="computers-cua-global-switch"
-                checked={bridge?.cua ? (cuaStatus ? cuaStatus.enabled : computerControlEnabled) : computerControlEnabled}
-                onChange={(checked) => void handleToggleGlobalComputerControl(checked)}
-              />
-            )}
-          </div>
-
-          {bridge?.cua && cuaStatus && (
-            <div className="flex items-center flex-wrap gap-2 pt-1 border-t border-[var(--rok-border-subtle)]">
-              <button
-                type="button"
-                onClick={() => void bridge.cua?.openPermissionSettings('screenRecording')}
-                className={`h-7 px-2.5 rounded-full text-[11.5px] font-medium cursor-pointer border ${
-                  cuaStatus.permissions.screenRecording === 'granted'
-                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25'
-                    : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25'
-                }`}
-              >
-                {bi('屏幕录制', 'Screen Recording', lang)}: {cuaStatus.permissions.screenRecording}
-              </button>
-              <button
-                type="button"
-                onClick={() => void bridge.cua?.openPermissionSettings('accessibility')}
-                className={`h-7 px-2.5 rounded-full text-[11.5px] font-medium cursor-pointer border ${
-                  cuaStatus.permissions.accessibility === 'granted'
-                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25'
-                    : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25'
-                }`}
-              >
-                {bi('辅助功能', 'Accessibility', lang)}: {cuaStatus.permissions.accessibility}
-              </button>
-              {cuaStatus.emergencyStopped ? (
-                <button
-                  type="button"
-                  data-testid="computers-cua-reset-stop-btn"
-                  onClick={() => void bridge.cua?.resetEmergencyStop().then(setCuaStatus)}
-                  className="h-7 px-3 rounded-full bg-emerald-500 text-white text-[11.5px] font-semibold cursor-pointer ml-auto"
-                >
-                  {bi('恢复控制', 'Resume Control', lang)}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  data-testid="computers-cua-stop-btn"
-                  onClick={() => void bridge.cua?.emergencyStop('settings').then(setCuaStatus)}
-                  className="h-7 px-3 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25 text-[11.5px] font-semibold cursor-pointer ml-auto"
-                >
-                  {bi('急停本机', 'Stop Local', lang)}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* 2. 你的电脑 (Your Computer grouped card matching orig-rokbot-desktop-computer-manage.png) */}
+      {/* 1. 你的电脑 (Your Computer grouped card matching orig-rokbot-desktop-computer-manage.png) */}
       <section className="space-y-2" data-setting-item-id="computers.local">
         <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--rok-text-muted)]">
           <span>{bi('你的电脑', 'Your Computer', lang)}</span>
@@ -1411,11 +2033,17 @@ export const ComputersSettingsPanel: React.FC = () => {
                 {bi('在这台电脑上执行', 'Execute on this computer', lang)}
               </div>
               <div className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
-                {bi(
-                  '允许 RokBot 在你的电脑上打开文件并运行任务。自动审核仍会先检查所有操作。',
-                  'Allow RokBot to open files and run tasks on this computer. Auto-review still checks actions first.',
-                  lang,
-                )}
+                {getDesktopBridge()
+                  ? bi(
+                      '允许 RokBot 在你的电脑上打开文件并运行任务。自动审核仍会先检查所有操作。',
+                      'Allow RokBot to open files and run tasks on this computer. Auto-review still checks actions first.',
+                      lang,
+                    )
+                  : bi(
+                      '允许 RokBot 在未单独配置的电脑上默认执行任务，可在下方为每台电脑单独调整权限。自动审核仍会先检查所有操作。',
+                      'Default execution permission for computers without a custom override below. Auto-review still checks actions first.',
+                      lang,
+                    )}
               </div>
             </div>
             <RokBotSelect
@@ -1470,17 +2098,8 @@ export const ComputersSettingsPanel: React.FC = () => {
               <Cpu className="w-4 h-4 text-[var(--rok-text-primary)] shrink-0" />
               <div className="min-w-0">
                 <div className="text-[13.5px] font-medium text-[var(--rok-text-primary)] truncate">
-                  {codexInfo
-                    ? codexInfo.available
-                      ? bi('本机 Codex 执行环境就绪', 'Local Codex Ready', lang)
-                      : bi('未检测到本机 Codex', 'Local Codex Not Detected', lang)
-                    : bi('已连接电脑与执行节点', 'Execution Nodes & Tailnet', lang)}
+                  {bi('已连接电脑与执行节点', 'Execution Nodes & Tailnet', lang)}
                 </div>
-                {codexInfo?.available && (
-                  <div className="text-[11.5px] text-[var(--rok-text-muted)] truncate">
-                    {`${codexInfo.path ?? ''} ${codexInfo.version ?? ''}`.trim()}
-                  </div>
-                )}
               </div>
             </div>
             <button
@@ -1521,62 +2140,111 @@ export const ComputersSettingsPanel: React.FC = () => {
               <div className="px-4 pb-3 divide-y divide-[var(--rok-border-subtle)] border-t border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)]/50">
                 {computers.map((c) => {
                   const isBoxd = c.id === 'boxd-primary' || c.id.startsWith('boxd');
+                  const rawPerm =
+                    hostSettings.localToolPermissionByMachineId?.[c.id] ??
+                    c.localToolPermission ??
+                    hostSettings.localToolPermission;
+                  const effectivePerm: LocalToolPermission =
+                    rawPerm === 'always' || rawPerm === 'never' || rawPerm === 'ask' ? rawPerm : 'ask';
+                  const canEditPerm =
+                    !isMember || (!isBoxd && c.id !== 'local-virtual' && c.id !== 'host-local');
+                  const shot = shotsByComputerId[c.id];
                   return (
                     <div
                       key={c.id}
                       data-testid={`computer-node-${c.id}`}
-                      className="py-2.5 flex items-center justify-between gap-3"
+                      className="py-2.5"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <HardDrive className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-[13px] font-medium truncate">{c.label}</span>
-                            {isBoxd && (
-                              <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-semibold">
-                                boxd
-                              </span>
-                            )}
-                            {c.cuaReady || (c.connected && c.capabilities?.includes('gui')) ? (
-                              <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-success)]/12 text-[var(--rok-success)] font-semibold">
-                                {bi('CUA 就绪', 'CUA Ready', lang)}
-                              </span>
-                            ) : c.cuaEnabled ? (
-                              <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-warning)]/15 text-[var(--rok-warning)] font-semibold">
-                                {bi('CUA 已启用', 'CUA Enabled', lang)}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div className="text-[11.5px] text-[var(--rok-text-muted)] truncate">
-                            {[c.platform, c.arch, c.hostname, c.capabilities?.join(' · ')].filter(Boolean).join(' · ')}
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <HardDrive className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[13px] font-medium truncate">{c.label}</span>
+                              {isBoxd && (
+                                <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-semibold">
+                                  boxd
+                                </span>
+                              )}
+                              {c.cuaReady || (c.connected && c.capabilities?.includes('gui')) ? (
+                                <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-success)]/12 text-[var(--rok-success)] font-semibold">
+                                  {bi('CUA 就绪', 'CUA Ready', lang)}
+                                </span>
+                              ) : c.cuaEnabled ? (
+                                <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-warning)]/15 text-[var(--rok-warning)] font-semibold">
+                                  {bi('CUA 已启用', 'CUA Enabled', lang)}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="text-[11.5px] text-[var(--rok-text-muted)] truncate">
+                              {[c.platform, c.arch, c.hostname, c.capabilities?.join(' · ')].filter(Boolean).join(' · ')}
+                            </div>
                           </div>
                         </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <RokBotSelect
+                            size="pill"
+                            testId={`computer-perm-select-${c.id}`}
+                            value={effectivePerm}
+                            disabled={!canEditPerm || permBusyId === c.id}
+                            options={[
+                              { value: 'ask', label: bi('每次询问', 'Ask', lang) },
+                              { value: 'always', label: bi('始终允许', 'Always', lang) },
+                              { value: 'never', label: bi('从不允许', 'Never', lang) },
+                            ]}
+                            onChange={(val) => void handleUpdateComputerPermission(c, val as LocalToolPermission)}
+                            className="h-7 px-2.5 text-[11px] bg-[var(--rok-bg-card)] shrink-0"
+                          />
+                          {c.connected && !isBoxd && c.cuaEnabled !== false && (
+                            <>
+                              <button
+                                type="button"
+                                data-testid={`computer-screenshot-btn-${c.id}`}
+                                title={bi('截取该电脑当前屏幕画面', 'Capture current screen of this computer', lang)}
+                                disabled={cuaBusyId === c.id}
+                                onClick={() => void handleCaptureComputerScreenshot(c.id)}
+                                className="h-6.5 px-2 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                              >
+                                {cuaBusyId === c.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Camera className="w-3 h-3" />
+                                )}
+                                <span>{bi('截屏', 'Screenshot', lang)}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={cuaBusyId === c.id}
+                                onClick={() => void handleRemoteStopComputer(c.id)}
+                                className="h-6.5 px-2 rounded-full bg-rose-500/12 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+                              >
+                                {bi('急停', 'Stop', lang)}
+                              </button>
+                            </>
+                          )}
+                          <span className={`text-xs font-semibold shrink-0 ${c.connected ? 'text-[var(--rok-success)]' : 'text-[var(--rok-text-muted)]'}`}>
+                            {c.connected ? bi('在线', 'Online', lang) : bi('离线', 'Offline', lang)}
+                          </span>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {c.connected && !isBoxd && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={cuaBusyId === c.id}
-                              onClick={() => void handleTestObserveComputer(c.id)}
-                              className="h-6.5 px-2 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11px] font-medium cursor-pointer disabled:opacity-40"
-                            >
-                              {bi('观测', 'Observe', lang)}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={cuaBusyId === c.id}
-                              onClick={() => void handleRemoteStopComputer(c.id)}
-                              className="h-6.5 px-2 rounded-full bg-rose-500/12 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 text-[11px] font-semibold cursor-pointer disabled:opacity-40"
-                            >
-                              {bi('急停', 'Stop', lang)}
-                            </button>
-                          </>
-                        )}
-                        <span className={`text-xs font-semibold shrink-0 ${c.connected ? 'text-[var(--rok-success)]' : 'text-[var(--rok-text-muted)]'}`}>
-                          {c.connected ? bi('在线', 'Online', lang) : bi('离线', 'Offline', lang)}
-                        </span>
-                      </div>
+                      {shot && (
+                        <ComputerScreenshotPreview
+                          computerId={c.id}
+                          label={c.label}
+                          shot={shot}
+                          busy={cuaBusyId === c.id}
+                          lang={lang}
+                          onRefresh={() => void handleCaptureComputerScreenshot(c.id)}
+                          onZoom={() => openLightbox([{ id: `computer-shot-${c.id}`, src: shot.dataUrl, name: `${c.label}.jpg` }], 0)}
+                          onClose={() =>
+                            setShotsByComputerId((prev) => {
+                              const next = { ...prev };
+                              delete next[c.id];
+                              return next;
+                            })
+                          }
+                        />
+                      )}
                     </div>
                   );
                 })}
@@ -1677,6 +2345,96 @@ export const ComputersSettingsPanel: React.FC = () => {
                     {bi('打开', 'Open', lang)}
                   </button>
                 </div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+      )}
+
+      {/* 4. 编码工作台托管节点 (Coding Workbench plugin — admin only when plugin is enabled) */}
+      {codingWorkbenchEnabled && isStrictAdmin && (
+      <section data-testid="computers-coding-workbench-section" className="space-y-2">
+        <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--rok-text-muted)]">
+          <span>{bi('编码工作台节点', 'Coding Workbench Nodes', lang)}</span>
+          <button
+            type="button"
+            onClick={() => openWorkbenchTab('coding-workbench')}
+            className="text-[11.5px] font-semibold text-[var(--rok-blue-accent)] hover:underline cursor-pointer"
+          >
+            {bi('打开工作台', 'Open Workbench', lang)}
+          </button>
+        </div>
+        <div className="rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] divide-y divide-[var(--rok-border-subtle)] overflow-hidden">
+          {wbMachines.length === 0 ? (
+            <div className="p-4 flex items-center justify-between gap-3">
+              <div className="text-[12.5px] text-[var(--rok-text-muted)]">
+                {bi(
+                  '未检测到在线的编码工作台节点，启动桌面端后将自动通过安全隧道注册。',
+                  'No active Coding Workbench nodes detected. Open the desktop app to auto-register over the tunnel.',
+                  lang,
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => openWorkbenchTab('coding-workbench')}
+                className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] font-semibold cursor-pointer shrink-0"
+              >
+                {bi('打开', 'Open', lang)}
+              </button>
+            </div>
+          ) : (
+            wbMachines.map((m) => (
+              <div
+                key={m.machineId}
+                data-testid={`computers-wb-node-${m.machineId}`}
+                className="p-3.5 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        m.hubOnline ? 'bg-[var(--rok-success)]' : 'bg-[var(--rok-text-muted)]/50'
+                      }`}
+                    />
+                    <span className="text-[13.5px] font-semibold text-[var(--rok-text-primary)] truncate">
+                      {m.label}
+                    </span>
+                    <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-semibold">
+                      {m.transport === 'tunnel' ? bi('隧道', 'Tunnel', lang) : bi('本地', 'Local', lang)}
+                    </span>
+                    {m.engines?.codex && (
+                      <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-success)]/12 text-[var(--rok-success)] font-semibold">
+                        Codex
+                      </span>
+                    )}
+                    {m.engines?.claude && (
+                      <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-success)]/12 text-[var(--rok-success)] font-semibold">
+                        Claude
+                      </span>
+                    )}
+                    {m.engines?.agy && (
+                      <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-success)]/12 text-[var(--rok-success)] font-semibold">
+                        AGY ACP
+                      </span>
+                    )}
+                    {m.engines?.acp && (
+                      <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-success)]/12 text-[var(--rok-success)] font-semibold">
+                        ACP
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11.5px] text-[var(--rok-text-muted)] mt-0.5 truncate">
+                    {[m.platform, m.machineId].filter(Boolean).join(' · ')}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openWorkbenchTab('coding-workbench', { machineId: m.machineId })}
+                  className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold cursor-pointer shrink-0"
+                >
+                  {bi('打开', 'Open', lang)}
+                </button>
               </div>
             ))
           )}
@@ -2584,6 +3342,9 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
   const [webUpdateAvailable, setWebUpdateAvailable] = useState<{
     version: string;
     notes?: string;
+    notesZh?: string;
+    notesEn?: string;
+    notesByLocale?: Record<string, string>;
     downloadUrl?: string;
   } | null>(() =>
     !bridge &&
@@ -2592,6 +3353,9 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
       ? {
           version: appUpdateNotice.versionName,
           notes: appUpdateNotice.releaseNotes,
+          notesZh: appUpdateNotice.releaseNotesZh,
+          notesEn: appUpdateNotice.releaseNotesEn,
+          notesByLocale: appUpdateNotice.releaseNotesByLocale,
           downloadUrl: appUpdateNotice.downloadUrl,
         }
       : null,
@@ -2650,7 +3414,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
   };
 
   const refreshAdminOverview = async () => {
-    if (isMember) return;
+    if (isMember || hostUpdating) return;
     try {
       const ov = await api.getUpdatesOverview({ refresh: true });
       setAdminOverview(ov);
@@ -2686,22 +3450,42 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
           lang,
         ),
       );
-      // Poll until Host is back online
+      // Poll until the restarted Host is back online on the target version
       const started = Date.now();
-      while (Date.now() - started < 30_000) {
+      const targetVersion = typeof res.version === 'string' ? res.version.trim() : '';
+      const requireVersionMatch = Boolean(targetVersion && res.restarting);
+      let recovered = false;
+      while (Date.now() - started < 45_000) {
         await new Promise((r) => setTimeout(r, 1200));
         try {
           const st = await api.getHostStatus();
           if (st?.hostVersion) {
-            useSessionStore.setState({ hostVersion: st.hostVersion });
-            setHostUpdatingNotice(null);
-            pushToast(bi(`Host 无感更新完成：v${res.version}`, `Host updated seamlessly: v${res.version}`, lang), 'success');
-            await loadHostUpdatesConfig();
-            break;
+            const reachedTarget =
+              !requireVersionMatch || compareSemver(st.hostVersion, targetVersion) >= 0;
+            if (reachedTarget) {
+              recovered = true;
+              useSessionStore.setState({ hostVersion: st.hostVersion });
+              setHostUpdatingNotice(null);
+              pushToast(
+                bi(`Host 无感更新完成：v${st.hostVersion}`, `Host updated seamlessly: v${st.hostVersion}`, lang),
+                'success',
+              );
+              await loadHostUpdatesConfig();
+              break;
+            }
           }
         } catch {
-          // still restarting
+          // still restarting (502 / connection reset during handoff is expected)
         }
+      }
+      if (!recovered) {
+        setHostUpdatingNotice(
+          bi(
+            'Host 仍在重启恢复中，请稍后点击刷新查看状态。',
+            'Host is still restarting; please click Refresh shortly to check status.',
+            lang,
+          ),
+        );
       }
     } catch (err) {
       setHostUpdatingNotice(null);
@@ -2767,6 +3551,9 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
       setWebUpdateAvailable({
         version: appUpdateNotice.versionName,
         notes: appUpdateNotice.releaseNotes,
+        notesZh: appUpdateNotice.releaseNotesZh,
+        notesEn: appUpdateNotice.releaseNotesEn,
+        notesByLocale: appUpdateNotice.releaseNotesByLocale,
         downloadUrl: appUpdateNotice.downloadUrl,
       });
     }
@@ -2831,7 +3618,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
   const pushHostUpdateAlert = async () => {
     setHostCfgNotifying(true);
     try {
-      const res = await api.notifyUpdates({ platform: 'all', force: true });
+      const res = await api.notifyUpdates({ platform: 'all', force: true, locale: lang });
       setHostStatus(res.status);
       pushToast(
         bi(
@@ -2874,17 +3661,33 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
           : typeof manifest?.notes === 'string'
             ? manifest.notes
             : undefined;
+      const notesZh =
+        typeof manifest?.releaseNotesZh === 'string' && manifest.releaseNotesZh.trim()
+          ? manifest.releaseNotesZh.trim()
+          : undefined;
+      const notesEn =
+        typeof manifest?.releaseNotesEn === 'string' && manifest.releaseNotesEn.trim()
+          ? manifest.releaseNotesEn.trim()
+          : undefined;
+      const rawByLocale = manifest?.releaseNotesByLocale;
+      const notesByLocale =
+        rawByLocale && typeof rawByLocale === 'object' && !Array.isArray(rawByLocale)
+          ? (rawByLocale as Record<string, string>)
+          : undefined;
       const downloadUrl =
         typeof manifest?.downloadUrl === 'string'
           ? manifest.downloadUrl
           : typeof manifest?.url === 'string'
             ? manifest.url
             : undefined;
-      setWebUpdateAvailable({ version: remoteVerRaw, notes, downloadUrl });
+      setWebUpdateAvailable({ version: remoteVerRaw, notes, notesZh, notesEn, notesByLocale, downloadUrl });
       setAppUpdateNotice({
         platform: 'web',
         versionName: remoteVerRaw,
         releaseNotes: notes,
+        ...(notesZh ? { releaseNotesZh: notesZh } : {}),
+        ...(notesEn ? { releaseNotesEn: notesEn } : {}),
+        ...(notesByLocale ? { releaseNotesByLocale: notesByLocale } : {}),
         downloadUrl,
         source: 'auto-check',
       });
@@ -3319,6 +4122,27 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                 ? webUpdateAvailable.notes
                 : null
           }
+          latestRemoteNotesZh={
+            hasNewerDesktopUpdate
+              ? updateState?.notesZh
+              : !bridge && webUpdateAvailable
+                ? webUpdateAvailable.notesZh
+                : null
+          }
+          latestRemoteNotesEn={
+            hasNewerDesktopUpdate
+              ? updateState?.notesEn
+              : !bridge && webUpdateAvailable
+                ? webUpdateAvailable.notesEn
+                : null
+          }
+          latestRemoteNotesByLocale={
+            hasNewerDesktopUpdate
+              ? updateState?.notesByLocale
+              : !bridge && webUpdateAvailable
+                ? webUpdateAvailable.notesByLocale
+                : null
+          }
         />
       </div>
 
@@ -3430,12 +4254,34 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                     latestVersion: pc.latestVersion,
                     updateAvailable: pc.updateAvailable,
                   });
+                  const trimmedAppVersion = typeof pc.appVersion === 'string' ? pc.appVersion.trim() : '';
+                  const hasValidSemver = /^v?\d+\.\d+/i.test(trimmedAppVersion);
+                  const isLegacyLinuxVersion =
+                    hasValidSemver && compareSemver(trimmedAppVersion, '0.2.0') < 0;
+                  const isLegacyLinuxError =
+                    typeof pc.updateError === 'string' &&
+                    /not implemented for platform:\s*linux/i.test(pc.updateError);
+                  const needsManualLinuxUpdate =
+                    pc.normalizedPlatform === 'linux' &&
+                    (isLegacyLinuxVersion || (!hasValidSemver && isLegacyLinuxError));
+                  const visibleUpdateError =
+                    pc.normalizedPlatform === 'linux' &&
+                    hasValidSemver &&
+                    !isLegacyLinuxVersion &&
+                    isLegacyLinuxError
+                      ? null
+                      : pc.updateError;
                   const pcInProgress =
                     remoteComputerBusyId === pc.id ||
                     pc.updateState === 'downloading' ||
                     pc.updateState === 'verifying' ||
                     pc.updateState === 'installing';
-                  const pcBtnDisabled = pcInProgress || !pcCanUpdate;
+                  const pcBtnDisabled = pcInProgress || !pcCanUpdate || needsManualLinuxUpdate;
+                  const manualLinuxHint = bi(
+                    'Linux v0.2.0 以前版本不支持远程自动更新，请在该设备手动升级一次至 v0.2.0 后即可启用。',
+                    'Linux clients below v0.2.0 do not support remote auto-update. Manually upgrade this device to v0.2.0 once to enable it.',
+                    lang,
+                  );
                   return (
                   <div
                     key={pc.id}
@@ -3459,15 +4305,25 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                           ? ` · ${pc.updateState}${pc.updateProgress > 0 ? ` ${pc.updateProgress}%` : ''}`
                           : ''}
                       </div>
-                      {pc.updateError && (
-                        <div className="text-[10.5px] text-[var(--rok-danger)] truncate">{pc.updateError}</div>
-                      )}
+                      {needsManualLinuxUpdate && (pcCanUpdate || isLegacyLinuxError) ? (
+                        <div className="text-[10.5px] text-amber-600 dark:text-amber-400">
+                          {manualLinuxHint}
+                        </div>
+                      ) : visibleUpdateError ? (
+                        <div className="text-[10.5px] text-[var(--rok-danger)] truncate">{visibleUpdateError}</div>
+                      ) : null}
                     </div>
                     <button
                       type="button"
                       data-testid={`admin-apply-computer-update-${pc.id}`}
                       disabled={pcBtnDisabled}
-                      title={!pcCanUpdate ? bi('当前已是最新版本', 'Already up to date', lang) : undefined}
+                      title={
+                        needsManualLinuxUpdate && pcCanUpdate
+                          ? manualLinuxHint
+                          : !pcCanUpdate
+                            ? bi('当前已是最新版本', 'Already up to date', lang)
+                            : undefined
+                      }
                       onClick={() => void triggerRemoteComputerUpdate(pc.id, pc.latestVersion)}
                       className={`h-7 px-3 rounded-full border border-[var(--rok-border)] text-[11px] font-medium shrink-0 transition ${
                         pcBtnDisabled
@@ -3477,7 +4333,9 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                     >
                       {remoteComputerBusyId === pc.id
                         ? bi('下发中…', 'Sending…', lang)
-                        : bi('更新并重启', 'Update & Restart', lang)}
+                        : needsManualLinuxUpdate && pcCanUpdate
+                          ? bi('需手动更新', 'Manual Update', lang)
+                          : bi('更新并重启', 'Update & Restart', lang)}
                     </button>
                   </div>
                   );

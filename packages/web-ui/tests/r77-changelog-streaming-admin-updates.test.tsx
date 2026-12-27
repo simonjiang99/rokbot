@@ -1,7 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { BUILTIN_CHANGELOG, filterChangelogForPlatform, filterBulletsForPlatform } from '@/lib/changelog';
+import { BUILTIN_CHANGELOG, fetchRemoteChangelogRelease, filterChangelogForPlatform, filterBulletsForPlatform } from '@/lib/changelog';
+import { ChangelogList } from '@/components/settings/ChangelogModal';
 import { evaluateBotActivity } from '@/components/chat/BotActivityRow';
 import { UpdatesAboutSettingsPanel } from '@/components/settings/SettingsPanelsB';
 import { UsageSettingsPanel } from '@/components/settings/SettingsPanelsA';
@@ -257,5 +258,305 @@ describe('R77: platform-scoped changelog, streamingReplies default OFF, and admi
     await waitFor(() => expect(screen.getByTestId('usage-agent-filter')).toBeTruthy());
     expect(container.querySelectorAll('select').length).toBe(0);
     expect(container.querySelectorAll('input[type="date"]').length).toBe(0);
+  });
+
+  it('waits for target Host version during seamless restart polling and tolerates transient 502s', async () => {
+    const getStatusSpy = vi
+      .spyOn(api, 'getHostStatus')
+      // Initial panel mount check
+      .mockResolvedValueOnce({ hostVersion: '0.1.24-native' } as any)
+      // Poll 1: old process still responding right before shutdown
+      .mockResolvedValueOnce({ hostVersion: '0.1.24-native' } as any)
+      // Poll 2: reverse proxy returns 502 while Host is restarting
+      .mockRejectedValueOnce(new Error('Request failed (HTTP 502)'))
+      // Poll 3: new Host v0.2.0 is up
+      .mockResolvedValue({ hostVersion: '0.2.0-native' } as any);
+
+    vi.spyOn(api, 'getUpdatesManifest').mockResolvedValue(null);
+    vi.spyOn(api, 'getUpdatesConfig').mockResolvedValue({
+      ok: true,
+      canEdit: true,
+      config: {
+        enabled: true,
+        upstreamBaseUrl: 'https://updates.rokbot.cosfoc.com',
+        track: 'stable',
+        autoCheckEnabled: true,
+        autoCheckIntervalMinutes: 30,
+        autoPushEnabled: true,
+        allowProxyDownload: true,
+        platformUrls: {},
+        updatedAt: '',
+      },
+      status: {
+        enabled: true,
+        upstreamBaseUrl: 'https://updates.rokbot.cosfoc.com',
+        track: 'stable',
+        lastSyncedAt: null,
+        platforms: {} as any,
+      },
+    });
+    vi.spyOn(api, 'getUpdatesOverview').mockResolvedValue({
+      ok: true,
+      canEdit: true,
+      host: {
+        currentVersion: '0.1.24',
+        fullVersion: '0.1.24-native',
+        latestVersion: '0.2.0',
+        updateAvailable: true,
+        releaseNotes: null,
+        downloadUrl: null,
+        publishedAt: null,
+      },
+      web: {
+        currentVersion: '0.2.0',
+        latestVersion: '0.2.0',
+        updateAvailable: false,
+        releaseNotes: null,
+        downloadUrl: null,
+        publishedAt: null,
+      },
+      computers: [],
+      config: {} as any,
+      status: { enabled: true, upstreamBaseUrl: '', track: 'stable', lastSyncedAt: null, platforms: {} as any },
+    });
+    vi.spyOn(api, 'applyHostUpdate').mockResolvedValue({
+      ok: true,
+      version: '0.2.0',
+      previousVersion: '0.1.24',
+      appliedAt: new Date().toISOString(),
+      webUpdated: true,
+      restarting: true,
+      seamless: true,
+    });
+
+    useSessionStore.setState({
+      activeAccount: { id: 'acc-1', gatewayUrl: 'http://127.0.0.1:18990', username: 'u', role: 'admin' } as any,
+      hostVersion: '0.1.24-native',
+    });
+
+    render(React.createElement(UpdatesAboutSettingsPanel));
+    await waitFor(() => expect(screen.getByTestId('admin-apply-host-update-btn')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('admin-apply-host-update-btn'));
+
+    // Wait for all 3 polling ticks (stale -> 502 -> 0.2.0) to complete (~3.6s real timers)
+    await waitFor(
+      () => {
+        expect(useSessionStore.getState().hostVersion).toBe('0.2.0-native');
+      },
+      { timeout: 8_000 },
+    );
+    expect(getStatusSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+  }, 12_000);
+
+  it('guides manual upgrade for pre-v0.2.0 Linux clients without locking out upgraded v0.2.0+ or non-semver Linux clients', async () => {
+    vi.spyOn(api, 'getHostStatus').mockResolvedValue({ hostVersion: '0.2.0-native' } as any);
+    vi.spyOn(api, 'getUpdatesManifest').mockResolvedValue(null);
+    vi.spyOn(api, 'getUpdatesConfig').mockResolvedValue({
+      ok: true,
+      canEdit: true,
+      config: {
+        enabled: true,
+        upstreamBaseUrl: 'https://updates.rokbot.cosfoc.com',
+        track: 'stable',
+        autoCheckEnabled: true,
+        autoCheckIntervalMinutes: 30,
+        autoPushEnabled: true,
+        allowProxyDownload: true,
+        platformUrls: {},
+        updatedAt: '',
+      },
+      status: {
+        enabled: true,
+        upstreamBaseUrl: 'https://updates.rokbot.cosfoc.com',
+        track: 'stable',
+        lastSyncedAt: null,
+        platforms: {} as any,
+      },
+    });
+    vi.spyOn(api, 'getUpdatesOverview').mockResolvedValue({
+      ok: true,
+      canEdit: true,
+      host: { currentVersion: '0.2.0', fullVersion: '0.2.0-native', latestVersion: '0.2.0', updateAvailable: false, releaseNotes: null, downloadUrl: null, publishedAt: null },
+      web: { currentVersion: '0.2.0', latestVersion: '0.2.0', updateAvailable: false, releaseNotes: null, downloadUrl: null, publishedAt: null },
+      computers: [
+        {
+          id: 'pc-linux-legacy',
+          label: '123',
+          platform: 'linux',
+          normalizedPlatform: 'linux',
+          online: true,
+          connected: true,
+          appVersion: '0.1.25',
+          updateChannel: 'update',
+          updateState: 'available',
+          updateProgress: 0,
+          latestVersion: '0.2.0',
+          updateAvailable: true,
+          updateError: 'In-app auto-update is not implemented for platform: linux',
+          updateUpdatedAtMs: null,
+        },
+        {
+          id: 'pc-linux-legacy-no-avail',
+          label: 'Legacy No Avail',
+          platform: 'linux',
+          normalizedPlatform: 'linux',
+          online: true,
+          connected: true,
+          appVersion: '0.1.25',
+          updateChannel: 'update',
+          updateState: 'error',
+          updateProgress: 0,
+          latestVersion: null,
+          updateAvailable: false,
+          updateError: 'In-app auto-update is not implemented for platform: linux',
+          updateUpdatedAtMs: null,
+        },
+        {
+          id: 'pc-linux-modern-stale',
+          label: 'Upgraded Linux With Stale Error',
+          platform: 'linux',
+          normalizedPlatform: 'linux',
+          online: true,
+          connected: true,
+          appVersion: '0.2.0',
+          updateChannel: 'update',
+          updateState: 'available',
+          updateProgress: 0,
+          latestVersion: '0.2.1',
+          updateAvailable: true,
+          updateError: 'In-app auto-update is not implemented for platform: linux',
+          updateUpdatedAtMs: null,
+        },
+        {
+          id: 'pc-linux-dev',
+          label: 'Dev Linux',
+          platform: 'linux',
+          normalizedPlatform: 'linux',
+          online: true,
+          connected: true,
+          appVersion: 'dev',
+          updateChannel: 'update',
+          updateState: 'available',
+          updateProgress: 0,
+          latestVersion: '0.2.1',
+          updateAvailable: true,
+          updateError: null,
+          updateUpdatedAtMs: null,
+        },
+      ],
+      config: {} as any,
+      status: { enabled: true, upstreamBaseUrl: '', track: 'stable', lastSyncedAt: null, platforms: {} as any },
+    });
+    const applyComputerSpy = vi.spyOn(api, 'applyComputerUpdate').mockResolvedValue({ ok: true } as any);
+
+    useSessionStore.setState({
+      activeAccount: { id: 'acc-1', gatewayUrl: 'http://127.0.0.1:18990', username: 'u', role: 'admin' } as any,
+    });
+
+    render(React.createElement(UpdatesAboutSettingsPanel));
+    await waitFor(() => expect(screen.getByTestId('admin-computer-update-row-pc-linux-legacy')).toBeTruthy());
+
+    const legacyRow = screen.getByTestId('admin-computer-update-row-pc-linux-legacy');
+    const legacyBtn = screen.getByTestId('admin-apply-computer-update-pc-linux-legacy') as HTMLButtonElement;
+    const legacyNoAvailRow = screen.getByTestId('admin-computer-update-row-pc-linux-legacy-no-avail');
+    const modernStaleRow = screen.getByTestId('admin-computer-update-row-pc-linux-modern-stale');
+    const modernStaleBtn = screen.getByTestId('admin-apply-computer-update-pc-linux-modern-stale') as HTMLButtonElement;
+    const devBtn = screen.getByTestId('admin-apply-computer-update-pc-linux-dev') as HTMLButtonElement;
+
+    expect(legacyBtn.disabled).toBe(true);
+    expect(legacyRow.textContent).not.toContain('In-app auto-update is not implemented for platform: linux');
+    expect(legacyRow.textContent).toMatch(/手动升级|Manually upgrade/);
+
+    // Even when pcCanUpdate is false, pre-v0.2.0 legacy error shows the localized manual hint instead of raw English.
+    expect(legacyNoAvailRow.textContent).not.toContain('In-app auto-update is not implemented for platform: linux');
+    expect(legacyNoAvailRow.textContent).toMatch(/手动升级|Manually upgrade/);
+
+    // Upgraded v0.2.0 Linux client with a stale legacy error remains updatable and hides the stale error string.
+    expect(modernStaleBtn.disabled).toBe(false);
+    expect(modernStaleBtn.textContent).toMatch(/更新并重启|Update & Restart/);
+    expect(modernStaleRow.textContent).not.toContain('In-app auto-update is not implemented for platform: linux');
+
+    // Non-semver version string ("dev") without a legacy error is not misclassified as < 0.2.0.
+    expect(devBtn.disabled).toBe(false);
+
+    fireEvent.click(legacyBtn);
+    expect(applyComputerSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(modernStaleBtn);
+    await waitFor(() =>
+      expect(applyComputerSpy).toHaveBeenCalledWith('pc-linux-modern-stale', {
+        targetVersion: '0.2.1',
+        autoRestart: true,
+      }),
+    );
+  });
+
+  it('fetches bilingual remote changelog and renders matching language in ChangelogList', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          updatedAt: '2026-12-27T12:00:00.000Z',
+          web: {
+            versionName: '9.9.9',
+            releaseNotes: 'English remote highlight',
+            releaseNotesZh: '中文远端更新亮点',
+            releaseNotesEn: 'English remote highlight',
+            releaseNotesByLocale: {
+              'zh-CN': '中文远端更新亮点',
+              en: 'English remote highlight',
+              ja: '日本語のリモート更新',
+            },
+            publishedAt: '2026-12-27T12:00:00.000Z',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const remote = await fetchRemoteChangelogRelease('https://updates.example.com', 'web');
+    expect(remote?.version).toBe('9.9.9');
+    expect(remote?.highlightsZh).toEqual(['中文远端更新亮点']);
+    expect(remote?.highlightsEn).toEqual(['English remote highlight']);
+    expect(remote?.highlightsByLocale?.ja).toEqual(['日本語のリモート更新']);
+
+    useSessionStore.setState({ lang: 'zh-CN' });
+    const { unmount } = render(
+      React.createElement(ChangelogList, {
+        platform: 'web',
+        latestRemoteVersion: '9.9.9',
+        latestRemoteNotes: 'English remote highlight',
+        latestRemoteNotesZh: '中文远端更新亮点',
+        latestRemoteNotesEn: 'English remote highlight',
+        latestRemoteNotesByLocale: { 'zh-CN': '中文远端更新亮点', en: 'English remote highlight', ja: '日本語のリモート更新' },
+      }),
+    );
+    expect(screen.getByTestId('changelog-entry-9.9.9').textContent).toContain('中文远端更新亮点');
+    unmount();
+
+    useSessionStore.setState({ lang: 'zh-TW' });
+    const { unmount: unmountTw } = render(
+      React.createElement(ChangelogList, {
+        platform: 'web',
+        latestRemoteVersion: '9.9.9',
+        latestRemoteNotes: 'English remote highlight',
+        latestRemoteNotesZh: '中文远端更新亮点',
+        latestRemoteNotesEn: 'English remote highlight',
+      }),
+    );
+    expect(screen.getByTestId('changelog-entry-9.9.9').textContent).toContain('中文远端更新亮点');
+    unmountTw();
+
+    useSessionStore.setState({ lang: 'en' });
+    render(
+      React.createElement(ChangelogList, {
+        platform: 'web',
+        latestRemoteVersion: '9.9.9',
+        latestRemoteNotes: 'English remote highlight',
+        latestRemoteNotesZh: '中文远端更新亮点',
+        latestRemoteNotesEn: 'English remote highlight',
+      }),
+    );
+    expect(screen.getByTestId('changelog-entry-9.9.9').textContent).toContain('English remote highlight');
   });
 });

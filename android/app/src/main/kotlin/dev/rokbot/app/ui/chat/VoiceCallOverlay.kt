@@ -140,7 +140,24 @@ import kotlin.math.sqrt
 const val VOICE_SHEET_ENTER_MS = 320
 const val VOICE_SHEET_EXIT_MS = 260
 const val VOICE_SAMPLE_RATE_HZ = 24_000
-const val VOICE_VAD_SILENCE_MS = 650L
+const val VOICE_VAD_SILENCE_MS = 1500L
+
+enum class VoiceVadPacing(
+    val id: String,
+    val silenceMs: Long?,
+    val zhLabel: String,
+    val enLabel: String
+) {
+    FAST("fast", 900L, "快 0.9s", "Fast 0.9s"),
+    NORMAL("normal", 1500L, "标准 1.5s", "Standard 1.5s"),
+    LONG("long", 2400L, "长句 2.4s", "Long 2.4s"),
+    MANUAL("manual", null, "手动发送", "Manual");
+
+    companion object {
+        fun fromId(raw: String?): VoiceVadPacing =
+            values().firstOrNull { it.id == raw } ?: NORMAL
+    }
+}
 const val VOICE_MIC_WATCHDOG_MS = 3_000L
 val VOICE_ISLAND_HEIGHT_DP = 76.dp
 const val VOICE_RUBBER_BAND_STIFFNESS = 300f
@@ -200,6 +217,64 @@ internal class VoiceAudioQueueGate {
     fun shouldPlay(chunkGeneration: Long): Boolean = chunkGeneration == gen.get()
 }
 
+/** Tracks cancelled response/item IDs after barge-in so stale in-flight audio/done frames are ignored. */
+internal class VoiceCancelledResponseTracker(private val maxIds: Int = 32) {
+    private val cancelledResponseIds = LinkedHashSet<String>()
+    private val cancelledItemIds = LinkedHashSet<String>()
+    private var awaitingNewResponse: Boolean = false
+
+    @Synchronized
+    fun markCancelled(responseId: String?, itemId: String?) {
+        val cleanResp = responseId?.trim().orEmpty()
+        if (cleanResp.isNotEmpty()) {
+            cancelledResponseIds.remove(cleanResp)
+            cancelledResponseIds.add(cleanResp)
+            while (cancelledResponseIds.size > maxIds) {
+                val it = cancelledResponseIds.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+        val cleanItem = itemId?.trim().orEmpty()
+        if (cleanItem.isNotEmpty()) {
+            cancelledItemIds.remove(cleanItem)
+            cancelledItemIds.add(cleanItem)
+            while (cancelledItemIds.size > maxIds) {
+                val it = cancelledItemIds.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+        awaitingNewResponse = true
+    }
+
+    @Synchronized
+    fun onResponseCreated(responseId: String?) {
+        awaitingNewResponse = false
+    }
+
+    @Synchronized
+    fun shouldIgnore(responseId: String?, itemId: String?): Boolean {
+        val cleanResp = responseId?.trim().orEmpty()
+        if (cleanResp.isNotEmpty() && cancelledResponseIds.contains(cleanResp)) return true
+        val cleanItem = itemId?.trim().orEmpty()
+        if (cleanItem.isNotEmpty() && cancelledItemIds.contains(cleanItem)) return true
+        if (awaitingNewResponse && cleanResp.isEmpty() && cleanItem.isEmpty()) return true
+        return false
+    }
+
+    @Synchronized
+    fun reset() {
+        cancelledResponseIds.clear()
+        cancelledItemIds.clear()
+        awaitingNewResponse = false
+    }
+}
+
 /** Computes exact millisecond playback offset from 24kHz mono PCM16 byte count. */
 fun computePlayedAudioMs(
     playedAudioBytes: Long,
@@ -254,12 +329,16 @@ data class VadStepResult(
  * - Supports explicit manual "Done / Send" commits while resetting cleanly.
  */
 class ClientSilenceVad(
-    val speechThreshold: Float = 0.035f,
+    val speechThreshold: Float = 0.025f,
     val speechOnsetMs: Long = 120L,
-    val silenceCommitMs: Long = VOICE_VAD_SILENCE_MS,
+    silenceCommitMs: Long = VOICE_VAD_SILENCE_MS,
     val bargeInThreshold: Float = 0.22f,
-    val bargeInOnsetMs: Long = 450L
+    val bargeInOnsetMs: Long = 450L,
+    val silenceThreshold: Float = 0.014f
 ) {
+    private val effectiveSilenceThreshold: Float = minOf(silenceThreshold, speechThreshold * 0.7f)
+    var silenceCommitMs: Long = silenceCommitMs
+    var autoCommitEnabled: Boolean = true
     var isSpeechActive: Boolean = false
         private set
     var hasUncommittedSpeech: Boolean = false
@@ -268,6 +347,12 @@ class ClientSilenceVad(
     private var consecutiveBargeInMs: Long = 0L
     var silenceAfterSpeechMs: Long = 0L
         private set
+
+    fun updatePacing(pacing: VoiceVadPacing) {
+        autoCommitEnabled = pacing.silenceMs != null
+        pacing.silenceMs?.let { silenceCommitMs = it }
+        silenceAfterSpeechMs = 0L
+    }
 
     fun onAudioFrame(
         rms: Float,
@@ -281,7 +366,7 @@ class ClientSilenceVad(
             consecutiveBargeInMs = 0L
             if (isSpeechActive || hasUncommittedSpeech) {
                 silenceAfterSpeechMs += safeFrameMs
-                if (silenceAfterSpeechMs >= silenceCommitMs) {
+                if (autoCommitEnabled && silenceAfterSpeechMs >= silenceCommitMs) {
                     isSpeechActive = false
                     hasUncommittedSpeech = false
                     silenceAfterSpeechMs = 0L
@@ -326,27 +411,38 @@ class ClientSilenceVad(
                 isSpeechActive = isSpeechActive,
                 silenceElapsedMs = 0L
             )
-        } else {
-            consecutiveSpeechMs = 0L
-            if (isSpeechActive || hasUncommittedSpeech) {
-                silenceAfterSpeechMs += safeFrameMs
-                if (silenceAfterSpeechMs >= silenceCommitMs) {
-                    isSpeechActive = false
-                    hasUncommittedSpeech = false
-                    silenceAfterSpeechMs = 0L
-                    return VadStepResult(
-                        speechStoppedCommit = true,
-                        isSpeechActive = false,
-                        silenceElapsedMs = 0L
-                    )
-                }
+        }
+
+        val inTurn = isSpeechActive || hasUncommittedSpeech
+        if (inTurn && rms >= effectiveSilenceThreshold) {
+            // Hysteresis band: gentle tail syllables / breaths keep the current turn alive.
+            silenceAfterSpeechMs = 0L
+            return VadStepResult(isSpeechActive = isSpeechActive, silenceElapsedMs = 0L)
+        }
+
+        consecutiveSpeechMs = 0L
+        if (inTurn) {
+            if (!autoCommitEnabled) {
+                // Manual pacing never auto-commits; keep uncommitted speech pending explicit commit.
+                return VadStepResult(isSpeechActive = isSpeechActive, silenceElapsedMs = silenceAfterSpeechMs)
+            }
+            silenceAfterSpeechMs += safeFrameMs
+            if (silenceAfterSpeechMs >= silenceCommitMs) {
+                isSpeechActive = false
+                hasUncommittedSpeech = false
+                silenceAfterSpeechMs = 0L
                 return VadStepResult(
-                    isSpeechActive = isSpeechActive,
-                    silenceElapsedMs = silenceAfterSpeechMs
+                    speechStoppedCommit = true,
+                    isSpeechActive = false,
+                    silenceElapsedMs = 0L
                 )
             }
-            return VadStepResult()
+            return VadStepResult(
+                isSpeechActive = isSpeechActive,
+                silenceElapsedMs = silenceAfterSpeechMs
+            )
         }
+        return VadStepResult()
     }
 
     fun onManualCommit(): Boolean {
@@ -498,6 +594,8 @@ class VoiceCallSessionController {
         private set
     var activeCallId by mutableStateOf<String?>(null)
         private set
+    var pendingIncomingCallId by mutableStateOf<String?>(null)
+        private set
     var allAgents by mutableStateOf<List<AgentSummary>>(emptyList())
         private set
     var gatewayUrl by mutableStateOf<String?>(null)
@@ -539,10 +637,14 @@ class VoiceCallSessionController {
         agent: AgentSummary,
         agents: List<AgentSummary>,
         gateway: String?,
-        callId: String? = null
+        callId: String? = null,
+        incomingCallId: String? = null
     ) {
         allAgents = agents
         gatewayUrl = gateway
+        if (!incomingCallId.isNullOrBlank()) {
+            pendingIncomingCallId = incomingCallId
+        }
         val current = activeAgent
         if (current != null && current.id == agent.id && phase != VoiceCallPhase.ENDING) {
             if (activeCallId.isNullOrBlank()) {
@@ -559,6 +661,12 @@ class VoiceCallSessionController {
         isMuted = false
         sessionKey += 1
         isSheetVisible = true
+    }
+
+    fun consumePendingIncomingCallId(): String? {
+        val id = pendingIncomingCallId
+        pendingIncomingCallId = null
+        return id
     }
 
     fun minimizeSheet() {
@@ -1070,6 +1178,9 @@ private fun VoiceCallSessionContent(
     var selectedLanguage by remember(agent.id) {
         mutableStateOf(langPrefs.getString("lang_${agent.id}", "auto") ?: "auto")
     }
+    var selectedVadPacing by remember(agent.id) {
+        mutableStateOf(VoiceVadPacing.fromId(langPrefs.getString("vad_pacing_${agent.id}", null)))
+    }
     var selectedVoiceId by remember(agent.id) { mutableStateOf(savedPref?.resolvedId) }
     var selectedSpeed by remember(agent.id) {
         mutableFloatStateOf((savedPref?.speed ?: 1.0f).coerceIn(0.5f, 2.0f))
@@ -1120,13 +1231,16 @@ private fun VoiceCallSessionContent(
     val mediaPlayerRef = remember { mutableStateOf<MediaPlayer?>(null) }
     val mp3PlaybackJobRef = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val audioQueueGate = remember { VoiceAudioQueueGate() }
+    val cancelledResponseTracker = remember { VoiceCancelledResponseTracker() }
     val audioChunkQueue = remember { Channel<QueuedVoiceAudioChunk>(Channel.UNLIMITED) }
     val pcmChunkQueue = remember { Channel<Pair<Long, ByteArray>>(Channel.UNLIMITED) }
     val responseDoneForCurrentIdRef = remember { mutableStateOf(false) }
     val currentResponseIdRef = remember { mutableStateOf<String?>(null) }
     val currentResponseItemIdRef = remember { mutableStateOf<String?>(null) }
     val receivedMp3RespIdRef = remember { mutableStateOf<String?>(null) }
+    val receivedAudioRespIdRef = remember { mutableStateOf<String?>(null) }
     val playedAudioBytesRef = remember { mutableLongStateOf(0L) }
+    val audioTrackWrittenFramesRef = remember { mutableLongStateOf(0L) }
     val vadRef = remember { ClientSilenceVad() }
     val latestOnDismiss by rememberUpdatedState(onDismiss)
 
@@ -1186,12 +1300,31 @@ private fun VoiceCallSessionContent(
             audioTrackRef.value?.flush()
             audioTrackRef.value?.play()
         }
+        audioTrackWrittenFramesRef.longValue = 0L
         playedAudioBytesRef.longValue = 0L
         currentResponseItemIdRef.value = null
         speakerRmsLevel = 0f
         if (activity == VoiceCallActivity.AGENT_SPEAKING) {
             activity = VoiceCallActivity.QUIET
         }
+    }
+
+    fun commitPendingAssistantTranscriptIfNeeded() {
+        val replyText = transcriptLine.trim()
+        if (replyText.isNotBlank()) {
+            val last = liveTurns.lastOrNull()
+            if (last == null || last.role != "assistant" || last.text.trim() != replyText) {
+                liveTurns.add(
+                    LiveVoiceTurn(
+                        id = "a-${System.currentTimeMillis()}-${liveTurns.size}",
+                        role = "assistant",
+                        text = replyText,
+                        timestampMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+        transcriptLine = ""
     }
 
     fun performBargeIn(webSocket: WebSocket?) {
@@ -1201,6 +1334,12 @@ private fun VoiceCallSessionContent(
             playedAudioBytes = playedAudioBytesRef.longValue,
             sampleRateHz = VOICE_SAMPLE_RATE_HZ
         )
+        cancelledResponseTracker.markCancelled(
+            responseId = currentResponseIdRef.value,
+            itemId = currentResponseItemIdRef.value
+        )
+        commitPendingAssistantTranscriptIfNeeded()
+        responseDoneForCurrentIdRef.value = false
         stopActivePlayback()
         if (webSocket != null) {
             runCatching {
@@ -1252,10 +1391,47 @@ private fun VoiceCallSessionContent(
                             if (!voiceId.isNullOrBlank()) put("voice", voiceId)
                             put("speed", snappedSpeed)
                             if (language != "auto") put("language", language)
+                            val pacing = selectedVadPacing
+                            if (pacing.silenceMs != null) {
+                                putJsonObject("turn_detection") {
+                                    put("type", "server_vad")
+                                    put("silence_duration_ms", pacing.silenceMs)
+                                }
+                            } else {
+                                put("turn_detection", JsonNull)
+                            }
                         }
                     }.toString()
                 )
             }
+        }
+    }
+
+    fun applyVadPacing(pacing: VoiceVadPacing) {
+        selectedVadPacing = pacing
+        langPrefs.edit().putString("vad_pacing_${agent.id}", pacing.id).apply()
+        vadRef.updatePacing(pacing)
+        preferenceFeedback = if (isZh) {
+            "已应用断句节奏：${pacing.zhLabel}"
+        } else {
+            "Turn pacing: ${pacing.enLabel}"
+        }
+        runCatching {
+            wsRef.value?.send(
+                buildJsonObject {
+                    put("type", "session.update")
+                    putJsonObject("session") {
+                        if (pacing.silenceMs != null) {
+                            putJsonObject("turn_detection") {
+                                put("type", "server_vad")
+                                put("silence_duration_ms", pacing.silenceMs)
+                            }
+                        } else {
+                            put("turn_detection", JsonNull)
+                        }
+                    }
+                }.toString()
+            )
         }
     }
 
@@ -1312,24 +1488,6 @@ private fun VoiceCallSessionContent(
             activity = VoiceCallActivity.AGENT_THINKING
         }
         return okCreate && okResp
-    }
-
-    fun commitPendingAssistantTranscriptIfNeeded() {
-        val replyText = transcriptLine.trim()
-        if (replyText.isNotBlank()) {
-            val last = liveTurns.lastOrNull()
-            if (last == null || last.role != "assistant" || last.text.trim() != replyText) {
-                liveTurns.add(
-                    LiveVoiceTurn(
-                        id = "a-${System.currentTimeMillis()}-${liveTurns.size}",
-                        role = "assistant",
-                        text = replyText,
-                        timestampMs = System.currentTimeMillis()
-                    )
-                )
-            }
-        }
-        transcriptLine = ""
     }
 
     fun sendPlaybackDoneIfNeeded(webSocket: WebSocket?) {
@@ -1509,21 +1667,30 @@ private fun VoiceCallSessionContent(
             }
         })
         if (hasPermission) {
-            VoiceCallService.start(context, agent.name.ifBlank { agent.id })
+            VoiceCallService.start(context, agent.id, agent.name.ifBlank { agent.id }, callStartedAtMs)
         }
         onDispose {
             VoiceCallService.stop(context)
         }
     }
 
-    LaunchedEffect(isMuted, phase, hasPermission) {
+    val latestBotCaption = liveTurns.lastOrNull { it.role != "user" && it.text.isNotBlank() }?.text
+    LaunchedEffect(isMuted, phase, hasPermission, latestBotCaption) {
         if (hasPermission && (phase == VoiceCallPhase.LIVE || phase == VoiceCallPhase.RECONNECTING)) {
             val status = when {
                 phase == VoiceCallPhase.RECONNECTING -> if (isZh) "语音重连中…" else "Reconnecting…"
                 isMuted -> if (isZh) "麦克风已静音" else "Microphone muted"
                 else -> if (isZh) "实时语音通话中" else "Voice call active"
             }
-            VoiceCallService.updateStatus(context, agent.name.ifBlank { agent.id }, status, isMuted)
+            VoiceCallService.updateStatus(
+                context,
+                agent.id,
+                agent.name.ifBlank { agent.id },
+                status,
+                isMuted,
+                latestBotCaption,
+                callStartedAtMs
+            )
         }
     }
 
@@ -1647,7 +1814,7 @@ private fun VoiceCallSessionContent(
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(minPlayBuf, sampleRate))
+                .setBufferSizeInBytes(maxOf(minPlayBuf * 2, sampleRate))
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
                 .also {
@@ -1655,6 +1822,7 @@ private fun VoiceCallSessionContent(
                     it.play()
                 }
         }.getOrNull()
+        audioTrackWrittenFramesRef.longValue = 0L
         audioTrackRef.value = track
 
         val pcmQueueConsumerJob = scope.launch(Dispatchers.IO) {
@@ -1667,6 +1835,7 @@ private fun VoiceCallSessionContent(
                 }
                 val written = runCatching { activeTrack.write(pcm, 0, pcm.size) }.getOrDefault(0)
                 if (written > 0) {
+                    audioTrackWrittenFramesRef.longValue += (written / 2).toLong()
                     playedAudioBytesRef.longValue += written.toLong()
                     val frameRms = computePcm16Rms(pcm, written)
                     scope.launch(Dispatchers.Main) {
@@ -1676,11 +1845,27 @@ private fun VoiceCallSessionContent(
                     }
                 }
                 if (pcmChunkQueue.isEmpty && audioChunkQueue.isEmpty && responseDoneForCurrentIdRef.value) {
-                    scope.launch(Dispatchers.Main) {
-                        sendPlaybackDoneIfNeeded(wsRef.value)
-                        speakerRmsLevel = 0f
-                        if (activity == VoiceCallActivity.AGENT_SPEAKING) {
-                            activity = VoiceCallActivity.QUIET
+                    val targetFrames = audioTrackWrittenFramesRef.longValue
+                    awaitAudioTrackDrain(
+                        track = activeTrack,
+                        targetFrames = targetFrames,
+                        sampleRate = sampleRate,
+                        shouldContinue = {
+                            isActive &&
+                                audioQueueGate.shouldPlay(chunkGen) &&
+                                phase != VoiceCallPhase.ENDING &&
+                                !userEndedCall &&
+                                pcmChunkQueue.isEmpty &&
+                                audioChunkQueue.isEmpty
+                        }
+                    )
+                    if (pcmChunkQueue.isEmpty && audioChunkQueue.isEmpty && audioQueueGate.shouldPlay(chunkGen)) {
+                        scope.launch(Dispatchers.Main) {
+                            sendPlaybackDoneIfNeeded(wsRef.value)
+                            speakerRmsLevel = 0f
+                            if (activity == VoiceCallActivity.AGENT_SPEAKING) {
+                                activity = VoiceCallActivity.QUIET
+                            }
                         }
                     }
                 }
@@ -1707,6 +1892,10 @@ private fun VoiceCallSessionContent(
                         val decodedOk = withContext(Dispatchers.IO) {
                             playFileAsPcmWithRealRms(
                                 file = file,
+                                sharedTrack = audioTrackRef.value,
+                                onSharedTrackFramesWritten = { frames ->
+                                    audioTrackWrittenFramesRef.longValue += frames
+                                },
                                 shouldContinue = {
                                     isActive &&
                                         audioQueueGate.shouldPlay(chunkGen) &&
@@ -1784,11 +1973,34 @@ private fun VoiceCallSessionContent(
                 }
                 if (audioChunkQueue.isEmpty && pcmChunkQueue.isEmpty && (responseDoneForCurrentIdRef.value || !audioQueueGate.shouldPlay(chunkGen))) {
                     if (responseDoneForCurrentIdRef.value && audioQueueGate.shouldPlay(chunkGen)) {
-                        sendPlaybackDoneIfNeeded(wsRef.value)
-                    }
-                    speakerRmsLevel = 0f
-                    if (activity == VoiceCallActivity.AGENT_SPEAKING) {
-                        activity = VoiceCallActivity.QUIET
+                        val targetFrames = audioTrackWrittenFramesRef.longValue
+                        withContext(Dispatchers.IO) {
+                            awaitAudioTrackDrain(
+                                track = audioTrackRef.value,
+                                targetFrames = targetFrames,
+                                sampleRate = sampleRate,
+                                shouldContinue = {
+                                    isActive &&
+                                        audioQueueGate.shouldPlay(chunkGen) &&
+                                        phase != VoiceCallPhase.ENDING &&
+                                        !userEndedCall &&
+                                        audioChunkQueue.isEmpty &&
+                                        pcmChunkQueue.isEmpty
+                                }
+                            )
+                        }
+                        if (audioChunkQueue.isEmpty && pcmChunkQueue.isEmpty && audioQueueGate.shouldPlay(chunkGen)) {
+                            sendPlaybackDoneIfNeeded(wsRef.value)
+                            speakerRmsLevel = 0f
+                            if (activity == VoiceCallActivity.AGENT_SPEAKING) {
+                                activity = VoiceCallActivity.QUIET
+                            }
+                        }
+                    } else {
+                        speakerRmsLevel = 0f
+                        if (activity == VoiceCallActivity.AGENT_SPEAKING) {
+                            activity = VoiceCallActivity.QUIET
+                        }
                     }
                 }
             }
@@ -1800,7 +2012,8 @@ private fun VoiceCallSessionContent(
                     delay(1000L * reconnectAttempt)
                 }
                 if (userEndedCall) return@launch
-                val session = repository.createVoiceSessionWithPreference(agent.id)
+                val pendingInc = controller.consumePendingIncomingCallId()
+                val session = repository.createVoiceSessionWithPreference(agent.id, incomingCallId = pendingInc)
                 val baseGateway = repository.api.resolveGatewayUrl()?.trimEnd('/').orEmpty()
                 val wsUrl = when {
                     session.websocketUrl.startsWith("ws://") || session.websocketUrl.startsWith("wss://") -> session.websocketUrl
@@ -1828,9 +2041,14 @@ private fun VoiceCallSessionContent(
                                         if (!selectedVoiceId.isNullOrBlank()) put("voice", selectedVoiceId)
                                         put("speed", selectedSpeed)
                                         if (selectedLanguage != "auto") put("language", selectedLanguage)
-                                        putJsonObject("turn_detection") {
-                                            put("type", "server_vad")
-                                            put("silence_duration_ms", VOICE_VAD_SILENCE_MS)
+                                        val pacing = selectedVadPacing
+                                        if (pacing.silenceMs != null) {
+                                            putJsonObject("turn_detection") {
+                                                put("type", "server_vad")
+                                                put("silence_duration_ms", pacing.silenceMs)
+                                            }
+                                        } else {
+                                            put("turn_detection", JsonNull)
                                         }
                                     }
                                 }.toString()
@@ -1870,6 +2088,7 @@ private fun VoiceCallSessionContent(
                                         activity = VoiceCallActivity.CALLER_SPEAKING
                                     }
                                     "input_audio_buffer.speech_stopped" -> {
+                                        vadRef.reset()
                                         hasUncommittedSpeech = false
                                         activity = VoiceCallActivity.AGENT_THINKING
                                     }
@@ -1877,8 +2096,8 @@ private fun VoiceCallSessionContent(
                                         val trText = obj["transcript"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
                                         if (trText.isNotBlank()) {
                                             userSubtitleLine = trText
-                                            val lastUser = liveTurns.lastOrNull { it.role == "user" }
-                                            if (lastUser == null || lastUser.text != trText) {
+                                            val lastTurn = liveTurns.lastOrNull()
+                                            if (lastTurn == null || lastTurn.role != "user" || lastTurn.text != trText) {
                                                 liveTurns.add(
                                                     LiveVoiceTurn(
                                                         id = "u-${System.currentTimeMillis()}-${liveTurns.size}",
@@ -1894,26 +2113,37 @@ private fun VoiceCallSessionContent(
                                     "response.created" -> {
                                         commitPendingAssistantTranscriptIfNeeded()
                                         val respId = obj["response"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+                                        cancelledResponseTracker.onResponseCreated(respId)
                                         currentResponseIdRef.value = respId
                                         receivedMp3RespIdRef.value = null
+                                        receivedAudioRespIdRef.value = null
                                         responseDoneForCurrentIdRef.value = false
                                         playedAudioBytesRef.longValue = 0L
                                         currentResponseItemIdRef.value = null
                                         activity = VoiceCallActivity.AGENT_THINKING
                                     }
                                     "response.output_item.added" -> {
+                                        val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
                                         val itemObj = obj["item"] as? JsonObject
                                         val id = itemObj?.get("id")?.jsonPrimitive?.contentOrNull
+                                            ?: obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, id)) return@launch
                                         if (!id.isNullOrBlank()) {
                                             currentResponseItemIdRef.value = id
                                         }
                                     }
                                     "response.audio_transcript.delta", "response.output_audio_transcript.delta", "response.text.delta", "response.output_text.delta" -> {
+                                        val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         activity = VoiceCallActivity.AGENT_SPEAKING
                                         val delta = obj["delta"]?.jsonPrimitive?.contentOrNull.orEmpty()
                                         transcriptLine += delta
                                     }
                                     "response.audio_transcript.done", "response.output_audio_transcript.done", "response.text.done", "response.output_text.done" -> {
+                                        val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         if (transcriptLine.isBlank()) {
                                             val finalChunk = (
                                                 obj["transcript"]?.jsonPrimitive?.contentOrNull
@@ -1926,11 +2156,14 @@ private fun VoiceCallSessionContent(
                                     }
                                     "response.audio.mp3" -> {
                                         val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         val b64 = obj["audio"]?.jsonPrimitive?.contentOrNull
                                         val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: "audio/mpeg"
                                         if (!b64.isNullOrBlank()) {
                                             val effectiveRespId = respId ?: currentResponseIdRef.value ?: "mp3"
                                             receivedMp3RespIdRef.value = effectiveRespId
+                                            receivedAudioRespIdRef.value = effectiveRespId
                                             val bytes = Base64.decode(b64, Base64.DEFAULT)
                                             val ext = if (mime.contains("wav", ignoreCase = true)) "wav" else "mp3"
                                             playSynthesizedAudio(bytes, ext, effectiveRespId)
@@ -1938,25 +2171,31 @@ private fun VoiceCallSessionContent(
                                     }
                                     "response.audio.delta", "response.output_audio.delta" -> {
                                         val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         if (respId != null && respId == receivedMp3RespIdRef.value) {
                                             return@launch
                                         }
-                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
                                         if (!itemId.isNullOrBlank()) currentResponseItemIdRef.value = itemId
                                         val b64 = obj["delta"]?.jsonPrimitive?.contentOrNull ?: obj["audio"]?.jsonPrimitive?.contentOrNull ?: return@launch
                                         val pcm = Base64.decode(b64, Base64.DEFAULT)
                                         if (pcm.any { it.toInt() != 0 }) {
+                                            receivedAudioRespIdRef.value = respId ?: currentResponseIdRef.value ?: "pcm"
                                             activity = VoiceCallActivity.AGENT_SPEAKING
                                             pcmChunkQueue.trySend(audioQueueGate.currentGeneration() to pcm)
                                         }
                                     }
                                     "response.done" -> {
                                         val respId = obj["response"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+                                            ?: obj["response_id"]?.jsonPrimitive?.contentOrNull
                                             ?: currentResponseIdRef.value
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         responseDoneForCurrentIdRef.value = true
                                         val replyText = transcriptLine.trim()
                                         commitPendingAssistantTranscriptIfNeeded()
                                         val alreadyHadAudio = receivedMp3RespIdRef.value == respId ||
+                                            receivedAudioRespIdRef.value == respId ||
                                             playedAudioBytesRef.longValue > 0L ||
                                             !pcmChunkQueue.isEmpty ||
                                             mediaPlayerRef.value != null ||
@@ -1978,23 +2217,91 @@ private fun VoiceCallSessionContent(
                                             mediaPlayerRef.value == null &&
                                             mp3PlaybackJobRef.value?.isActive != true
                                         ) {
-                                            sendPlaybackDoneIfNeeded(webSocket)
-                                            speakerRmsLevel = 0f
-                                            activity = VoiceCallActivity.QUIET
+                                            val doneGen = audioQueueGate.currentGeneration()
+                                            val targetFrames = audioTrackWrittenFramesRef.longValue
+                                            val hadPlayed = playedAudioBytesRef.longValue > 0L
+                                            if (hadPlayed && audioTrackRef.value != null) {
+                                                scope.launch(Dispatchers.IO) {
+                                                    awaitAudioTrackDrain(
+                                                        track = audioTrackRef.value,
+                                                        targetFrames = targetFrames,
+                                                        sampleRate = sampleRate,
+                                                        shouldContinue = {
+                                                            isActive &&
+                                                                audioQueueGate.shouldPlay(doneGen) &&
+                                                                phase != VoiceCallPhase.ENDING &&
+                                                                !userEndedCall &&
+                                                                audioChunkQueue.isEmpty &&
+                                                                pcmChunkQueue.isEmpty
+                                                        }
+                                                    )
+                                                    if (audioQueueGate.shouldPlay(doneGen) && audioChunkQueue.isEmpty && pcmChunkQueue.isEmpty) {
+                                                        launch(Dispatchers.Main) {
+                                                            sendPlaybackDoneIfNeeded(webSocket)
+                                                            speakerRmsLevel = 0f
+                                                            if (activity == VoiceCallActivity.AGENT_SPEAKING) {
+                                                                activity = VoiceCallActivity.QUIET
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                sendPlaybackDoneIfNeeded(webSocket)
+                                                speakerRmsLevel = 0f
+                                                activity = VoiceCallActivity.QUIET
+                                            }
                                         }
                                     }
                                     "response.cancelled" -> {
+                                        val respId = obj["response"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+                                            ?: obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        cancelledResponseTracker.markCancelled(respId, itemId)
                                         commitPendingAssistantTranscriptIfNeeded()
                                         speakerRmsLevel = 0f
-                                        if (mediaPlayerRef.value == null && mp3PlaybackJobRef.value?.isActive != true && pcmChunkQueue.isEmpty) {
+                                        if (activity != VoiceCallActivity.CALLER_SPEAKING &&
+                                            mediaPlayerRef.value == null &&
+                                            mp3PlaybackJobRef.value?.isActive != true &&
+                                            pcmChunkQueue.isEmpty
+                                        ) {
                                             activity = VoiceCallActivity.QUIET
                                         }
                                     }
+                                    "voice.main_thread_update" -> {
+                                        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                        val sum = obj["summary"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                        val msgText = if (kind == "approval-needed") {
+                                            if (isZh) "后台任务需要审批：${sum.ifBlank { "请查看聊天窗口" }}"
+                                            else "Background task needs approval: ${sum.ifBlank { "check chat" }}"
+                                        } else {
+                                            if (isZh) "后台任务已完成${if (sum.isNotBlank()) "：$sum" else ""}"
+                                            else "Background task completed${if (sum.isNotBlank()) ": $sum" else ""}"
+                                        }
+                                        android.widget.Toast.makeText(context, msgText, android.widget.Toast.LENGTH_SHORT).show()
+                                    }
                                     "error" -> {
                                         activity = VoiceCallActivity.QUIET
-                                        errorLine = obj["error"]?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull
+                                        val errCode = obj["error"]?.jsonObject?.get("code")?.jsonPrimitive?.contentOrNull
+                                            ?: obj["code"]?.jsonPrimitive?.contentOrNull
+                                            ?: ""
+                                        val rawMsg = obj["error"]?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull
                                             ?: obj["message"]?.jsonPrimitive?.contentOrNull
-                                            ?: if (isZh) "语音服务异常，请重试" else "Voice service error"
+                                            ?: ""
+                                        errorLine = when (errCode) {
+                                            "voice_llm_failed" -> if (isZh) {
+                                                "语音模型调用失败：${rawMsg.ifBlank { "请检查模型配置" }}"
+                                            } else {
+                                                "Voice model failed: ${rawMsg.ifBlank { "check model config" }}"
+                                            }
+                                            "voice_empty_reply" -> if (isZh) {
+                                                "语音模型返回空内容：${rawMsg.ifBlank { "可降低推理强度或切换更快的通话模型" }}"
+                                            } else {
+                                                "Voice model returned an empty reply: ${rawMsg.ifBlank { "try lowering effort or selecting a faster model" }}"
+                                            }
+                                            else -> rawMsg.ifBlank {
+                                                if (isZh) "语音服务异常，请重试" else "Voice service error"
+                                            }
+                                        }
                                     }
                                     "voice.transferred" -> {
                                         val toId = obj["toAgentId"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -2059,6 +2366,7 @@ private fun VoiceCallSessionContent(
         onDispose {
             wsJob.cancel()
             audioQueueGate.advanceGeneration()
+            cancelledResponseTracker.reset()
             while (audioChunkQueue.tryReceive().isSuccess) {}
             while (pcmChunkQueue.tryReceive().isSuccess) {}
             audioQueueConsumerJob.cancel()
@@ -2086,6 +2394,10 @@ private fun VoiceCallSessionContent(
                 audioMgr?.mode = AudioManager.MODE_NORMAL
             }
         }
+    }
+
+    LaunchedEffect(selectedVadPacing) {
+        vadRef.updatePacing(selectedVadPacing)
     }
 
     // Mic capture coroutine with native AEC + AGC + NS + Client Silence VAD + 3s zero-byte stall watchdog
@@ -2239,6 +2551,7 @@ private fun VoiceCallSessionContent(
             selectedVoiceId = selectedVoiceId,
             selectedSpeed = selectedSpeed,
             selectedLanguage = selectedLanguage,
+            selectedVadPacing = selectedVadPacing,
             preferenceFeedback = preferenceFeedback,
             onSelectVoice = { vid ->
                 haptics.tick()
@@ -2254,6 +2567,10 @@ private fun VoiceCallSessionContent(
                 haptics.tick()
                 selectedLanguage = langCode
                 persistVoicePref(selectedVoiceId, selectedSpeed, langCode)
+            },
+            onSelectVadPacing = { pacing ->
+                haptics.tick()
+                applyVadPacing(pacing)
             },
             onToggleMute = {
                 haptics.switchToggle()
@@ -2560,6 +2877,7 @@ private fun VoiceSettingsPanel(
     selectedVoiceId: String?,
     selectedSpeed: Float,
     selectedLanguage: String,
+    selectedVadPacing: VoiceVadPacing,
     audioRoute: VoiceAudioRoute,
     bluetoothAvailable: Boolean,
     preferenceFeedback: String?,
@@ -2567,6 +2885,7 @@ private fun VoiceSettingsPanel(
     onSelectVoice: (String?) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onSelectLanguage: (String) -> Unit,
+    onSelectVadPacing: (VoiceVadPacing) -> Unit,
     onCycleAudioRoute: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2695,6 +3014,26 @@ private fun VoiceSettingsPanel(
                     selected = isSelected,
                     accentColor = accentColor,
                     onClick = { onSelectSpeed(preset) }
+                )
+            }
+        }
+
+        Text(
+            text = tr("断句节奏", "Turn pacing"),
+            color = colors.textSecondary,
+            fontSize = 11.5.sp
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            VoiceVadPacing.values().forEach { pacing ->
+                VoicePillChip(
+                    label = if (isZh) pacing.zhLabel else pacing.enLabel,
+                    selected = selectedVadPacing == pacing,
+                    accentColor = accentColor,
+                    onClick = { onSelectVadPacing(pacing) }
                 )
             }
         }
@@ -2955,10 +3294,12 @@ private fun VoiceCallExpandedPage(
     selectedVoiceId: String?,
     selectedSpeed: Float,
     selectedLanguage: String,
+    selectedVadPacing: VoiceVadPacing,
     preferenceFeedback: String?,
     onSelectVoice: (String?) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onSelectLanguage: (String) -> Unit,
+    onSelectVadPacing: (VoiceVadPacing) -> Unit,
     onToggleMute: () -> Unit,
     onCycleAudioRoute: () -> Unit,
     onCollapse: () -> Unit,
@@ -3277,6 +3618,7 @@ private fun VoiceCallExpandedPage(
                         selectedVoiceId = selectedVoiceId,
                         selectedSpeed = selectedSpeed,
                         selectedLanguage = selectedLanguage,
+                        selectedVadPacing = selectedVadPacing,
                         audioRoute = audioRoute,
                         bluetoothAvailable = bluetoothAvailable,
                         preferenceFeedback = preferenceFeedback,
@@ -3284,6 +3626,7 @@ private fun VoiceCallExpandedPage(
                         onSelectVoice = onSelectVoice,
                         onSelectSpeed = onSelectSpeed,
                         onSelectLanguage = onSelectLanguage,
+                        onSelectVadPacing = onSelectVadPacing,
                         onCycleAudioRoute = onCycleAudioRoute,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3430,7 +3773,9 @@ private fun VoiceCallExpandedPage(
 
             // Optional floating "Done" pill while voice turn is buffering and keyboard bar is closed
             AnimatedVisibility(
-                visible = hasUncommittedSpeech && !showKeyboardInput && phase == VoiceCallPhase.LIVE,
+                visible = phase == VoiceCallPhase.LIVE &&
+                    !showKeyboardInput &&
+                    ((selectedVadPacing == VoiceVadPacing.MANUAL && !isMuted) || hasUncommittedSpeech),
                 modifier = Modifier.align(Alignment.CenterHorizontally)
             ) {
                 Surface(
@@ -3758,18 +4103,130 @@ private fun playVoiceCallChime(isConnect: Boolean) {
 }
 
 /**
- * Decodes synthesized MP3/WAV via MediaExtractor + MediaCodec and plays through AudioTrack while
- * computing real PCM RMS directly from each decoded frame (returning false if codec decode isn't possible).
+ * Resamples signed 16-bit LE PCM from arbitrary sampleRate/channels into 24kHz mono PCM16LE
+ * so decoded sentence chunks can be written directly to the persistent call AudioTrack with
+ * zero per-sentence track teardown or tail clipping.
+ */
+internal fun resamplePcm16ToMono24k(
+    input: ByteArray,
+    inputLength: Int,
+    inputSampleRate: Int,
+    inputChannels: Int
+): ByteArray {
+    val safeLen = inputLength.coerceIn(0, input.size)
+    val safeCh = inputChannels.coerceAtLeast(1)
+    val safeRate = inputSampleRate.coerceAtLeast(8_000)
+    val frameBytes = safeCh * 2
+    val alignedLen = safeLen - (safeLen % frameBytes)
+    if (alignedLen <= 0) return ByteArray(0)
+
+    if (safeRate == VOICE_SAMPLE_RATE_HZ && safeCh == 1) {
+        return if (alignedLen == input.size) input else input.copyOf(alignedLen)
+    }
+
+    val inFrames = alignedLen / frameBytes
+    val mono = FloatArray(inFrames)
+    for (f in 0 until inFrames) {
+        var sum = 0f
+        val base = f * frameBytes
+        for (c in 0 until safeCh) {
+            val off = base + c * 2
+            val lo = input[off].toInt() and 0xff
+            val hi = input[off + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort()
+            sum += sample.toFloat()
+        }
+        mono[f] = sum / safeCh.toFloat()
+    }
+
+    if (safeRate == VOICE_SAMPLE_RATE_HZ) {
+        val out = ByteArray(inFrames * 2)
+        for (i in 0 until inFrames) {
+            val v = mono[i].roundToInt().coerceIn(-32768, 32767)
+            out[i * 2] = (v and 0xff).toByte()
+            out[i * 2 + 1] = ((v ushr 8) and 0xff).toByte()
+        }
+        return out
+    }
+
+    val outFrames = ((inFrames.toLong() * VOICE_SAMPLE_RATE_HZ.toLong()) + (safeRate / 2L)) / safeRate.toLong()
+    val safeOutFrames = outFrames.coerceAtLeast(1L).toInt()
+    val ratio = safeRate.toDouble() / VOICE_SAMPLE_RATE_HZ.toDouble()
+    val out = ByteArray(safeOutFrames * 2)
+    for (i in 0 until safeOutFrames) {
+        val srcPos = i * ratio
+        val idx0 = srcPos.toInt().coerceIn(0, inFrames - 1)
+        val idx1 = (idx0 + 1).coerceAtMost(inFrames - 1)
+        val frac = (srcPos - idx0).toFloat()
+        val interpolated = mono[idx0] * (1f - frac) + mono[idx1] * frac
+        val v = interpolated.roundToInt().coerceIn(-32768, 32767)
+        out[i * 2] = (v and 0xff).toByte()
+        out[i * 2 + 1] = ((v ushr 8) and 0xff).toByte()
+    }
+    return out
+}
+
+internal fun calculateAudioTrackDrainWaitMs(
+    writtenFrames: Long,
+    playbackHeadFrames: Long,
+    sampleRate: Int
+): Long {
+    val safeRate = sampleRate.coerceAtLeast(8_000).toLong()
+    val remaining = (writtenFrames - playbackHeadFrames).coerceAtLeast(0L)
+    if (remaining == 0L) return 0L
+    return ((remaining * 1000L + safeRate - 1L) / safeRate).coerceIn(0L, 1_500L)
+}
+
+private fun awaitAudioTrackDrain(
+    track: AudioTrack?,
+    targetFrames: Long,
+    sampleRate: Int,
+    shouldContinue: () -> Boolean
+) {
+    if (track == null || targetFrames <= 0L) return
+    val deadlineMs = System.currentTimeMillis() + 1_500L
+    var lastHead = -1L
+    var lastProgressMs = System.currentTimeMillis()
+    while (shouldContinue() && System.currentTimeMillis() < deadlineMs) {
+        val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(targetFrames)
+        if (head >= targetFrames) break
+        val waitMs = calculateAudioTrackDrainWaitMs(targetFrames, head, sampleRate)
+        if (waitMs <= 0L) break
+        val now = System.currentTimeMillis()
+        if (head != lastHead) {
+            lastHead = head
+            lastProgressMs = now
+        } else if (now - lastProgressMs > 250L) {
+            break
+        }
+        try {
+            Thread.sleep(20L)
+        } catch (_: InterruptedException) {
+            break
+        }
+    }
+}
+
+/**
+ * Decodes synthesized MP3/WAV via MediaExtractor + MediaCodec and plays directly through the
+ * persistent call AudioTrack (resampled to 24kHz mono PCM16) so consecutive sentences never
+ * chop trailing audio via per-chunk pause()/flush(). Falls back to a drained local track only
+ * if no shared track is available, returning false if codec decode isn't possible.
  */
 private fun playFileAsPcmWithRealRms(
     file: File,
+    sharedTrack: AudioTrack? = null,
+    onSharedTrackFramesWritten: (Long) -> Unit = {},
     shouldContinue: () -> Boolean,
     onPlaybackStarted: () -> Unit,
     onPcmPlayed: (eq24kBytes: Long, rms: Float) -> Unit
 ): Boolean {
     val extractor = MediaExtractor()
     var codec: MediaCodec? = null
-    var track: AudioTrack? = null
+    var localTrack: AudioTrack? = null
+    var localWrittenFrames = 0L
+    var localSampleRate = VOICE_SAMPLE_RATE_HZ
+    var playbackStartedNotified = false
     return try {
         extractor.setDataSource(file.absolutePath)
         var audioTrackIdx = -1
@@ -3787,16 +4244,17 @@ private fun playFileAsPcmWithRealRms(
         val mime = format.getString(MediaFormat.KEY_MIME) ?: return false
         extractor.selectTrack(audioTrackIdx)
 
-        var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 24_000
+        var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else VOICE_SAMPLE_RATE_HZ
         var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
 
         codec = MediaCodec.createDecoderByType(mime)
         codec.configure(format, null, null, 0)
         codec.start()
 
-        fun ensureTrack(sr: Int, ch: Int): AudioTrack {
-            val existing = track
+        fun ensureLocalTrack(sr: Int, ch: Int): AudioTrack {
+            val existing = localTrack
             if (existing != null) return existing
+            localSampleRate = sr.coerceAtLeast(8_000)
             val mask = if (ch >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
             val minBuf = AudioTrack.getMinBufferSize(sr, mask, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(sr)
             val created = AudioTrack.Builder()
@@ -3813,12 +4271,15 @@ private fun playFileAsPcmWithRealRms(
                         .setChannelMask(mask)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(minBuf, 4096))
+                .setBufferSizeInBytes(maxOf(minBuf * 2, 4096))
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             created.play()
-            track = created
-            onPlaybackStarted()
+            localTrack = created
+            if (!playbackStartedNotified) {
+                playbackStartedNotified = true
+                onPlaybackStarted()
+            }
             return created
         }
 
@@ -3860,14 +4321,35 @@ private fun playFileAsPcmWithRealRms(
                         outBuf.limit(info.offset + info.size)
                         val pcm = ByteArray(info.size)
                         outBuf.get(pcm)
-                        val activeTrack = ensureTrack(sampleRate, channels)
-                        val written = activeTrack.write(pcm, 0, pcm.size)
-                        if (written > 0) {
-                            totalWritten += written.toLong()
-                            val rms = computePcm16Rms(pcm, written)
-                            val eq24kBytes = (written.toLong() * VOICE_SAMPLE_RATE_HZ) /
-                                (sampleRate.coerceAtLeast(8000).toLong() * channels.coerceAtLeast(1))
-                            onPcmPlayed(eq24kBytes, rms)
+                        if (sharedTrack != null) {
+                            val resampled = resamplePcm16ToMono24k(pcm, pcm.size, sampleRate, channels)
+                            if (resampled.isNotEmpty()) {
+                                if (sharedTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                    runCatching { sharedTrack.play() }
+                                }
+                                if (!playbackStartedNotified) {
+                                    playbackStartedNotified = true
+                                    onPlaybackStarted()
+                                }
+                                val written = sharedTrack.write(resampled, 0, resampled.size)
+                                if (written > 0) {
+                                    totalWritten += written.toLong()
+                                    onSharedTrackFramesWritten((written / 2).toLong())
+                                    val rms = computePcm16Rms(resampled, written)
+                                    onPcmPlayed(written.toLong(), rms)
+                                }
+                            }
+                        } else {
+                            val activeTrack = ensureLocalTrack(sampleRate, channels)
+                            val written = activeTrack.write(pcm, 0, pcm.size)
+                            if (written > 0) {
+                                totalWritten += written.toLong()
+                                localWrittenFrames += (written / (channels.coerceAtLeast(1) * 2)).toLong()
+                                val rms = computePcm16Rms(pcm, written)
+                                val eq24kBytes = (written.toLong() * VOICE_SAMPLE_RATE_HZ) /
+                                    (sampleRate.coerceAtLeast(8000).toLong() * channels.coerceAtLeast(1))
+                                onPcmPlayed(eq24kBytes, rms)
+                            }
                         }
                     }
                     codec.releaseOutputBuffer(outIdx, false)
@@ -3881,11 +4363,17 @@ private fun playFileAsPcmWithRealRms(
     } catch (_: Throwable) {
         false
     } finally {
-        runCatching {
-            track?.pause()
-            track?.flush()
-            track?.stop()
-            track?.release()
+        localTrack?.let { lt ->
+            runCatching {
+                if (shouldContinue()) {
+                    awaitAudioTrackDrain(lt, localWrittenFrames, localSampleRate, shouldContinue)
+                } else {
+                    lt.pause()
+                    lt.flush()
+                }
+                lt.stop()
+                lt.release()
+            }
         }
         runCatching {
             codec?.stop()

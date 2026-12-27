@@ -63,10 +63,21 @@ class SettingsFuzzySearchTest {
         assertFalse(memberAll.contains("connectors"))
         assertFalse(memberAll.contains("coding-workbench"))
         assertFalse(memberAll.contains("migrate"))
+        assertFalse(memberAll.contains("diagnostics"))
         assertTrue(memberAll.contains("vault"))
         assertTrue(memberAll.contains("appearance"))
 
+        assertTrue(SearchScoring.rankSettings(query = "miyao", isMember = true, isZh = true).any { it.id == "vault" })
+        assertTrue(SearchScoring.rankSettings(query = "bianji", isMember = false, isZh = true).any { it.id == "vault" })
+        assertTrue(SearchScoring.rankSettings(query = "bianji", isMember = true, isZh = true).any { it.id == "vault" })
+
         // Noise rejection
         assertTrue(SearchScoring.rankSettings(query = "zzz-no-hit-xyz", isMember = false, isZh = true).isEmpty())
+
+        // Widget style settings searchable in Chinese and English
+        val widgetZh = SearchScoring.rankSettings(query = "小卡片", isMember = true, isZh = true)
+        assertTrue(widgetZh.any { it.id == "appearance.widgetStyle" })
+        val widgetEn = SearchScoring.rankSettings(query = "widget", isMember = true, isZh = false)
+        assertTrue(widgetEn.any { it.id == "appearance.widgetStyle" })
     }
 }

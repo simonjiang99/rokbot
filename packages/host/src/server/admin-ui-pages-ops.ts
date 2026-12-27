@@ -1438,7 +1438,8 @@ export const ADMIN_UI_PAGES_OPS_JS = `
   function renderDevicesPage() {
     opsEnsureState();
     var hostOrigin = (state.sessionMeta && state.sessionMeta.publicUrl) || window.location.origin;
-    var deepLink = 'rokbot-local://connect?url=' + encodeURIComponent(hostOrigin);
+    var deepLink = 'rokbot-local://connect?url=' + encodeURIComponent(hostOrigin) +
+      (state.tailcatLink ? '&tailcat=' + encodeURIComponent(state.tailcatLink) : '');
     var userById = {};
     (state.users || []).forEach(function (u) { userById[u.id] = u; });
 
@@ -2201,7 +2202,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         t('确认向「', 'Send update notification to platform "') + esc(platform) + t('」所有在线客户端广播升级提示？', '"?'),
         async function () {
           try {
-            var r = await api('/updates/notify', { method: 'POST', body: JSON.stringify({ platform: platform, force: true }) });
+            var r = await api('/updates/notify', { method: 'POST', body: JSON.stringify({ platform: platform, force: true, locale: normalizeLang(state.lang) }) });
             toast(t('更新通知已广播', 'Update notification broadcasted') + (typeof r.notifiedCount === 'number' ? (' (' + r.notifiedCount + ')') : ''), 'success');
             await loadUpdates();
             renderPartial();
@@ -2928,6 +2929,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<div class="row">' + switchHtml('tsNotifEnabled', tsNotif.isEnabled !== false) + '<span style="font-size:13px">' + t('默认开启桌面/主机通知', 'Enable notifications by default') + '</span></div>' +
         '<div class="row">' + switchHtml('tsSuggEnabled', tsSugg.enabled !== false) + '<span style="font-size:13px">' + t('默认开启输入建议与补全', 'Enable input suggestions & completion') + '</span></div>' +
         '<div class="row">' + switchHtml('tsHighRiskApproval', ts.highRiskCommandApprovalEnabled !== false) + '<span style="font-size:13px">' + t('高危命令二次审批（仅管理员可关闭）', 'High-risk command approval (admin-only override)') + '</span></div>' +
+        '<div class="row">' + switchHtml('tsDualBrainFrontdesk', ts.dualBrainFrontdesk !== false) + '<span style="font-size:13px">' + t('双脑前台统筹模式（主线程快速统筹，重任务走后台子线程）', 'Dual-brain frontdesk orchestration (fast main thread, background workers for heavy tasks)') + '</span></div>' +
         '</div>' +
         '</div>' +
         '</div>' +
@@ -3184,6 +3186,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         timeZone: tzVal,
         localToolPermission: document.getElementById('tsLocalToolPerm').value,
         highRiskCommandApprovalEnabled: Boolean(document.getElementById('tsHighRiskApproval').checked),
+        dualBrainFrontdesk: Boolean(document.getElementById('tsDualBrainFrontdesk').checked),
         notifications: {
           isEnabled: Boolean(document.getElementById('tsNotifEnabled').checked),
           frequency: document.getElementById('tsNotifFreq').value

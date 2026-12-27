@@ -5,6 +5,10 @@ import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -20,6 +24,9 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.contextmenu.provider.LocalTextContextMenuToolbarProvider
+import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuDataProvider
+import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuProvider
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
@@ -46,7 +53,11 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -234,6 +245,19 @@ internal object AudioBubbleCoordinator {
         return false
     }
 
+    fun claimAutoPlayIfIdle(memoKey: String): Boolean {
+        return synchronized(lock) {
+            if (!_autoAdvanceEnabled.value || activeKey != null || pendingAutoStartKey != null) {
+                false
+            } else {
+                activeKey = memoKey
+                _activeMemoKey.value = memoKey
+                _lastInteractedMemoKey.value = memoKey
+                true
+            }
+        }
+    }
+
     fun setAutoAdvanceEnabled(enabled: Boolean) {
         synchronized(lock) {
             _autoAdvanceEnabled.value = enabled
@@ -393,6 +417,7 @@ fun VoiceMemoPellet(
     repository: ChatRepository,
     modifier: Modifier = Modifier,
     entryId: String? = null,
+    isUser: Boolean = false,
     transcript: String? = ref.transcript,
     initialDurationMs: Long? = ref.resolvedDurationMs,
     peaks: List<Float>? = ref.peaks,
@@ -404,6 +429,7 @@ fun VoiceMemoPellet(
         repository = repository,
         modifier = modifier,
         entryId = entryId,
+        isUser = isUser,
         transcript = transcript,
         initialDurationMs = initialDurationMs,
         peaks = peaks,
@@ -418,6 +444,7 @@ fun AudioWaveformBubble(
     repository: ChatRepository,
     modifier: Modifier = Modifier,
     entryId: String? = null,
+    isUser: Boolean = false,
     transcript: String? = ref.transcript,
     initialDurationMs: Long? = ref.resolvedDurationMs,
     peaks: List<Float>? = ref.peaks,
@@ -431,8 +458,17 @@ fun AudioWaveformBubble(
     val haptics = rememberRokBotHaptics()
     val scope = rememberCoroutineScope()
 
-    val seedSource = remember(ref.resolvedPath, ref.resolvedName, transcript) {
-        ref.resolvedPath?.takeIf { it.isNotBlank() } ?: transcript?.take(64) ?: ref.resolvedName
+    val hasAudioSource = !ref.resolvedPath.isNullOrBlank()
+    val isSynthesizing = !hasAudioSource && ref.resolvedAudioStatus == "synthesizing"
+    val isSynthesisFailed = !hasAudioSource && ref.resolvedAudioStatus == "failed"
+    val stableBubbleKey = remember(entryId, ref.resolvedName, transcript) {
+        entryId?.takeIf { it.isNotBlank() } ?: transcript?.take(64) ?: ref.resolvedName
+    }
+    val seedSource = remember(entryId, ref.resolvedPath, ref.resolvedName, transcript) {
+        entryId?.takeIf { it.isNotBlank() }
+            ?: ref.resolvedPath?.takeIf { it.isNotBlank() }
+            ?: transcript?.take(64)
+            ?: ref.resolvedName
     }
     val waveformBars = remember(seedSource, peaks) {
         val provided = peaks?.takeIf { it.isNotEmpty() }?.map { it.coerceIn(0.18f, 1.0f) }
@@ -446,6 +482,11 @@ fun AudioWaveformBubble(
     var streamSpec by remember(ref.resolvedPath, transcript) { mutableStateOf<Pair<Uri, Map<String, String>>?>(null) }
     var loading by remember(ref.resolvedPath, transcript) { mutableStateOf(false) }
     var loadError by remember(ref.resolvedPath, transcript) { mutableStateOf<String?>(null) }
+    var waitingForSynthesis by remember(stableBubbleKey) { mutableStateOf(false) }
+    var sawSynthesizing by remember(stableBubbleKey) { mutableStateOf(isSynthesizing) }
+    var suppressedAutoPlay by remember(stableBubbleKey) { mutableStateOf(false) }
+    var pendingSeekBeforeReady by remember(stableBubbleKey) { mutableStateOf<Float?>(null) }
+    var autoExpandedForFailure by remember(stableBubbleKey) { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember(ref.resolvedPath, estimatedFallbackMs) {
@@ -459,12 +500,16 @@ fun AudioWaveformBubble(
     var transcriptReloadNonce by remember { mutableIntStateOf(0) }
     var transcriptCopied by remember { mutableStateOf(false) }
     var endDispatchedForPlay by remember { mutableStateOf(false) }
-    val karaokeSegments = remember(transcript) {
-        val raw = transcript?.trim().orEmpty()
-        if (raw.isEmpty()) emptyList() else segmentTranscriptForKaraoke(raw)
-    }
     val memoKey = remember(agentId, entryId, ref, transcript, estimatedFallbackMs) {
         buildVoiceMemoKey(agentId, ref, transcript, estimatedFallbackMs, entryId = entryId)
+    }
+    val pendingSeekFractionRef = remember(memoKey) { object { var value: Float? = null } }
+    var lastTappedSpanIdx by remember(memoKey) { mutableIntStateOf(-1) }
+    LaunchedEffect(lastTappedSpanIdx) {
+        if (lastTappedSpanIdx >= 0) {
+            delay(320L)
+            lastTappedSpanIdx = -1
+        }
     }
     val transcriptCacheKey = remember(agentId, ref) {
         "$agentId:${ref.resolvedPath ?: ref.resolvedName}"
@@ -509,18 +554,60 @@ fun AudioWaveformBubble(
         }
         transcriptState = nextState
     }
+    LaunchedEffect(transcriptState) {
+        val ready = transcriptState as? VoiceMemoTranscriptState.Ready
+        if (ready != null && durationMs <= 0L) {
+            durationMs = estimateSpokenDurationMs(ready.text)
+        }
+    }
     val autoAdvanceEnabled by AudioBubbleCoordinator.autoAdvanceEnabled.collectAsState()
     val activeMemoKey by AudioBubbleCoordinator.activeMemoKey.collectAsState()
     val lastInteractedMemoKey by AudioBubbleCoordinator.lastInteractedMemoKey.collectAsState()
     val latestPlayerInstance by rememberUpdatedState(playerInstance)
     val latestLoading by rememberUpdatedState(loading)
+    val latestIsSynthesizing by rememberUpdatedState(isSynthesizing)
+    val latestIsSynthesisFailed by rememberUpdatedState(isSynthesisFailed)
+    val latestWaitingForSynthesis by rememberUpdatedState(waitingForSynthesis)
+    val latestRef by rememberUpdatedState(ref)
+
+    fun retrySynthesisAndPlay() {
+        val targetEntryId = entryId?.takeIf { it.isNotBlank() } ?: return
+        loadError = null
+        suppressedAutoPlay = false
+        waitingForSynthesis = true
+        AudioBubbleCoordinator.activate(memoKey)
+        scope.launch {
+            runCatching { repository.api.retryVoiceMemo(agentId, targetEntryId) }
+                .onFailure { err ->
+                    waitingForSynthesis = false
+                    AudioBubbleCoordinator.pauseActive(memoKey)
+                    loadError = err.message?.takeIf { it.isNotBlank() }
+                        ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
+                }
+        }
+    }
 
     suspend fun loadOrSynthesizeAudio() {
+        if (latestIsSynthesizing) {
+            loadError = null
+            waitingForSynthesis = true
+            AudioBubbleCoordinator.activate(memoKey)
+            return
+        }
+        if (latestIsSynthesisFailed) {
+            if (!entryId.isNullOrBlank()) {
+                retrySynthesisAndPlay()
+            } else {
+                loadError = latestRef.resolvedAudioError
+                    ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
+            }
+            return
+        }
         loading = true
         loadError = null
         try {
-            val resolved = if (!ref.resolvedPath.isNullOrBlank()) {
-                resolvePlaybackSpec(context, ref, agentId, repository)
+            val resolved = if (!latestRef.resolvedPath.isNullOrBlank()) {
+                resolvePlaybackSpec(context, latestRef, agentId, repository)
             } else {
                 val txt = transcript?.trim().orEmpty()
                 if (txt.isEmpty()) null
@@ -558,6 +645,20 @@ fun AudioWaveformBubble(
     fun startOrResumePlayback() {
         endDispatchedForPlay = false
         AudioBubbleCoordinator.activate(memoKey)
+        if (latestIsSynthesizing) {
+            loadError = null
+            waitingForSynthesis = true
+            return
+        }
+        if (latestIsSynthesisFailed) {
+            if (!entryId.isNullOrBlank()) {
+                retrySynthesisAndPlay()
+            } else {
+                loadError = latestRef.resolvedAudioError
+                    ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
+            }
+            return
+        }
         val p = latestPlayerInstance
         if (p != null) {
             if (p.playbackState == Player.STATE_IDLE) {
@@ -574,11 +675,56 @@ fun AudioWaveformBubble(
         }
     }
 
+    fun seekToFractionAndPlay(targetFraction: Float) {
+        val clamped = targetFraction.coerceIn(0f, 1f)
+        val effectiveDur = (latestPlayerInstance?.duration?.takeIf { it > 0L } ?: durationMs).coerceAtLeast(0L)
+        if (effectiveDur > 0L) {
+            positionMs = (clamped * effectiveDur).toLong().coerceIn(0L, effectiveDur)
+        }
+        if (latestIsSynthesizing) {
+            pendingSeekBeforeReady = clamped
+            suppressedAutoPlay = false
+            waitingForSynthesis = true
+            AudioBubbleCoordinator.activate(memoKey)
+            return
+        }
+        if (latestIsSynthesisFailed) {
+            if (!entryId.isNullOrBlank()) {
+                pendingSeekBeforeReady = clamped
+                retrySynthesisAndPlay()
+            }
+            return
+        }
+        val p = latestPlayerInstance
+        if (p != null) {
+            endDispatchedForPlay = false
+            AudioBubbleCoordinator.activate(memoKey)
+            if (p.playbackState == Player.STATE_IDLE) {
+                p.prepare()
+            }
+            if (p.duration > 0L) {
+                val targetMs = (clamped * p.duration).toLong().coerceIn(0L, p.duration)
+                pendingSeekFractionRef.value = null
+                p.seekTo(targetMs)
+                positionMs = targetMs
+            } else {
+                pendingSeekFractionRef.value = clamped
+            }
+            p.playWhenReady = true
+            p.play()
+        } else {
+            pendingSeekFractionRef.value = clamped
+            startOrResumePlayback()
+        }
+    }
+    val latestSeekToFraction by rememberUpdatedState(::seekToFractionAndPlay)
+
     DisposableEffect(memoKey) {
         AudioBubbleCoordinator.register(
             memoKey = memoKey,
             onStart = { startOrResumePlayback() },
             onPause = {
+                waitingForSynthesis = false
                 latestPlayerInstance?.let { p ->
                     if (p.isPlaying) p.pause()
                 }
@@ -586,6 +732,69 @@ fun AudioWaveformBubble(
         )
         onDispose {
             AudioBubbleCoordinator.unregister(memoKey)
+        }
+    }
+
+    LaunchedEffect(hasAudioSource, ref.resolvedPath, isSynthesizing, isSynthesisFailed, waitingForSynthesis) {
+        if (isSynthesizing) {
+            sawSynthesizing = true
+            return@LaunchedEffect
+        }
+        if (isSynthesisFailed) {
+            sawSynthesizing = false
+            suppressedAutoPlay = false
+            return@LaunchedEffect
+        }
+        if (!hasAudioSource) return@LaunchedEffect
+
+        val wasSynthesizing = sawSynthesizing
+        sawSynthesizing = false
+        val wasSuppressed = suppressedAutoPlay
+        suppressedAutoPlay = false
+
+        val claimedAutoPlay = !waitingForSynthesis &&
+            !isUser &&
+            wasSynthesizing &&
+            !wasSuppressed &&
+            AudioBubbleCoordinator.claimAutoPlayIfIdle(memoKey)
+
+        if (waitingForSynthesis || claimedAutoPlay) {
+            val queuedSeek = pendingSeekBeforeReady
+            if (queuedSeek != null) {
+                pendingSeekFractionRef.value = queuedSeek
+                pendingSeekBeforeReady = null
+            }
+            loading = true
+            val wasWaiting = waitingForSynthesis
+            waitingForSynthesis = false
+            if (wasWaiting) {
+                AudioBubbleCoordinator.activate(memoKey)
+            }
+            loadOrSynthesizeAudio()
+            if (streamSpec == null) {
+                AudioBubbleCoordinator.pauseActive(memoKey)
+            }
+        }
+    }
+
+    LaunchedEffect(isSynthesisFailed, isSynthesizing, ref.resolvedAudioError) {
+        if (isSynthesisFailed) {
+            waitingForSynthesis = false
+            loadError = ref.resolvedAudioError
+                ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
+        } else if (isSynthesizing) {
+            loadError = null
+        }
+    }
+
+    LaunchedEffect(isSynthesisFailed, transcript, transcriptState) {
+        val hasText = !transcript.isNullOrBlank() ||
+            (transcriptState as? VoiceMemoTranscriptState.Ready)?.text?.isNotBlank() == true
+        if (isSynthesisFailed && hasText && !autoExpandedForFailure) {
+            autoExpandedForFailure = true
+            inlineTranscriptOpen = true
+        } else if (!isSynthesisFailed) {
+            autoExpandedForFailure = false
         }
     }
 
@@ -609,8 +818,19 @@ fun AudioWaveformBubble(
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (player.duration > 0) durationMs = player.duration
+                    if (playbackState == Player.STATE_READY && player.duration > 0L) {
+                        val pending = pendingSeekFractionRef.value
+                        if (pending != null) {
+                            val targetMs = (pending * player.duration).toLong().coerceIn(0L, player.duration)
+                            pendingSeekFractionRef.value = null
+                            player.seekTo(targetMs)
+                            positionMs = targetMs
+                        }
+                    }
                     if (playbackState == Player.STATE_ENDED) {
                         isPlaying = false
+                        pendingSeekFractionRef.value = null
                         player.seekTo(0)
                         player.pause()
                         positionMs = 0L
@@ -619,11 +839,11 @@ fun AudioWaveformBubble(
                             AudioBubbleCoordinator.onPlaybackEnded(memoKey)
                         }
                     }
-                    if (player.duration > 0) durationMs = player.duration
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
                     isPlaying = false
+                    pendingSeekFractionRef.value = null
                     loadError = error.message ?: "Playback error"
                 }
             }
@@ -655,7 +875,13 @@ fun AudioWaveformBubble(
         val player = playerInstance ?: return@LaunchedEffect
         while (true) {
             if (player.duration > 0) durationMs = player.duration
-            if (!isScrubbing) {
+            val pending = pendingSeekFractionRef.value
+            if (pending != null && player.duration > 0L && player.playbackState == Player.STATE_READY) {
+                val targetMs = (pending * player.duration).toLong().coerceIn(0L, player.duration)
+                pendingSeekFractionRef.value = null
+                player.seekTo(targetMs)
+                positionMs = targetMs
+            } else if (!isScrubbing && pending == null) {
                 positionMs = player.currentPosition.coerceAtLeast(0L)
             }
             VoiceMemoPlaybackRegistry.updateState(memoKey, player.isPlaying, positionMs, durationMs)
@@ -703,6 +929,17 @@ fun AudioWaveformBubble(
                             if (p != null && p.isPlaying) {
                                 p.pause()
                                 AudioBubbleCoordinator.pauseActive(memoKey)
+                            } else if (waitingForSynthesis) {
+                                suppressedAutoPlay = true
+                                waitingForSynthesis = false
+                                AudioBubbleCoordinator.pauseActive(memoKey)
+                            } else if (isSynthesizing) {
+                                loadError = null
+                                suppressedAutoPlay = false
+                                waitingForSynthesis = true
+                                AudioBubbleCoordinator.activate(memoKey)
+                            } else if (isSynthesisFailed && !entryId.isNullOrBlank()) {
+                                retrySynthesisAndPlay()
                             } else {
                                 startOrResumePlayback()
                             }
@@ -710,7 +947,7 @@ fun AudioWaveformBubble(
                     contentAlignment = Alignment.Center
                 ) {
                     when {
-                        loading -> CircularProgressIndicator(
+                        loading || waitingForSynthesis -> CircularProgressIndicator(
                             color = colors.textPrimary,
                             strokeWidth = 2.dp,
                             modifier = Modifier.size(16.dp)
@@ -754,6 +991,7 @@ fun AudioWaveformBubble(
                                     val ch = event.changes.firstOrNull { it.id == down.id }
                                     if (ch == null || !ch.pressed) {
                                         if (scrubbingHere) {
+                                            pendingSeekFractionRef.value = null
                                             val player = playerInstance
                                             if (player != null && durationMs > 0L) {
                                                 val target = (scrubFraction * durationMs).toLong()
@@ -797,6 +1035,21 @@ fun AudioWaveformBubble(
                 ) {
                     val activeBarColor = colors.textPrimary
                     val inactiveBarColor = colors.textPrimary.copy(alpha = 0.35f)
+                    val synthBarAlpha = if (isSynthesizing) {
+                        val pulseTransition = rememberInfiniteTransition(label = "voice_synth_pulse")
+                        val alpha by pulseTransition.animateFloat(
+                            initialValue = 0.28f,
+                            targetValue = 0.78f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Reverse
+                            ),
+                            label = "voice_synth_alpha"
+                        )
+                        alpha
+                    } else {
+                        1f
+                    }
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -817,7 +1070,13 @@ fun AudioWaveformBubble(
                             val x = i * step
                             val y = (totalH - barH) * 0.5f
                             val barFrac = (i + 0.5f) / bars.size.toFloat()
-                            val color = if (barFrac <= displayProgress) activeBarColor else inactiveBarColor
+                            val color = if (isSynthesizing) {
+                                colors.textPrimary.copy(alpha = synthBarAlpha)
+                            } else if (barFrac <= displayProgress) {
+                                activeBarColor
+                            } else {
+                                inactiveBarColor
+                            }
                             drawRoundRect(
                                 color = color,
                                 topLeft = Offset(x, y),
@@ -830,7 +1089,11 @@ fun AudioWaveformBubble(
 
                 // Vertical VoiceMemoSpeedStack: 38.dp borderless quaternaryFill chip + 1.dp gap + footnote-1sp tertiary countdown
                 val remainingMs = if (durationMs > 0L) (durationMs - displayPosMs).coerceAtLeast(0L) else 0L
-                val timeLabel = formatDurationSeconds(remainingMs)
+                val timeLabel = when {
+                    isSynthesizing -> tr("合成中…", "Generating…")
+                    isSynthesisFailed -> "--:--"
+                    else -> formatDurationSeconds(remainingMs)
+                }
                 val speedHighlighted = speed > 1f
                 val speedBg by animateColorAsState(
                     targetValue = if (speedHighlighted) colors.textPrimary.copy(alpha = 0.14f) else sand.quaternaryFill,
@@ -872,10 +1135,11 @@ fun AudioWaveformBubble(
                     Text(
                         text = timeLabel,
                         color = sand.textTertiary,
-                        fontSize = 12.sp,
+                        fontSize = if (isSynthesizing) 10.5.sp else 12.sp,
                         fontWeight = FontWeight.Normal,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        style = if (isSynthesizing) TextStyle.Default else TextStyle(fontFeatureSettings = "tnum"),
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Clip
                     )
                 }
@@ -924,10 +1188,86 @@ fun AudioWaveformBubble(
                         }
                     }
                     is VoiceMemoTranscriptState.Ready -> {
-                        val activeKaraokeIdx = if (karaokeSegments.isNotEmpty() && (isActivePlayback || displayProgress > 0f)) {
-                            resolveActiveKaraokeIndex(karaokeSegments, displayProgress)
+                        val seekSpans = remember(st.text) { buildTranscriptSeekSpans(st.text) }
+                        val isHighlightActive = isActivePlayback || displayProgress > 0f
+                        val activeSpanIdx = if (seekSpans.isNotEmpty() && isHighlightActive) {
+                            resolveActiveSeekSpanIndex(seekSpans, displayProgress)
                         } else {
                             -1
+                        }
+                        var textLayoutResult by remember(st.text) { mutableStateOf<TextLayoutResult?>(null) }
+                        val touchSlopPx = LocalViewConfiguration.current.touchSlop
+                        val trailingSlopPx = with(density) { 24.dp.toPx() }
+                        val suppressBubbleLongPress = LocalSuppressBubbleLongPress.current
+                        val selectionToolbarActiveRef = remember(st.text) { object { var value: Boolean = false } }
+                        val baseContextMenuProvider = LocalTextContextMenuToolbarProvider.current
+                        val baseTextToolbar = LocalTextToolbar.current
+                        val trackingContextMenuProvider = remember(baseContextMenuProvider, selectionToolbarActiveRef) {
+                            baseContextMenuProvider?.let { delegate ->
+                                object : TextContextMenuProvider {
+                                    override suspend fun showTextContextMenu(dataProvider: TextContextMenuDataProvider) {
+                                        selectionToolbarActiveRef.value = true
+                                        try {
+                                            delegate.showTextContextMenu(dataProvider)
+                                        } finally {
+                                            selectionToolbarActiveRef.value = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val annotated = remember(st.text, seekSpans, activeSpanIdx, lastTappedSpanIdx, colors.textPrimary, colors.textSecondary) {
+                            buildAnnotatedString {
+                                append(st.text)
+                                if (activeSpanIdx in seekSpans.indices) {
+                                    val cur = seekSpans[activeSpanIdx]
+                                    if (cur.startCharIndex > 0) {
+                                        addStyle(
+                                            SpanStyle(
+                                                color = colors.textPrimary,
+                                                fontWeight = FontWeight.Medium
+                                            ),
+                                            start = 0,
+                                            end = cur.startCharIndex
+                                        )
+                                    }
+                                    addStyle(
+                                        SpanStyle(
+                                            color = colors.textPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            background = colors.textPrimary.copy(alpha = 0.10f)
+                                        ),
+                                        start = cur.startCharIndex,
+                                        end = cur.endCharIndex
+                                    )
+                                    if (cur.endCharIndex < st.text.length) {
+                                        addStyle(
+                                            SpanStyle(
+                                                color = colors.textSecondary,
+                                                fontWeight = FontWeight.Normal
+                                            ),
+                                            start = cur.endCharIndex,
+                                            end = st.text.length
+                                        )
+                                    }
+                                } else {
+                                    addStyle(
+                                        SpanStyle(color = colors.textPrimary),
+                                        start = 0,
+                                        end = st.text.length
+                                    )
+                                    if (lastTappedSpanIdx in seekSpans.indices) {
+                                        val tapped = seekSpans[lastTappedSpanIdx]
+                                        addStyle(
+                                            SpanStyle(
+                                                background = colors.textPrimary.copy(alpha = 0.10f)
+                                            ),
+                                            start = tapped.startCharIndex,
+                                            end = tapped.endCharIndex
+                                        )
+                                    }
+                                }
+                            }
                         }
                         Row(
                             modifier = Modifier
@@ -936,36 +1276,83 @@ fun AudioWaveformBubble(
                             verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            SelectionContainer(modifier = Modifier.weight(1f)) {
-                                if (activeKaraokeIdx >= 0 && karaokeSegments.isNotEmpty()) {
-                                    val annotated = buildAnnotatedString {
-                                        karaokeSegments.forEachIndexed { idx, seg ->
-                                            val spoken = idx <= activeKaraokeIdx
-                                            val needsSpace = idx > 0 && seg.text.firstOrNull()?.code?.let { it < 0x2E80 } == true &&
-                                                karaokeSegments[idx - 1].text.lastOrNull()?.code?.let { it < 0x2E80 } == true
-                                            if (needsSpace) append(' ')
-                                            withStyle(
-                                                SpanStyle(
-                                                    color = if (spoken) colors.textPrimary else colors.textSecondary,
-                                                    fontWeight = if (spoken) FontWeight.Medium else FontWeight.Normal
-                                                )
-                                            ) {
-                                                append(seg.text)
-                                            }
-                                        }
+                            Box(modifier = Modifier.weight(1f)) {
+                                val selectableContent: @Composable () -> Unit = {
+                                    SelectionContainer(modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            text = annotated,
+                                            fontSize = 13.5.sp,
+                                            lineHeight = 19.sp,
+                                            onTextLayout = { textLayoutResult = it },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .pointerInput(st.text, seekSpans) {
+                                                    awaitEachGesture {
+                                                        val down = awaitFirstDown(
+                                                            requireUnconsumed = false,
+                                                            pass = PointerEventPass.Main
+                                                        )
+                                                        val hadActiveSelectionAtDown =
+                                                            selectionToolbarActiveRef.value ||
+                                                                baseTextToolbar.status == TextToolbarStatus.Shown
+                                                        val downPos = down.position
+                                                        val downTime = down.uptimeMillis
+                                                        var movedTooFar = false
+                                                        suppressBubbleLongPress?.value = true
+                                                        try {
+                                                            while (true) {
+                                                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                                                val ch = event.changes.firstOrNull { it.id == down.id }
+                                                                if (ch == null || !ch.pressed) {
+                                                                    if (ch != null && !movedTooFar && !ch.isConsumed) {
+                                                                        val elapsed = ch.uptimeMillis - downTime
+                                                                        val dist = (ch.position - downPos).getDistance()
+                                                                        val layout = textLayoutResult
+                                                                        if (elapsed <= 350L &&
+                                                                            dist <= touchSlopPx &&
+                                                                            layout != null &&
+                                                                            seekSpans.isNotEmpty() &&
+                                                                            st.text.isNotEmpty()
+                                                                        ) {
+                                                                            if (hadActiveSelectionAtDown) {
+                                                                                ch.consume()
+                                                                            } else {
+                                                                                val line = layout.getLineForVerticalPosition(ch.position.y)
+                                                                                if (ch.position.x <= layout.getLineRight(line) + trailingSlopPx) {
+                                                                                    val charOffset = layout.getOffsetForPosition(ch.position)
+                                                                                        .coerceIn(0, st.text.length - 1)
+                                                                                    val spanIdx = resolveSeekSpanIndexForCharOffset(seekSpans, charOffset)
+                                                                                    if (spanIdx in seekSpans.indices) {
+                                                                                        ch.consume()
+                                                                                        haptics.tick()
+                                                                                        lastTappedSpanIdx = spanIdx
+                                                                                        latestSeekToFraction(seekSpans[spanIdx].startFraction)
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    break
+                                                                }
+                                                                if ((ch.position - downPos).getDistance() > touchSlopPx) {
+                                                                    movedTooFar = true
+                                                                }
+                                                            }
+                                                        } finally {
+                                                            suppressBubbleLongPress?.value = false
+                                                        }
+                                                    }
+                                                }
+                                        )
                                     }
-                                    Text(
-                                        text = annotated,
-                                        fontSize = 13.5.sp,
-                                        lineHeight = 19.sp
+                                }
+                                if (trackingContextMenuProvider != null) {
+                                    CompositionLocalProvider(
+                                        LocalTextContextMenuToolbarProvider provides trackingContextMenuProvider,
+                                        content = selectableContent
                                     )
                                 } else {
-                                    Text(
-                                        text = st.text,
-                                        color = colors.textPrimary,
-                                        fontSize = 13.5.sp,
-                                        lineHeight = 19.sp
-                                    )
+                                    selectableContent()
                                 }
                             }
                             Box(
@@ -1095,7 +1482,11 @@ fun AudioWaveformBubble(
                     .padding(horizontal = 10.dp)
                     .clickable {
                         haptics.tick()
-                        scope.launch { loadOrSynthesizeAudio() }
+                        if (isSynthesisFailed && !entryId.isNullOrBlank()) {
+                            retrySynthesisAndPlay()
+                        } else {
+                            scope.launch { loadOrSynthesizeAudio() }
+                        }
                     },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)

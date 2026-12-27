@@ -52,7 +52,8 @@ export const ADMIN_UI_CORE_JS = `
     { key: 'decisionGate', zh: '快速决策门控', en: 'Decision gate' },
     { key: 'subagent', zh: '子 Agent 执行', en: 'Subagent execution' },
     { key: 'automation', zh: '定时任务', en: 'Automations' },
-    { key: 'voiceCall', zh: '语音通话', en: 'Voice call' }
+    { key: 'voiceCall', zh: '语音通话', en: 'Voice call' },
+    { key: 'computerUse', zh: '桌面操控 (CUA)', en: 'Computer use (CUA)' }
   ];
 
   var BOT_STYLES = [
@@ -153,7 +154,7 @@ export const ADMIN_UI_CORE_JS = `
   }
 
   var VALID_PAGES = [
-    'overview', 'usage', 'tasks', 'bots', 'models', 'media',
+    'overview', 'usage', 'tasks', 'bots', 'models', 'media', 'memory',
     'connectors', 'webhooks', 'execution', 'devices', 'updates',
     'users', 'audit', 'diagnostics'
   ];
@@ -215,6 +216,10 @@ export const ADMIN_UI_CORE_JS = `
     profileTestResults: {},
     mediaConfig: null,
     mediaTestResults: {},
+    memoryData: null,
+    memoryTestResult: null,
+    memorySaving: false,
+    memoryDreamBusy: false,
     connectors: [],
     connectorCatalog: BUILTIN_CONNECTOR_CATALOG,
     connectorCategory: 'all',
@@ -2176,6 +2181,33 @@ export const ADMIN_UI_CORE_JS = `
     return (n / 1048576).toFixed(2) + ' MB';
   }
 
+  function pickLocalizedNotes(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    var code = normalizeLang(state.lang || 'en').toLowerCase();
+    var primary = code.split('-')[0] || '';
+    var byLocale = obj.releaseNotesByLocale;
+    if (byLocale && typeof byLocale === 'object' && !Array.isArray(byLocale)) {
+      var keys = Object.keys(byLocale);
+      for (var i = 0; i < keys.length; i++) {
+        var norm = String(keys[i]).trim().replace(/_/g, '-').toLowerCase();
+        if (norm === code && typeof byLocale[keys[i]] === 'string' && byLocale[keys[i]].trim()) {
+          return byLocale[keys[i]].trim();
+        }
+      }
+      for (var j = 0; j < keys.length; j++) {
+        var normP = String(keys[j]).trim().replace(/_/g, '-').toLowerCase();
+        if ((normP === primary || (primary === 'zh' && normP === 'zh-cn')) && typeof byLocale[keys[j]] === 'string' && byLocale[keys[j]].trim()) {
+          return byLocale[keys[j]].trim();
+        }
+      }
+    }
+    var zh = typeof obj.releaseNotesZh === 'string' ? obj.releaseNotesZh.trim() : '';
+    var en = typeof obj.releaseNotesEn === 'string' ? obj.releaseNotesEn.trim() : '';
+    var base = typeof obj.releaseNotes === 'string' ? obj.releaseNotes.trim() : '';
+    if (primary === 'zh') return zh || base || en || '';
+    return en || base || zh || '';
+  }
+
   function formatChangelogHtml(notes) {
     var raw = String(notes || '').trim();
     if (!raw) {
@@ -2329,6 +2361,35 @@ export const ADMIN_UI_CORE_JS = `
   }
 
   async function runBoxImageUpdate(imageOverride) {
+    var renderBoxResult = function (ok, titleText, detailText, resObj) {
+      var toneBg = ok ? 'var(--success-bg)' : 'var(--danger-bg)';
+      var toneColor = ok ? 'var(--success)' : 'var(--danger)';
+      var metaParts = [];
+      if (resObj && resObj.containerName) metaParts.push(t('容器：', 'Container: ') + resObj.containerName);
+      if (resObj && resObj.targetImage) metaParts.push(t('镜像：', 'Image: ') + resObj.targetImage);
+      if (resObj && resObj.newDigest) metaParts.push('Digest: ' + _updShortDigest(resObj.newDigest));
+      var metaHtml = metaParts.length
+        ? '<div class="mono" style="margin-top:8px;font-size:11.5px;color:var(--text-secondary);line-height:1.6">' +
+          metaParts.map(function (line) { return '<div>' + esc(line) + '</div>'; }).join('') +
+          '</div>'
+        : '';
+      var bodyHtml =
+        '<div style="padding:11px 13px;border-radius:11px;background:' + toneBg + ';color:' + toneColor + ';font-size:13px;font-weight:500;line-height:1.5">' +
+        esc(detailText) +
+        '</div>' +
+        metaHtml +
+        '<div class="row" style="justify-content:flex-end;margin-top:14px;gap:8px">' +
+        '<button type="button" class="btn btn-secondary btn-sm" id="boxUpdResultBackBtn">' + esc(t('返回更新面板', 'Back to Updates')) + '</button>' +
+        '<button type="button" class="btn btn-sm" id="boxUpdResultDoneBtn">' + esc(ok ? t('完成', 'Done') : t('关闭', 'Close')) + '</button>' +
+        '</div>';
+      openModal(titleText, bodyHtml, function (closeModal) {
+        var backBtn = document.getElementById('boxUpdResultBackBtn');
+        if (backBtn) backBtn.onclick = function () { void openSystemUpdateModal(false); };
+        var doneBtn = document.getElementById('boxUpdResultDoneBtn');
+        if (doneBtn) doneBtn.onclick = closeModal;
+      }, { wide: false });
+    };
+
     openModal(
       t('正在更新 Box 云电脑镜像', 'Updating Box Image'),
       '<div style="font-size:13px;color:var(--text-secondary)">' + esc(t('正在拉取最新镜像并保留全部工作区卷（/workspace、/home/box、/data）进行无感重建；若健康检查失败将自动回滚至旧版容器。', 'Pulling latest image and recreating Box with all volumes preserved and automatic rollback on failure.')) + '</div>' +
@@ -2341,13 +2402,18 @@ export const ADMIN_UI_CORE_JS = `
         method: 'POST',
         body: JSON.stringify({ image: imageOverride || undefined })
       });
+      await loadSystemUpdatesOverview(true);
+      var sameImage = Boolean(res && res.previousImageId && res.newImageId && res.previousImageId === res.newImageId);
+      var successMsg = sameImage
+        ? t('Box 容器已重建完成，本地已是上游最新镜像（未发现新的镜像层）。', 'Box container recreated; image already matches the latest upstream build.')
+        : t('Box 云电脑镜像更新成功，新容器已通过健康检查。', 'Box image updated successfully and passed health checks.');
+      renderBoxResult(true, t('Box 更新完成', 'Box Update Complete'), successMsg, res);
       toast(t('Box 镜像更新完成', 'Box image updated') + (res && res.newDigest ? (' · ' + _updShortDigest(res.newDigest)) : ''), 'success');
-      await loadSystemUpdatesOverview(false);
-      openSystemUpdateModal();
     } catch (e) {
-      toast((e && e.message) || t('Box 更新失败', 'Box update failed'), 'danger');
+      var errMsg = (e && e.message) || t('Box 更新失败', 'Box update failed');
       await loadSystemUpdatesOverview(false);
-      openSystemUpdateModal();
+      renderBoxResult(false, t('Box 更新失败', 'Box Update Failed'), errMsg, null);
+      toast(errMsg, 'danger');
     }
   }
 
@@ -2381,7 +2447,7 @@ export const ADMIN_UI_CORE_JS = `
       (hUp ? '<button type="button" class="btn btn-sm" id="updModalApplyHostBtn">' + esc(t('立即更新并无感重启', 'Update & Restart')) + '</button>' : '') +
       '</div>' +
       '</div>' +
-      '<div class="upd-changelog-box">' + formatChangelogHtml(host.releaseNotes) + '</div>' +
+      '<div class="upd-changelog-box">' + formatChangelogHtml(pickLocalizedNotes(host)) + '</div>' +
       (host.sha256 ? '<div class="mono" style="margin-top:6px;font-size:11px;color:var(--text-muted)">SHA-256: ' + esc(String(host.sha256).slice(0, 24)) + '…</div>' : '') +
       '</div>';
 
@@ -2403,18 +2469,33 @@ export const ADMIN_UI_CORE_JS = `
             : (box.boxReachable ? t('Box 在线', 'Box online') : t('未挂载 Docker Socket', 'No Docker socket'))))
       : '';
 
-    var boxVersionSuffix = box && box.currentImageVersion
-      ? (' · v' + esc(String(box.currentImageVersion).replace(/^v/i, '')))
+    var curBoxVer = box && box.currentImageVersion
+      ? String(box.currentImageVersion).replace(/^v/i, '').trim()
       : '';
+    var latestBoxVer = box && box.latestVersion
+      ? String(box.latestVersion).replace(/^v/i, '').trim()
+      : '';
+    var boxVersionSuffix = curBoxVer
+      ? (' · v' + esc(curBoxVer) + (bUp && latestBoxVer && latestBoxVer !== curBoxVer ? (' → v' + esc(latestBoxVer)) : ''))
+      : (bUp && latestBoxVer ? (' · → v' + esc(latestBoxVer)) : '');
 
-    var boxDigestSuffix = box
-      ? ((box.currentDigest ? (' · ' + esc(_updShortDigest(box.currentDigest))) : '') +
-         (box.remoteDigest
-           ? (box.currentDigest
-               ? (' → ' + esc(_updShortDigest(box.remoteDigest)))
-               : (' · ' + esc(t('上游 ', 'Upstream ')) + esc(_updShortDigest(box.remoteDigest))))
-           : ''))
-      : '';
+    var boxDigestLine = '';
+    if (box) {
+      if (box.currentDigest && box.remoteDigest) {
+        if (box.currentDigest === box.remoteDigest) {
+          boxDigestLine = t('镜像 Digest 一致：', 'Image digest matches upstream: ') + _updShortDigest(box.currentDigest);
+        } else {
+          boxDigestLine =
+            t('本地 ', 'Local ') + _updShortDigest(box.currentDigest) +
+            ' → ' +
+            t('上游 ', 'Upstream ') + _updShortDigest(box.remoteDigest);
+        }
+      } else if (box.remoteDigest) {
+        boxDigestLine = t('上游 ', 'Upstream ') + _updShortDigest(box.remoteDigest);
+      } else if (box.currentDigest) {
+        boxDigestLine = t('本地 ', 'Local ') + _updShortDigest(box.currentDigest);
+      }
+    }
 
     var boxCard = box
       ? '<div class="upd-section-card">' +
@@ -2428,8 +2509,10 @@ export const ADMIN_UI_CORE_JS = `
         esc(boxContainerLabel) +
         boxVersionSuffix +
         ' · ' + esc(box.currentImage || box.configuredImage || '-') +
-        boxDigestSuffix +
         '</div>' +
+        (boxDigestLine
+          ? '<div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:2px">' + esc(boxDigestLine) + '</div>'
+          : '') +
         '</div>' +
         '<div class="row" style="gap:6px">' +
         '<button type="button" class="btn btn-secondary btn-xs" id="updModalCheckBoxBtn">' + esc(t('检查镜像', 'Check Image')) + '</button>' +
@@ -2440,7 +2523,7 @@ export const ADMIN_UI_CORE_JS = `
         '<input class="input mono" id="updModalBoxImageInput" style="font-size:11.5px;padding:6px 10px;flex:1" value="' + esc(box.configuredImage || '') + '" placeholder="ghcr.io/owner/rokbot-box:latest" />' +
         '<button type="button" class="btn btn-secondary btn-xs" id="updModalSaveBoxImgBtn">' + esc(t('保存镜像源', 'Save Ref')) + '</button>' +
         '</div>' +
-        (box.releaseNotes ? '<div class="upd-changelog-box">' + formatChangelogHtml(box.releaseNotes) + '</div>' : '') +
+        (pickLocalizedNotes(box) ? '<div class="upd-changelog-box">' + formatChangelogHtml(pickLocalizedNotes(box)) + '</div>' : '') +
         (!box.canAutoApply && box.unavailableReason
           ? '<div style="margin-top:8px;padding:9px 11px;border-radius:10px;background:var(--warning-bg);color:var(--warning);font-size:12px">' +
             esc(box.unavailableReason) +
@@ -2456,7 +2539,7 @@ export const ADMIN_UI_CORE_JS = `
         '<div><strong>' + esc(t('Web 工作区 (/web/)', 'Web Workspace (/web/)')) + '</strong><div class="mono" style="font-size:12px;color:var(--text-secondary)">v' + esc(web.currentVersion || '-') + ' → v' + esc(web.latestVersion || '-') + '</div></div>' +
         '<button type="button" class="btn btn-secondary btn-sm" id="updModalApplyWebBtn">' + esc(t('更新 Web', 'Update Web')) + '</button>' +
         '</div>' +
-        (web.releaseNotes ? '<div class="upd-changelog-box">' + formatChangelogHtml(web.releaseNotes) + '</div>' : '') +
+        (pickLocalizedNotes(web) ? '<div class="upd-changelog-box">' + formatChangelogHtml(pickLocalizedNotes(web)) + '</div>' : '') +
         '</div>'
       : '';
 

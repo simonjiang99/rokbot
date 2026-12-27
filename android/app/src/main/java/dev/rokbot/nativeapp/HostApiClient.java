@@ -88,24 +88,33 @@ public class HostApiClient {
         public final String userDisplayName;
         public final String userRole;
         public final String clientDeviceId;
+        public final String discoveredTailcatLink;
 
         public PairResult(String deviceId, String token, String gatewayUrl, String notificationUrl) {
-            this(deviceId, token, gatewayUrl, notificationUrl, false, gatewayUrl, "", "", "", "", "", "", "");
+            this(deviceId, token, gatewayUrl, notificationUrl, false, gatewayUrl, "", "", "", "", "", "", "", "");
         }
 
         public PairResult(String deviceId, String token, String gatewayUrl, String notificationUrl,
                           boolean tailcat, String canonicalAddress, String networkIdentity) {
-            this(deviceId, token, gatewayUrl, notificationUrl, tailcat, canonicalAddress, networkIdentity, "", "", "", "", "", "");
+            this(deviceId, token, gatewayUrl, notificationUrl, tailcat, canonicalAddress, networkIdentity, "", "", "", "", "", "", "");
         }
 
         public PairResult(String deviceId, String token, String gatewayUrl, String notificationUrl,
                           boolean tailcat, String canonicalAddress, String networkIdentity, String reportedGatewayUrl) {
-            this(deviceId, token, gatewayUrl, notificationUrl, tailcat, canonicalAddress, networkIdentity, reportedGatewayUrl, "", "", "", "", "");
+            this(deviceId, token, gatewayUrl, notificationUrl, tailcat, canonicalAddress, networkIdentity, reportedGatewayUrl, "", "", "", "", "", "");
         }
 
         public PairResult(String deviceId, String token, String gatewayUrl, String notificationUrl,
                           boolean tailcat, String canonicalAddress, String networkIdentity, String reportedGatewayUrl,
                           String userId, String username, String userDisplayName, String userRole, String clientDeviceId) {
+            this(deviceId, token, gatewayUrl, notificationUrl, tailcat, canonicalAddress, networkIdentity, reportedGatewayUrl,
+                    userId, username, userDisplayName, userRole, clientDeviceId, tailcat ? canonicalAddress : "");
+        }
+
+        public PairResult(String deviceId, String token, String gatewayUrl, String notificationUrl,
+                          boolean tailcat, String canonicalAddress, String networkIdentity, String reportedGatewayUrl,
+                          String userId, String username, String userDisplayName, String userRole, String clientDeviceId,
+                          String discoveredTailcatLink) {
             this.deviceId = deviceId;
             this.token = token;
             this.gatewayUrl = gatewayUrl;
@@ -119,6 +128,7 @@ public class HostApiClient {
             this.userDisplayName = userDisplayName != null ? userDisplayName : "";
             this.userRole = userRole != null ? userRole : "";
             this.clientDeviceId = clientDeviceId != null ? clientDeviceId : "";
+            this.discoveredTailcatLink = discoveredTailcatLink != null ? discoveredTailcatLink : "";
         }
     }
 
@@ -230,10 +240,14 @@ public class HostApiClient {
     }
 
     public static PairResult login(Context context, String rawAddress, String username, String password, boolean isTailcat) throws Exception {
-        return login(context, rawAddress, username, password, isTailcat, null);
+        return login(context, rawAddress, username, password, isTailcat, null, null);
     }
 
     public static PairResult login(Context context, String rawAddress, String username, String password, boolean isTailcat, String explicitClientDeviceId) throws Exception {
+        return login(context, rawAddress, username, password, isTailcat, explicitClientDeviceId, null);
+    }
+
+    public static PairResult login(Context context, String rawAddress, String username, String password, boolean isTailcat, String explicitClientDeviceId, String explicitTailcatLink) throws Exception {
         String trimmedUsername = username != null ? username.trim() : "";
         if (password == null || password.isEmpty()) {
             throw new ApiException(400, Localize.t(context, "请输入账号密码。", "Enter your account username and password."));
@@ -331,29 +345,70 @@ public class HostApiClient {
             String userRole = userObj != null ? UiChrome.jsonStr(userObj, "role").trim() : "";
             if (explicitTailcat) {
                 TailcatManager.get().commitPending(pending);
+                TailcatManager.get().clearFallback();
                 committed = true;
                 return new PairResult(deviceId, token, canonicalAddress, notificationUrl, true, canonicalAddress, pending.identityJson, reportedGatewayUrl,
-                        userId, parsedUsername, userDisplayName, userRole, effectiveCid);
+                        userId, parsedUsername, userDisplayName, userRole, effectiveCid, canonicalAddress);
             } else {
+                String fallbackHttpUrl = server;
+                if (!reportedGatewayUrl.isEmpty()) {
+                    try {
+                        URI repUri = URI.create(reportedGatewayUrl);
+                        URI srvUri = URI.create(server);
+                        boolean repLoopback = GatewayEndpointRouter.isLoopbackHost(repUri.getHost());
+                        boolean srvLoopback = GatewayEndpointRouter.isLoopbackHost(srvUri.getHost());
+                        boolean downgradesHttps = "https".equalsIgnoreCase(srvUri.getScheme()) && "http".equalsIgnoreCase(repUri.getScheme());
+                        if (!(repLoopback && !srvLoopback) && !downgradesHttps) {
+                            fallbackHttpUrl = reportedGatewayUrl;
+                        }
+                    } catch (Throwable ignored) {}
+                }
                 String discoveredTailcat = UiChrome.jsonStr(json, "tailcatLink").trim();
-                if (tryTailcat && !discoveredTailcat.isEmpty() && TailcatBridge.isAvailable()) {
+                if (discoveredTailcat.isEmpty()) {
+                    JSONObject tcObj = json.optJSONObject("tailcat");
+                    if (tcObj != null) {
+                        discoveredTailcat = UiChrome.jsonStr(tcObj, "link").trim();
+                    }
+                }
+                if (discoveredTailcat.isEmpty() && explicitTailcatLink != null && !explicitTailcatLink.trim().isEmpty()) {
+                    discoveredTailcat = explicitTailcatLink.trim();
+                }
+                if (discoveredTailcat.isEmpty() && tryTailcat && TailcatBridge.isAvailable()) {
+                    try {
+                        JSONObject statusJson = checkStatus(server, token, 3500, 5000);
+                        JSONObject tcObj = statusJson != null ? statusJson.optJSONObject("tailcat") : null;
+                        if (tcObj != null) {
+                            discoveredTailcat = UiChrome.jsonStr(tcObj, "link").trim();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                String normalizedTailcat = "";
+                if (!discoveredTailcat.isEmpty()) {
+                    try {
+                        normalizedTailcat = TailcatManager.normalizeLink(context, discoveredTailcat);
+                    } catch (Throwable ignored) {
+                        normalizedTailcat = "";
+                    }
+                }
+                if (tryTailcat && !normalizedTailcat.isEmpty() && TailcatBridge.isAvailable()) {
                     TailcatManager.TunnelSession autoTunnel = null;
                     try {
-                        String tcLink = TailcatManager.normalizeLink(context, discoveredTailcat);
                         String existingId = Storage.getTailcatIdentity(context);
-                        autoTunnel = TailcatManager.get().startPending(context, tcLink, existingId);
-                        checkStatus(autoTunnel.localUrl, token);
+                        autoTunnel = TailcatManager.get().startPending(context, normalizedTailcat, existingId);
+                        checkStatus(autoTunnel.localUrl, token, 3000, 4500);
                         TailcatManager.get().commitPending(autoTunnel);
-                        return new PairResult(deviceId, token, tcLink, notificationUrl, true, tcLink, autoTunnel.identityJson, server,
-                                userId, parsedUsername, userDisplayName, userRole, effectiveCid);
+                        TailcatManager.get().clearFallback();
+                        return new PairResult(deviceId, token, normalizedTailcat, notificationUrl, true, normalizedTailcat, autoTunnel.identityJson, fallbackHttpUrl,
+                                userId, parsedUsername, userDisplayName, userRole, effectiveCid, normalizedTailcat);
                     } catch (Throwable ignored) {
                         if (autoTunnel != null) {
                             try { TailcatManager.get().dropPending(autoTunnel); } catch (Throwable ignoredDrop) {}
                         }
+                        TailcatManager.get().markFallbackActive(15_000L);
                     }
                 }
-                return new PairResult(deviceId, token, server, notificationUrl, false, server, "", reportedGatewayUrl,
-                        userId, parsedUsername, userDisplayName, userRole, effectiveCid);
+                return new PairResult(deviceId, token, server, notificationUrl, false, server, "", fallbackHttpUrl,
+                        userId, parsedUsername, userDisplayName, userRole, effectiveCid, normalizedTailcat);
             }
         } finally {
             if (pending != null && !committed) {
@@ -473,20 +528,62 @@ public class HostApiClient {
     }
 
     public static JSONObject getAgentContext(Context context, String agentId, boolean includeItems) throws Exception {
+        return getAgentContext(context, agentId, includeItems, null);
+    }
+
+    public static JSONObject getAgentContext(Context context, String agentId, boolean includeItems, String workerId) throws Exception {
         String path = "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "")
                 + "?includeItems=" + (includeItems ? "1" : "0");
+        if (workerId != null && !workerId.trim().isEmpty()) {
+            path += "&workerId=" + encodeQuery(workerId.trim());
+        }
         return requireJsonObject(authedRequest(context, "GET", path, null, 20000));
     }
 
     public static JSONObject compactAgentContext(Context context, String agentId, boolean force) throws Exception {
+        return compactAgentContext(context, agentId, force, null, null);
+    }
+
+    public static JSONObject compactAgentContext(Context context, String agentId, boolean force, String scope, Boolean resetIdleWorkers) throws Exception {
         JSONObject body = new JSONObject();
         body.put("force", force);
+        if (scope != null && !scope.trim().isEmpty()) {
+            body.put("scope", scope.trim());
+        }
+        if (resetIdleWorkers != null) {
+            body.put("resetIdleWorkers", resetIdleWorkers.booleanValue());
+        }
         return requireJsonObject(authedRequest(
                 context,
                 "POST",
                 "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "") + "/compact",
                 body,
                 300000));
+    }
+
+    public static JSONObject slimAgentContext(Context context, String agentId) throws Exception {
+        return requireJsonObject(authedRequest(
+                context,
+                "POST",
+                "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "") + "/slim",
+                new JSONObject(),
+                300000));
+    }
+
+    public static JSONObject compactWorkerContext(Context context, String agentId, String subagentId) throws Exception {
+        String id = encodeQuery(agentId != null ? agentId.trim() : "");
+        String path = (subagentId != null && !subagentId.trim().isEmpty())
+                ? "/local/context/" + id + "/workers/" + encodeQuery(subagentId.trim()) + "/compact"
+                : "/local/context/" + id + "/workers/compact";
+        return requireJsonObject(authedRequest(context, "POST", path, new JSONObject(), 180000));
+    }
+
+    public static JSONObject resetWorkerContext(Context context, String agentId, String subagentId) throws Exception {
+        String id = encodeQuery(agentId != null ? agentId.trim() : "");
+        String path = (subagentId != null && !subagentId.trim().isEmpty())
+                ? "/local/context/" + id + "/workers/" + encodeQuery(subagentId.trim()) + "/reset"
+                : "/local/context/" + id + "/workers/reset";
+        return requireJsonObject(authedRequest(context, "POST", path, new JSONObject(), 60000));
     }
 
     public static JSONArray listAgents(Context context) throws Exception {
@@ -1856,7 +1953,7 @@ public class HostApiClient {
 
     public static String resolveServer(Context context) throws ApiException {
         try {
-            String resolved = TailcatManager.get().resolveServerUrl(context);
+            String resolved = GatewayEndpointRouter.resolveGatewayBaseUrl(context);
             if (resolved == null || resolved.isEmpty()) {
                 throw new ApiException(401, Localize.t(context, "设备尚未配对。", "Device is not paired."));
             }
@@ -2162,5 +2259,22 @@ public class HostApiClient {
         }
         return requireJsonObject(authedRequest(context, "POST",
                 "/local/proactive/" + encodeQuery(agentId) + "/trigger", body, 90000));
+    }
+
+    public static JSONObject triggerProactiveCall(Context context, String agentId, String reason, boolean isTest) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("test", isTest);
+        if (reason != null && !reason.trim().isEmpty()) {
+            body.put("reason", reason.trim());
+        }
+        return requireJsonObject(authedRequest(context, "POST",
+                "/local/agents/" + encodeQuery(agentId) + "/proactive-call", body, 30000));
+    }
+
+    public static JSONObject respondIncomingCall(Context context, String callId, String action) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("action", action != null ? action : "decline");
+        return requireJsonObject(authedRequest(context, "POST",
+                "/local/voice/incoming/" + encodeQuery(callId) + "/respond", body, 15000));
     }
 }

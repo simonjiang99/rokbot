@@ -26,6 +26,8 @@ import {
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const FIFTEEN_MIN_MS = 15 * 60 * 1000;
 const BASE_FIRST_INDEX = 100_000;
+const VIRTUOSO_OVERSCAN_DESKTOP = { top: 1200, bottom: 1000 };
+const VIRTUOSO_OVERSCAN_COMPACT = { top: 600, bottom: 800 };
 const EMPTY_ENTRIES: TolerantTranscriptEntry[] = [];
 const EMPTY_OPTIMISTIC: OptimisticMessage[] = [];
 
@@ -291,6 +293,7 @@ interface TranscriptListProps {
   isRunning?: boolean;
   isComposingMessage?: boolean;
   needsUser?: boolean;
+  activeProgress?: unknown;
   isGroup: boolean;
   isActive?: boolean;
   compact?: boolean;
@@ -298,6 +301,7 @@ interface TranscriptListProps {
   onOpenToolDrawer: (call: ToolCallTranscriptEntry, result?: ToolResultTranscriptEntry) => void;
   onOpenDetailTab?: (tab: RightPanelTab) => void;
   onToolStepsChange?: (steps: Array<{ call: ToolCallTranscriptEntry; result?: ToolResultTranscriptEntry }>) => void;
+  onQuickAction?: (text: string) => void;
 }
 
 export const TranscriptList: React.FC<TranscriptListProps> = ({
@@ -313,6 +317,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   isRunning = false,
   isComposingMessage = false,
   needsUser = false,
+  activeProgress,
   isGroup,
   isActive = true,
   compact = false,
@@ -320,6 +325,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   onOpenToolDrawer,
   onOpenDetailTab,
   onToolStepsChange,
+  onQuickAction,
 }) => {
   const lang = useSessionStore((s) => s.lang);
   const hostSettings = useSessionStore((s) => s.hostSettings);
@@ -423,7 +429,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   // Pair tool-call + tool-result for secondary Run Inspector, keep stream clean
   // (surface screenshots only), and collapse consecutive inter-bot runs.
   const { transcriptRows, allImages, toolSteps } = useMemo(() => {
-    const visible = entries.filter((e) => {
+    const rawVisible = entries.filter((e) => {
       if (!isEntryRenderable(e)) return false;
       if (!streamingRepliesEnabled) {
         const rec = e as { role?: string; isStreaming?: boolean; streaming?: boolean };
@@ -437,6 +443,104 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       }
       return true;
     });
+
+    // Suppress already-persisted phantom "[Voice note]: ..." text echo rows that directly follow
+    // an assistant voice-memo bubble with the matching transcript (without mutating DB rows).
+    const voiceEchoPrefixRe =
+      /^\[(?:voice\s*note|voice\s*memo|语音|语音条|语音消息)\]\s*[:：]\s*/i;
+    const stripProsody = (s: string): string =>
+      s
+        .replace(/\[[\u4e00-\u9fff]{1,8}\]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const unwrapVoiceEcho = (s: string): string => {
+      let out = s.replace(/\s+/g, ' ').trim();
+      let prev = '';
+      while (out && out !== prev) {
+        prev = out;
+        out = out.replace(voiceEchoPrefixRe, '').trim();
+      }
+      if (out.length >= 2) {
+        const pairs: ReadonlyArray<[string, string]> = [
+          ['"', '"'],
+          ["'", "'"],
+          ['\u201c', '\u201d'],
+          ['\u300c', '\u300d'],
+        ];
+        for (const [open, close] of pairs) {
+          if (out.startsWith(open) && out.endsWith(close)) {
+            out = out.slice(open.length, out.length - close.length).trim();
+            break;
+          }
+        }
+      }
+      return out.replace(/\s+/g, ' ').trim();
+    };
+    const visible: TolerantTranscriptEntry[] = [];
+    let lastVoiceTranscript: string | null = null;
+    for (const e of rawVisible) {
+      if (e.kind === 'message') {
+        const role = (e as { role?: string }).role;
+        if (role === 'user') {
+          lastVoiceTranscript = null;
+        }
+        visible.push(e);
+        continue;
+      }
+      if (e.kind === 'send-message') {
+        const sm = e as {
+          streaming?: boolean;
+          voice_memo?: boolean;
+          voiceMemo?: boolean;
+          message?: {
+            type?: string;
+            voice_memo?: boolean;
+            voiceMemo?: boolean;
+            content?: unknown;
+            text?: unknown;
+            attachments?: Array<{ kind?: string; transcript?: string }>;
+          };
+        };
+        const atts = Array.isArray(sm.message?.attachments) ? sm.message!.attachments : [];
+        const isVoice =
+          Boolean(sm.voice_memo || sm.voiceMemo || sm.message?.voice_memo || sm.message?.voiceMemo) ||
+          sm.message?.type === 'voice';
+        if (isVoice) {
+          const transcript = atts
+            .map((a) => (typeof a?.transcript === 'string' ? a.transcript.replace(/\s+/g, ' ').trim() : ''))
+            .find((t) => t.length > 0);
+          lastVoiceTranscript = transcript || null;
+          visible.push(e);
+          continue;
+        }
+        if (!sm.streaming && atts.length === 0 && lastVoiceTranscript) {
+          const rawText =
+            typeof sm.message?.content === 'string'
+              ? sm.message.content
+              : typeof sm.message?.text === 'string'
+                ? sm.message.text
+                : '';
+          const trimmed = rawText.trim();
+          if (voiceEchoPrefixRe.test(trimmed)) {
+            const unwrapped = unwrapVoiceEcho(trimmed);
+            const prevUnwrapped = unwrapVoiceEcho(lastVoiceTranscript);
+            const matches =
+              !unwrapped ||
+              unwrapped === lastVoiceTranscript ||
+              unwrapped === prevUnwrapped ||
+              (stripProsody(unwrapped).length > 0 &&
+                stripProsody(unwrapped) === stripProsody(prevUnwrapped));
+            if (matches) {
+              continue;
+            }
+          }
+          if (trimmed) {
+            lastVoiceTranscript = null;
+          }
+        }
+      }
+      visible.push(e);
+    }
     const resultMap = new Map<string, ToolResultTranscriptEntry>();
     for (const e of visible) {
       if (e.kind === 'tool-result') {
@@ -613,11 +717,19 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   const hasTurnError =
     !isRunning && !inferredRunning && lastEntry?.kind === 'turn-ended' && (lastEntry as { status?: string }).status === 'error';
 
+  const apBgObj =
+    activeProgress && typeof activeProgress === 'object'
+      ? (activeProgress as { runningWorkers?: unknown; runningJobs?: unknown; workersPreview?: unknown })
+      : null;
+  const hasActiveBackgroundWork =
+    (typeof apBgObj?.runningWorkers === 'number' && Number.isFinite(apBgObj.runningWorkers) && apBgObj.runningWorkers > 0) ||
+    (typeof apBgObj?.runningJobs === 'number' && Number.isFinite(apBgObj.runningJobs) && apBgObj.runningJobs > 0) ||
+    (Array.isArray(apBgObj?.workersPreview) && apBgObj.workersPreview.length > 0);
   const effectiveIsRunning = isRunning || hasOptimisticSending || inferredRunning;
   const includeActivityRow =
     !hasFailedSend &&
     !hasStreamingEntry &&
-    (effectiveIsRunning || isComposingMessage || needsUser || hasTurnError);
+    (effectiveIsRunning || isComposingMessage || needsUser || hasTurnError || hasActiveBackgroundWork);
 
   const wasActivityVisibleRef = useRef(includeActivityRow);
   const showActivityRow = includeActivityRow;
@@ -704,6 +816,65 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       return count === 0 ? base : `${base}::dup-${i}`;
     });
   }, [renderItems]);
+
+  const rowKeysRef = useRef<string[]>(rowKeys);
+  rowKeysRef.current = rowKeys;
+  const firstItemIndexRef = useRef(firstItemIndex);
+  firstItemIndexRef.current = firstItemIndex;
+  const nextBeforeSeqRef = useRef(nextBeforeSeq);
+  nextBeforeSeqRef.current = nextBeforeSeq;
+  const loadingOlderRef = useRef(loadingOlder);
+  loadingOlderRef.current = loadingOlder;
+
+  const handleComputeItemKey = useCallback(
+    (virtIdx: number, item: VirtuosoRowItem) =>
+      rowKeysRef.current[virtIdx - firstItemIndexRef.current] ??
+      computeVirtuosoItemKey(virtIdx, item),
+    [],
+  );
+
+  const handleRangeChanged = useCallback(
+    (range: { startIndex: number; endIndex: number }) => {
+      const startIndex = range.startIndex - firstItemIndexRef.current;
+      const endIndex = range.endIndex - firstItemIndexRef.current;
+      visibleRangeRef.current = { startIndex, endIndex };
+      const divIdx = unreadDividerIdxRef.current;
+      const divId = unreadDividerEntryIdRef.current;
+      const nextShow = Boolean(divId && divIdx >= 0 && divIdx < startIndex);
+      setShowJumpToUnread((prev) => (prev === nextShow ? prev : nextShow));
+    },
+    [],
+  );
+
+  const handleAtBottomStateChange = useCallback(
+    (bottom: boolean) => {
+      if (bottom) {
+        if (
+          Date.now() > jumpProtectUntilRef.current &&
+          Date.now() - lastUserUpIntentAtRef.current > 200
+        ) {
+          updateScrollMode('pinned-bottom');
+          setUnviewedArrivalIds([]);
+        }
+      } else if (scrollModeRef.current === 'pinned-bottom') {
+        const recentUserUp =
+          Date.now() - lastUserUpIntentAtRef.current < 450 ||
+          pointerDownOnScrollbarRef.current;
+        const el = scrollerElRef.current;
+        const dist = el ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) : 0;
+        if (recentUserUp && dist > 64) {
+          updateScrollMode('free');
+        }
+      }
+    },
+    [updateScrollMode],
+  );
+
+  const handleStartReached = useCallback(() => {
+    if (nextBeforeSeqRef.current !== null && !loadingOlderRef.current) {
+      void loadOlder(agentId);
+    }
+  }, [agentId, loadOlder]);
 
   const initialTopMostRef = useRef<{
     agentId: string;
@@ -1212,7 +1383,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     const touchStartYRef = { current: 0 };
     const onWheel = (e: WheelEvent) => {
       lastUserWheelAtRef.current = Date.now();
-      if (e.deltaY < -1) {
+      if (e.deltaY < 0) {
         cancelBottomSettle();
         cancelJumpSettle();
         lastUserUpIntentAtRef.current = Date.now();
@@ -1220,7 +1391,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
         if (scrollModeRef.current !== 'free') {
           updateScrollMode('free');
         }
-      } else if (e.deltaY > 1) {
+      } else if (e.deltaY > 0) {
         cancelJumpSettle();
         const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
         if (distFromBottom <= 32) {
@@ -1369,7 +1540,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
         if (
           roRafId ||
           scrollModeRef.current !== 'pinned-bottom' ||
-          Date.now() - lastUserWheelAtRef.current < 350 ||
+          Date.now() - lastUserWheelAtRef.current < 500 ||
           pointerDownInScrollerRef.current ||
           pointerDownOnScrollbarRef.current
         ) {
@@ -1379,7 +1550,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
           roRafId = 0;
           if (
             scrollModeRef.current !== 'pinned-bottom' ||
-            Date.now() - lastUserWheelAtRef.current < 350 ||
+            Date.now() - lastUserWheelAtRef.current < 500 ||
             pointerDownInScrollerRef.current ||
             pointerDownOnScrollbarRef.current
           ) {
@@ -1637,53 +1808,20 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
           className="flex-1 rok-transcript-scroller overflow-x-hidden"
           data={renderItems}
           context={virtuosoContext}
-          computeItemKey={(virtIdx, item) =>
-            rowKeys[virtIdx - firstItemIndex] ?? computeVirtuosoItemKey(virtIdx, item)
-          }
+          computeItemKey={handleComputeItemKey}
           firstItemIndex={firstItemIndex}
           initialTopMostItemIndex={
             initialTopMostRef.current?.agentId === agentId
               ? initialTopMostRef.current.value
               : { index: Math.max(0, renderItems.length - 1), align: 'end' }
           }
-          increaseViewportBy={{ top: 600, bottom: 800 }}
+          increaseViewportBy={compact ? VIRTUOSO_OVERSCAN_COMPACT : VIRTUOSO_OVERSCAN_DESKTOP}
           alignToBottom
           followOutput={false}
           atBottomThreshold={64}
-          rangeChanged={(range) => {
-            const startIndex = range.startIndex - firstItemIndex;
-            const endIndex = range.endIndex - firstItemIndex;
-            visibleRangeRef.current = { startIndex, endIndex };
-            const divIdx = unreadDividerIdxRef.current;
-            const divId = unreadDividerEntryIdRef.current;
-            const nextShow = Boolean(divId && divIdx >= 0 && divIdx < startIndex);
-            setShowJumpToUnread((prev) => (prev === nextShow ? prev : nextShow));
-          }}
-          atBottomStateChange={(bottom) => {
-            if (bottom) {
-              if (
-                Date.now() > jumpProtectUntilRef.current &&
-                Date.now() - lastUserUpIntentAtRef.current > 200
-              ) {
-                updateScrollMode('pinned-bottom');
-                setUnviewedArrivalIds([]);
-              }
-            } else if (scrollModeRef.current === 'pinned-bottom') {
-              const recentUserUp =
-                Date.now() - lastUserUpIntentAtRef.current < 450 ||
-                pointerDownOnScrollbarRef.current;
-              const el = scrollerElRef.current;
-              const dist = el ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) : 0;
-              if (recentUserUp && dist > 64) {
-                updateScrollMode('free');
-              }
-            }
-          }}
-          startReached={() => {
-            if (nextBeforeSeq !== null && !loadingOlder) {
-              void loadOlder(agentId);
-            }
-          }}
+          rangeChanged={handleRangeChanged}
+          atBottomStateChange={handleAtBottomStateChange}
+          startReached={handleStartReached}
           components={VIRTUOSO_COMPONENTS}
           itemContent={(virtIdx, item) => {
             const idx = virtIdx - firstItemIndex;
@@ -1801,9 +1939,12 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
                   isRunning={effectiveIsRunning}
                   isComposingMessage={isComposingMessage}
                   needsUser={needsUser}
+                  activeProgress={activeProgress}
+                  onOpenDetailTab={onOpenDetailTab}
                   hasFailedSend={hasFailedSend}
                   streamingRepliesEnabled={streamingRepliesEnabled}
                   lang={lang}
+                  onQuickAction={onQuickAction}
                 />
               );
             }

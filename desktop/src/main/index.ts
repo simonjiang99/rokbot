@@ -40,10 +40,12 @@ import { handleCanvasProtocolRequest, mimeTypeForPath } from './canvas-protocol.
 import { pickAvailableBatchPath, sanitizeBatchFileName } from './batch-save.js';
 import { probeCodexCli } from './codex-bridge.js';
 import { CodingWorkbenchService } from './coding-workbench/index.js';
+import { DesktopCodingWorkbenchRemoteService } from './coding-workbench/remote-server.js';
 import { attachWebContentsContextMenu, showProgrammaticContextMenu } from './context-menu.js';
 import { CredentialStore } from './credential-store.js';
 import { AttachmentStagingManager } from './attachment-staging.js';
 import { LiveScreenVisionController } from './live-vision.js';
+import { TeachDesktopCaptureController } from './teach-recorder.js';
 import {
   defaultSpotlightShortcut,
   parseMediaSourceWindowId,
@@ -51,6 +53,7 @@ import {
   ScreenPickController,
 } from './screen-pick.js';
 import { probeWaylandGlobalShortcutsPortal } from './wayland-shortcuts.js';
+import { CuaIndicatorVisibilityController } from './cua-indicator-visibility.js';
 import {
   CUA_PLUGIN_ID,
   createElectronPlatformAdapter,
@@ -68,9 +71,12 @@ import {
   clampOrbPosition,
   computeAnchoredCallBarBounds,
   computeAnchoredMountBounds,
+  createHiddenCallBarState,
+  createShownCallBarState,
   DESKTOP_MOUNT_COMPACT_SIZE,
 } from './desktop-mount-geometry.js';
 import {
+  appendChromiumFeatureSwitch,
   DesktopRuntimeSettingsStore,
   parseSpotlightHoldPickKey,
   readWindowsAutoStartRegistry,
@@ -80,6 +86,11 @@ import {
   type SpotlightOpenTrigger,
 } from './desktop-settings.js';
 import { DesktopAgyRemoteService } from './agy-remote.js';
+import {
+  detectLocalMcpClients,
+  installLocalMcpClient,
+  uninstallLocalMcpClient,
+} from './mcp-installer.js';
 import { createClientDeviceId, HostBridge } from './host-bridge.js';
 import { serveAttachmentViaRpcChunks } from './legacy-media-stream.js';
 import { fetchDesktopLinkPreview } from './link-preview.js';
@@ -145,14 +156,18 @@ import {
 } from './asset-cache.js';
 import { DiskMediaRangeCache } from './media-range-cache.js';
 import {
+  buildDesktopMountWindowOptions,
   buildFramelessChromeOptions,
   buildPopoutWindowOptions,
   buildRendererAppUrl,
   buildSpotlightWindowOptions,
   clampSpotlightDragPosition,
   computeSpotlightBounds,
+  enforceAuxiliaryWindowSkipTaskbar,
   getSurfaceBackgroundColor,
   getTitleBarOverlayOptions,
+  resolveFloatingOverlayWindowType,
+  setAuxiliaryWindowFocusable,
   WindowStateStore,
 } from './window-state.js';
 
@@ -269,6 +284,8 @@ async function main(): Promise<void> {
   app.setName('RokBot');
   if (process.platform === 'win32') {
     app.setAppUserModelId('com.cosfoc.rokbot.desktop');
+    // Prevent Chromium WebRTC APM from lowering the Windows WASAPI microphone input slider.
+    appendChromiumFeatureSwitch(app.commandLine, 'disable-features', 'WebRtcAllowInputVolumeAdjustment');
   }
 
   // Embedded frameless 60fps Electron Orbital Setup & Uninstall Wizard (`--rokbot-setup` / `--rokbot-uninstall`).
@@ -340,6 +357,18 @@ async function main(): Promise<void> {
     startOrbY: number;
   } | null = null;
   let callBarWindow: BrowserWindow | null = null;
+  let teachBarWindow: BrowserWindow | null = null;
+  let teachAnnotateWindow: BrowserWindow | null = null;
+  let teachBarAnchor: { x: number; y: number } | null = null;
+  let teachBarDragSession: {
+    startCursorX: number;
+    startCursorY: number;
+    startWinX: number;
+    startWinY: number;
+  } | null = null;
+  let teachShortcutsRegistered = false;
+  let currentTeachBarState: import('../shared/desktop-bridge.js').DesktopTeachBarState = { visible: false };
+  let currentTeachAnnotateState: import('../shared/desktop-bridge.js').DesktopTeachAnnotateState = { visible: false };
   let cuaIndicatorWindow: BrowserWindow | null = null;
   let floatingApprovalWindow: BrowserWindow | null = null;
   let desktopMountSuspendedBySpotlight = false;
@@ -347,6 +376,7 @@ async function main(): Promise<void> {
   let spotlightShouldRestoreOnPickCancel = false;
   const screenPickOverlays = new Map<string, BrowserWindow>();
   let cuaEscRegistered = false;
+  let cuaIndicatorShowGen = 0;
   let callBarAnchor: { x: number; y: number } | null = null;
   let callBarVerticalAlign: 'top' | 'bottom' = 'top';
   let callBarDragSession: {
@@ -371,6 +401,7 @@ async function main(): Promise<void> {
   };
   let currentCallBarState: {
     visible: boolean;
+    showSeq?: number;
     agentId?: string;
     agentName?: string;
     avatarColor?: string;
@@ -637,6 +668,25 @@ async function main(): Promise<void> {
     return bestId;
   };
 
+  let activeIncomingCallAlert: { callId: string; notif: Notification | null } | null = null;
+  const dismissIncomingCallAlert = (callId?: string) => {
+    if (activeIncomingCallAlert && (!callId || activeIncomingCallAlert.callId === callId)) {
+      try {
+        activeIncomingCallAlert.notif?.close();
+      } catch {
+        // ignore
+      }
+      activeIncomingCallAlert = null;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.flashFrame(false);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   const dispatchNativeNotification = async (decision: NotificationDecision): Promise<void> => {
     const openDecisionTarget = () => {
       const parsedLink = decision.deepLink ? parseDeepLink(decision.deepLink) : null;
@@ -760,6 +810,7 @@ async function main(): Promise<void> {
   let cuaDriverRef: CuaDriver | null = null;
   let cuaRelayRef: CuaHostRelay | null = null;
   let agyRemoteServiceRef: DesktopAgyRemoteService | null = null;
+  let workbenchRemoteServiceRef: DesktopCodingWorkbenchRemoteService | null = null;
   let updaterRef: UpdaterController | null = null;
 
   let dockMenuSyncedRef: (() => void) | null = null;
@@ -924,6 +975,7 @@ async function main(): Promise<void> {
       'activity-inbox',
       'notifications-read',
       'voice-call-nudge',
+      'incoming-call',
       'app-update',
       'desktop-update-command',
       'host-updating',
@@ -1005,6 +1057,63 @@ async function main(): Promise<void> {
       } else if (stream === 'events' && event.channel === 'host-updating') {
         // Seamless Host self-update restart window (~15s); let SSE reconnect cleanly without noisy error toast.
         syncTrayStatus();
+      } else if (stream === 'events' && event.channel === 'incoming-call' && event.payload && typeof event.payload === 'object') {
+        const p = event.payload as Record<string, unknown>;
+        const action = typeof p.action === 'string' ? p.action : '';
+        const callId = typeof p.callId === 'string' ? p.callId : '';
+        const agentName = typeof p.agentName === 'string' && p.agentName.trim() ? p.agentName.trim() : 'RokBot';
+        const reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : '正在向你发起语音来电';
+        if (action === 'ringing' && callId && !isHeadlessSmoke) {
+          showAndFocusMainWindow();
+          if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isFocused()) {
+            if (process.platform === 'darwin') {
+              try {
+                app.dock?.bounce?.('critical');
+              } catch {
+                // ignore
+              }
+            } else {
+              try {
+                mainWindow?.flashFrame?.(true);
+              } catch {
+                // ignore
+              }
+            }
+          }
+          dismissIncomingCallAlert();
+          if (Notification.isSupported()) {
+            try {
+              const icon = nativeImage.createFromPath(resolveIconAsset(assetsDir, 'rokbot-icon-128.png'));
+              const notif = new Notification({
+                title: agentName,
+                body: reason,
+                urgency: 'critical',
+                icon: icon.isEmpty() ? undefined : icon,
+              });
+              activeNotifications.add(notif);
+              const release = () => {
+                activeNotifications.delete(notif);
+                if (activeIncomingCallAlert?.notif === notif) {
+                  activeIncomingCallAlert = null;
+                }
+              };
+              notif.on('close', release);
+              notif.on('failed', release);
+              notif.on('click', () => {
+                release();
+                showAndFocusMainWindow();
+              });
+              activeIncomingCallAlert = { callId, notif };
+              notif.show();
+            } catch {
+              activeIncomingCallAlert = { callId, notif: null };
+            }
+          } else {
+            activeIncomingCallAlert = { callId, notif: null };
+          }
+        } else if (action && action !== 'ringing') {
+          dismissIncomingCallAlert(callId || undefined);
+        }
       }
       if (stream === 'events' && event.channel === 'host-settings' && shouldSyncLocalToolPermissionFromSse(event.payload)) {
         const seq = ++hostSettingsPermSyncSeq;
@@ -1135,6 +1244,7 @@ async function main(): Promise<void> {
         updater.stopPeriodicChecks();
         cuaRelay.stop();
         void agyRemoteServiceRef?.stop();
+        void workbenchRemoteServiceRef?.stop();
         void stablePluginProxy.stop();
         hostBridge.stopAllStreams();
         hostBridge.disposeVoiceProxy();
@@ -1279,6 +1389,47 @@ async function main(): Promise<void> {
 
   await app.whenReady();
 
+  const cuaIndicatorVisibility = new CuaIndicatorVisibilityController({
+    enabled: runtimeSettingsStore.get().cuaIndicatorEnabled !== false,
+    onShow: () => {
+      const gen = ++cuaIndicatorShowGen;
+      if (!cuaEscRegistered) {
+        try {
+          cuaEscRegistered = globalShortcut.register('Escape', () => {
+            void triggerCuaEmergencyStop();
+          });
+        } catch {
+          cuaEscRegistered = false;
+        }
+      }
+      void ensureCuaIndicatorWindow()
+        .then((win) => {
+          if (gen !== cuaIndicatorShowGen || !cuaIndicatorVisibility.isVisible()) {
+            return;
+          }
+          if (!win.isDestroyed() && !win.isVisible()) {
+            if (typeof win.showInactive === 'function') win.showInactive();
+            else win.show();
+          }
+        })
+        .catch(() => undefined);
+    },
+    onHide: () => {
+      cuaIndicatorShowGen += 1;
+      if (cuaEscRegistered) {
+        try {
+          globalShortcut.unregister('Escape');
+        } catch {
+          // ignore
+        }
+        cuaEscRegistered = false;
+      }
+      if (cuaIndicatorWindow && !cuaIndicatorWindow.isDestroyed() && cuaIndicatorWindow.isVisible()) {
+        cuaIndicatorWindow.hide();
+      }
+    },
+  });
+
   const cuaDriver = new CuaDriver({
     platform: desktopPlatform(),
     machineId: clientDeviceId,
@@ -1295,37 +1446,7 @@ async function main(): Promise<void> {
       shell,
     }),
     onStatusChange: (snap) => {
-      // Dynamically claim global Escape ONLY while CUA is actively running.
-      if (snap.running && !cuaEscRegistered) {
-        try {
-          cuaEscRegistered = globalShortcut.register('Escape', () => {
-            void triggerCuaEmergencyStop();
-          });
-        } catch {
-          cuaEscRegistered = false;
-        }
-      } else if (!snap.running && cuaEscRegistered) {
-        try {
-          globalShortcut.unregister('Escape');
-        } catch {
-          // ignore
-        }
-        cuaEscRegistered = false;
-      }
-
-      if (snap.running || snap.activeTask) {
-        void ensureCuaIndicatorWindow()
-          .then((win) => {
-            if (!win.isDestroyed() && !win.isVisible()) {
-              if (typeof win.showInactive === 'function') win.showInactive();
-              else win.show();
-            }
-          })
-          .catch(() => undefined);
-      } else if (cuaIndicatorWindow && !cuaIndicatorWindow.isDestroyed() && cuaIndicatorWindow.isVisible()) {
-        cuaIndicatorWindow.hide();
-      }
-
+      cuaIndicatorVisibility.update(snap);
       broadcastToAllRenderers(IPC.CUA_STATUS_CHANGED, snap);
       syncTrayStatus();
     },
@@ -1758,6 +1879,12 @@ async function main(): Promise<void> {
     return false;
   };
 
+  const attachAuxiliarySkipTaskbarGuards = (win: BrowserWindow) => {
+    enforceAuxiliaryWindowSkipTaskbar(win);
+    win.on('show', () => enforceAuxiliaryWindowSkipTaskbar(win));
+    win.on('focus', () => enforceAuxiliaryWindowSkipTaskbar(win));
+  };
+
   const attachWindowNavigationAndState = (win: BrowserWindow) => {
     win.on('maximize', () => pushWindowState(win));
     win.on('unmaximize', () => pushWindowState(win));
@@ -2042,6 +2169,7 @@ async function main(): Promise<void> {
     attachWindowNavigationAndState(win);
 
     win.on('show', () => {
+      enforceAuxiliaryWindowSkipTaskbar(win);
       suspendDesktopMountForSpotlight();
     });
 
@@ -2099,6 +2227,7 @@ async function main(): Promise<void> {
     for (const d of displaysList) {
       let win = screenPickOverlays.get(d.id);
       if (!win || win.isDestroyed()) {
+        const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
         win = new BrowserWindow({
           x: d.bounds.x,
           y: d.bounds.y,
@@ -2117,7 +2246,7 @@ async function main(): Promise<void> {
           focusable: true,
           acceptFirstMouse: true,
           show: false,
-          ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
+          ...(overlayWindowType ? { type: overlayWindowType } : {}),
           webPreferences: {
             preload: preloadPath,
             contextIsolation: true,
@@ -2125,6 +2254,7 @@ async function main(): Promise<void> {
             sandbox: true,
           },
         });
+        attachAuxiliarySkipTaskbarGuards(win);
         if (process.platform === 'darwin') {
           win.setAlwaysOnTop(true, 'pop-up-menu', 1);
           win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2187,6 +2317,8 @@ async function main(): Promise<void> {
       floatingApprovalWindow,
       cuaIndicatorWindow,
       callBarWindow,
+      teachBarWindow,
+      teachAnnotateWindow,
     ];
     const ids: number[] = [];
     for (const win of candidates) {
@@ -2256,7 +2388,7 @@ async function main(): Promise<void> {
     },
     listWindowsFallback: async () => {
       try {
-        const res = await cuaDriver.executeCommand('cua_list_windows', {}, { skipPermissionCheck: true });
+        const res = await cuaDriver.executeCommand('cua_list_windows', {}, { skipPermissionCheck: true, silent: true });
         const list = Array.isArray(res.windows) ? res.windows : [];
         return list.map((w: Record<string, unknown>) => ({
           appName: String(w.appName ?? ''),
@@ -2403,6 +2535,7 @@ async function main(): Promise<void> {
     const area = getActiveDisplayWorkArea();
     const width = 420;
     const height = 276;
+    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
     const win = new BrowserWindow({
       x: Math.round(area.x + area.width - width - 20),
       y: Math.round(area.y + 20),
@@ -2412,13 +2545,16 @@ async function main(): Promise<void> {
       transparent: true,
       alwaysOnTop: true,
       resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
       skipTaskbar: true,
       hasShadow: false,
       roundedCorners: false,
       acceptFirstMouse: true,
       show: false,
       backgroundColor: '#00000000',
-      ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
+      ...(overlayWindowType ? { type: overlayWindowType } : {}),
       webPreferences: {
         preload: preloadPath,
         contextIsolation: true,
@@ -2426,6 +2562,7 @@ async function main(): Promise<void> {
         sandbox: true,
       },
     });
+    attachAuxiliarySkipTaskbarGuards(win);
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'pop-up-menu', 3);
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2497,22 +2634,12 @@ async function main(): Promise<void> {
     const width = DESKTOP_MOUNT_COMPACT_SIZE;
     const height = DESKTOP_MOUNT_COMPACT_SIZE;
     const win = new BrowserWindow({
-      x: anchor.x,
-      y: anchor.y,
-      width,
-      height,
-      frame: false,
-      transparent: true,
-      alwaysOnTop: true,
-      focusable: true,
-      ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
-      skipTaskbar: true,
-      hasShadow: false,
-      resizable: false,
-      roundedCorners: false,
-      acceptFirstMouse: true,
-      show: false,
-      backgroundColor: '#00000000',
+      ...buildDesktopMountWindowOptions(process.platform, {
+        x: anchor.x,
+        y: anchor.y,
+        width,
+        height,
+      }),
       webPreferences: {
         preload: preloadPath,
         contextIsolation: true,
@@ -2520,6 +2647,7 @@ async function main(): Promise<void> {
         sandbox: true,
       },
     });
+    attachAuxiliarySkipTaskbarGuards(win);
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'floating');
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2566,6 +2694,7 @@ async function main(): Promise<void> {
     });
     if (typeof win.showInactive === 'function') win.showInactive();
     else win.show();
+    enforceAuxiliaryWindowSkipTaskbar(win);
     broadcastDesktopMountState();
     return { ...currentDesktopMountState };
   };
@@ -2593,6 +2722,7 @@ async function main(): Promise<void> {
     ) {
       if (typeof desktopMountWindow.showInactive === 'function') desktopMountWindow.showInactive();
       else desktopMountWindow.show();
+      enforceAuxiliaryWindowSkipTaskbar(desktopMountWindow);
     }
   };
 
@@ -2621,6 +2751,7 @@ async function main(): Promise<void> {
     );
     callBarAnchor = initialPos;
     callBarVerticalAlign = 'top';
+    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
     const win = new BrowserWindow({
       x: initialPos.x,
       y: initialPos.y,
@@ -2630,10 +2761,13 @@ async function main(): Promise<void> {
       transparent: true,
       alwaysOnTop: true,
       focusable: false,
-      ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
+      ...(overlayWindowType ? { type: overlayWindowType } : {}),
       skipTaskbar: true,
       hasShadow: false,
       resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
       roundedCorners: false,
       acceptFirstMouse: true,
       show: false,
@@ -2645,6 +2779,7 @@ async function main(): Promise<void> {
         sandbox: true,
       },
     });
+    attachAuxiliarySkipTaskbarGuards(win);
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'floating');
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2672,6 +2807,7 @@ async function main(): Promise<void> {
     const height = 58;
     const x = Math.round(area.x + (area.width - width) / 2);
     const y = Math.round(area.y + area.height - height - 22);
+    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
     const win = new BrowserWindow({
       x,
       y,
@@ -2681,9 +2817,13 @@ async function main(): Promise<void> {
       transparent: true,
       alwaysOnTop: true,
       focusable: false,
+      ...(overlayWindowType ? { type: overlayWindowType } : {}),
       skipTaskbar: true,
       hasShadow: false,
       resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
       roundedCorners: false,
       acceptFirstMouse: true,
       show: false,
@@ -2695,6 +2835,7 @@ async function main(): Promise<void> {
         sandbox: true,
       },
     });
+    attachAuxiliarySkipTaskbarGuards(win);
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'floating');
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2712,42 +2853,346 @@ async function main(): Promise<void> {
     return win;
   };
 
-  const liveVisionController = new LiveScreenVisionController({
-    captureScreen: async () => {
-      try {
-        const res = await cuaDriver.executeCommand(
-          'cua_screenshot',
-          { format: 'jpeg', quality: 68 },
-          { skipPermissionCheck: true },
-        );
-        if (typeof res.screenshotBase64 === 'string' && res.screenshotBase64.length > 0) {
-          return {
-            base64: res.screenshotBase64,
-            mimeType: res.mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
-            width: Number(res.width ?? 1280),
-            height: Number(res.height ?? 720),
-          };
+  const captureCappedDesktopScreenshot = async (): Promise<{
+    base64: string;
+    mimeType: 'image/jpeg' | 'image/png';
+    width: number;
+    height: number;
+  } | null> => {
+    try {
+      const res = await cuaDriver.executeCommand(
+        'cua_screenshot',
+        { format: 'jpeg', quality: 68 },
+        { skipPermissionCheck: true, silent: true },
+      );
+      if (typeof res.screenshotBase64 === 'string' && res.screenshotBase64.length > 0) {
+        let base64 = res.screenshotBase64;
+        let mimeType: 'image/jpeg' | 'image/png' = res.mimeType === 'image/png' ? 'image/png' : 'image/jpeg';
+        let width = Number(res.width ?? 1280);
+        let height = Number(res.height ?? 720);
+        if (base64.length > 1_400_000) {
+          try {
+            const rawImg = nativeImage.createFromBuffer(Buffer.from(base64, 'base64'));
+            if (!rawImg.isEmpty()) {
+              const sz = rawImg.getSize();
+              const maxEdge = Math.max(sz.width, sz.height);
+              const scaled =
+                maxEdge > 1280
+                  ? sz.width >= sz.height
+                    ? rawImg.resize({ width: 1280 })
+                    : rawImg.resize({ height: 1280 })
+                  : rawImg;
+              const jpeg = scaled.toJPEG(65);
+              if (jpeg.length > 0) {
+                base64 = jpeg.toString('base64');
+                mimeType = 'image/jpeg';
+                const outSz = scaled.getSize();
+                width = outSz.width || width;
+                height = outSz.height || height;
+              }
+            }
+          } catch {
+            // keep original screenshot if re-encoding fails
+          }
         }
-      } catch {
-        // ignore screenshot errors
+        return { base64, mimeType, width, height };
       }
+    } catch {
+      // ignore screenshot errors
+    }
+    return null;
+  };
+
+  const readCuaActiveWindowContext = async (): Promise<{ appName?: string; title?: string } | null> => {
+    try {
+      const winRes = await cuaDriver.executeCommand(
+        'cua_active_window',
+        {},
+        { skipPermissionCheck: true, silent: true },
+      );
+      const w = (winRes.window ?? null) as { appName?: string; title?: string } | null;
+      if (!w) return null;
+      return { appName: w.appName, title: w.title };
+    } catch {
       return null;
-    },
-    readContext: async () => {
+    }
+  };
+
+  const liveVisionController = new LiveScreenVisionController({
+    captureScreen: captureCappedDesktopScreenshot,
+    readContext: readCuaActiveWindowContext,
+  });
+
+  const teachCaptureController = new TeachDesktopCaptureController({
+    captureScreen: captureCappedDesktopScreenshot,
+    readActiveWindow: readCuaActiveWindowContext,
+    getCursorPoint: () => {
       try {
-        const winRes = await cuaDriver.executeCommand(
-          'cua_active_window',
-          {},
-          { skipPermissionCheck: true },
-        );
-        const w = (winRes.window ?? null) as { appName?: string; title?: string } | null;
-        if (!w) return null;
-        return { appName: w.appName, title: w.title };
+        return screen.getCursorScreenPoint();
       } catch {
-        return null;
+        return { x: 0, y: 0 };
       }
+    },
+    getDisplayForPoint: (pt) => {
+      try {
+        const b = screen.getDisplayNearestPoint({ x: Math.round(pt.x), y: Math.round(pt.y) }).bounds;
+        return { x: b.x, y: b.y, width: b.width, height: b.height };
+      } catch {
+        const area = getActiveDisplayWorkArea();
+        return { x: area.x, y: area.y, width: area.width, height: area.height };
+      }
+    },
+    inspectCursorPoint: async (pt) => {
+      const hit = await screenPickController.inspectPointAt(pt);
+      if (!hit) return null;
+      return {
+        appName: hit.appName,
+        windowTitle: hit.windowTitle,
+        ...(hit.element
+          ? {
+              element: {
+                role: hit.element.role,
+                roleDescription: hit.element.roleDescription,
+                label: hit.element.label,
+                value: hit.element.value,
+                url: hit.element.url,
+              },
+            }
+          : {}),
+      };
     },
   });
+
+  const TEACH_BAR_WIDTH = 440;
+  const TEACH_BAR_HEIGHT = 60;
+
+  const broadcastTeachBarState = () => {
+    const snap = { ...currentTeachBarState };
+    if (teachBarWindow && !teachBarWindow.isDestroyed()) {
+      teachBarWindow.webContents.send(IPC.TEACH_BAR_STATE_CHANGED, snap);
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(IPC.TEACH_BAR_STATE_CHANGED, snap);
+    }
+  };
+
+  const broadcastTeachBarAction = (action: import('../shared/desktop-bridge.js').TeachBarAction) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(IPC.TEACH_BAR_ACTION_EVENT, action);
+    }
+    if (spotlightWindow && !spotlightWindow.isDestroyed()) {
+      spotlightWindow.webContents.send(IPC.TEACH_BAR_ACTION_EVENT, action);
+    }
+    for (const popout of popoutWindows.values()) {
+      if (!popout.isDestroyed()) {
+        popout.webContents.send(IPC.TEACH_BAR_ACTION_EVENT, action);
+      }
+    }
+  };
+
+  const broadcastTeachAnnotateState = () => {
+    const snap = { ...currentTeachAnnotateState };
+    if (teachAnnotateWindow && !teachAnnotateWindow.isDestroyed()) {
+      teachAnnotateWindow.webContents.send(IPC.TEACH_ANNOTATE_STATE_CHANGED, snap);
+    }
+  };
+
+  const ensureTeachBarWindow = async (): Promise<BrowserWindow> => {
+    if (teachBarWindow && !teachBarWindow.isDestroyed()) {
+      return teachBarWindow;
+    }
+    const area = getActiveDisplayWorkArea();
+    const x = teachBarAnchor?.x ?? Math.round(area.x + (area.width - TEACH_BAR_WIDTH) / 2);
+    const y = teachBarAnchor?.y ?? Math.round(area.y + 18);
+    teachBarAnchor = { x, y };
+    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
+    const win = new BrowserWindow({
+      x,
+      y,
+      width: TEACH_BAR_WIDTH,
+      height: TEACH_BAR_HEIGHT,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      focusable: false,
+      ...(overlayWindowType ? { type: overlayWindowType } : {}),
+      skipTaskbar: true,
+      hasShadow: false,
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      roundedCorners: false,
+      acceptFirstMouse: true,
+      show: false,
+      backgroundColor: '#00000000',
+      webPreferences: {
+        preload: preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    attachAuxiliarySkipTaskbarGuards(win);
+    if (process.platform === 'darwin') {
+      win.setAlwaysOnTop(true, 'floating');
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    }
+    win.setIgnoreMouseEvents(true, { forward: true });
+    teachBarWindow = win;
+    attachWindowNavigationAndState(win);
+    win.on('closed', () => {
+      if (teachBarWindow === win) {
+        teachBarWindow = null;
+        teachBarDragSession = null;
+      }
+    });
+    const url = buildRendererAppUrl(resolveBaseAppUrl(), { teachBar: '1' });
+    await win.loadURL(url);
+    return win;
+  };
+
+  const ensureTeachAnnotateWindow = async (): Promise<BrowserWindow> => {
+    if (teachAnnotateWindow && !teachAnnotateWindow.isDestroyed()) {
+      return teachAnnotateWindow;
+    }
+    const cur = (() => {
+      try {
+        return screen.getCursorScreenPoint();
+      } catch {
+        return { x: 0, y: 0 };
+      }
+    })();
+    const bounds = (() => {
+      try {
+        return screen.getDisplayNearestPoint(cur).bounds;
+      } catch {
+        return getActiveDisplayWorkArea();
+      }
+    })();
+    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
+    const win = new BrowserWindow({
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      focusable: true,
+      ...(overlayWindowType ? { type: overlayWindowType } : {}),
+      skipTaskbar: true,
+      hasShadow: false,
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      roundedCorners: false,
+      acceptFirstMouse: true,
+      show: false,
+      backgroundColor: '#00000000',
+      webPreferences: {
+        preload: preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    attachAuxiliarySkipTaskbarGuards(win);
+    if (process.platform === 'darwin') {
+      win.setAlwaysOnTop(true, 'screen-saver');
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    }
+    teachAnnotateWindow = win;
+    attachWindowNavigationAndState(win);
+    win.on('closed', () => {
+      if (teachAnnotateWindow === win) {
+        teachAnnotateWindow = null;
+      }
+    });
+    const url = buildRendererAppUrl(resolveBaseAppUrl(), { teachAnnotate: '1' });
+    await win.loadURL(url);
+    return win;
+  };
+
+  const openTeachAnnotateOverlay = async (
+    patch?: Partial<import('../shared/desktop-bridge.js').DesktopTeachAnnotateState>,
+  ) => {
+    const win = await ensureTeachAnnotateWindow();
+    const cur = (() => {
+      try {
+        return screen.getCursorScreenPoint();
+      } catch {
+        return { x: 0, y: 0 };
+      }
+    })();
+    const bounds = (() => {
+      try {
+        return screen.getDisplayNearestPoint(cur).bounds;
+      } catch {
+        return getActiveDisplayWorkArea();
+      }
+    })();
+    win.setBounds(bounds);
+    currentTeachAnnotateState = {
+      ...currentTeachAnnotateState,
+      ...(patch ?? {}),
+      visible: true,
+    };
+    win.setIgnoreMouseEvents(false);
+    win.show();
+    win.focus();
+    enforceAuxiliaryWindowSkipTaskbar(win);
+    broadcastTeachAnnotateState();
+    return { ...currentTeachAnnotateState };
+  };
+
+  const closeTeachAnnotateOverlay = () => {
+    currentTeachAnnotateState = { ...currentTeachAnnotateState, visible: false };
+    if (teachAnnotateWindow && !teachAnnotateWindow.isDestroyed()) {
+      teachAnnotateWindow.hide();
+    }
+    broadcastTeachAnnotateState();
+  };
+
+  const registerTeachShortcuts = () => {
+    if (teachShortcutsRegistered) return;
+    teachShortcutsRegistered = true;
+    try {
+      globalShortcut.register('Alt+Shift+D', () => {
+        if (currentTeachAnnotateState.visible) {
+          closeTeachAnnotateOverlay();
+        } else {
+          void openTeachAnnotateOverlay({
+            agentId: currentTeachBarState.agentId,
+            agentName: currentTeachBarState.agentName,
+            title: currentTeachBarState.title,
+          });
+        }
+      });
+    } catch {
+      // ignore if shortcut unavailable
+    }
+    try {
+      globalShortcut.register('Alt+Shift+P', () => {
+        broadcastTeachBarAction('capture-step');
+      });
+    } catch {
+      // ignore if shortcut unavailable
+    }
+  };
+
+  const unregisterTeachShortcuts = () => {
+    if (!teachShortcutsRegistered) return;
+    teachShortcutsRegistered = false;
+    for (const acc of ['Alt+Shift+D', 'Alt+Shift+P']) {
+      try {
+        globalShortcut.unregister(acc);
+      } catch {
+        // ignore
+      }
+    }
+  };
 
   const registerSpotlightShortcut = (accel: string): { ok: boolean; error?: string } => {
     const clean = accel.trim() || defaultSpotlightShortcut(process.platform);
@@ -2833,7 +3278,7 @@ async function main(): Promise<void> {
 
   secureIpc.onSync(IPC.BOOT_SNAPSHOT_SYNC, (event): DesktopBootSnapshot => {
     const senderWin = BrowserWindow.fromWebContents(event.sender);
-    let windowRole: 'main' | 'popout' | 'spotlight' | 'desktop-mount' | 'call-bar' | 'workbench-popout' | 'cua-indicator' | 'screen-pick-overlay' | 'floating-approval' = 'main';
+    let windowRole: 'main' | 'popout' | 'spotlight' | 'desktop-mount' | 'call-bar' | 'workbench-popout' | 'cua-indicator' | 'screen-pick-overlay' | 'floating-approval' | 'teach-bar' | 'teach-annotate' = 'main';
     let popoutAgentId: string | null = null;
     let popoutWorkbenchTabId: string | null = null;
     let popoutWorkbenchTitle: string | null = null;
@@ -2843,6 +3288,10 @@ async function main(): Promise<void> {
       windowRole = 'desktop-mount';
     } else if (senderWin && senderWin === callBarWindow) {
       windowRole = 'call-bar';
+    } else if (senderWin && senderWin === teachBarWindow) {
+      windowRole = 'teach-bar';
+    } else if (senderWin && senderWin === teachAnnotateWindow) {
+      windowRole = 'teach-annotate';
     } else if (senderWin && senderWin === cuaIndicatorWindow) {
       windowRole = 'cua-indicator';
     } else if (senderWin && senderWin === floatingApprovalWindow) {
@@ -2941,6 +3390,16 @@ async function main(): Promise<void> {
     IPC_ARG_SCHEMAS[IPC.APP_SET_HW_ACCEL],
     (_event, enabled: boolean) => runtimeSettingsStore.setHardwareAccelerationEnabled(enabled),
   );
+  secureIpc.handleValidated(
+    IPC.APP_SET_CUA_INDICATOR_ENABLED,
+    IPC_ARG_SCHEMAS[IPC.APP_SET_CUA_INDICATOR_ENABLED],
+    async (_event, enabled: boolean) => {
+      const next = await runtimeSettingsStore.setCuaIndicatorEnabled(enabled);
+      cuaIndicatorVisibility.setEnabled(next.cuaIndicatorEnabled !== false);
+      broadcastToAllRenderers(IPC.APP_RUNTIME_PREFS_CHANGED, next);
+      return next;
+    },
+  );
   secureIpc.handle(IPC.APP_GET_OPEN_AT_LOGIN, () => getOpenAtLogin());
   secureIpc.handleValidated(
     IPC.APP_SET_OPEN_AT_LOGIN,
@@ -3033,6 +3492,7 @@ async function main(): Promise<void> {
         broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, account);
         cuaRelay.reconnect();
         void agyRemoteService.start().catch(() => undefined);
+        void workbenchRemoteServiceRef?.start().catch(() => undefined);
         return { ok: true, value: account };
       } catch (err) {
         return serializeRpcFailure(err);
@@ -3070,6 +3530,7 @@ async function main(): Promise<void> {
       broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, account);
       cuaRelay.reconnect();
       agyRemoteService.reconnect();
+      workbenchRemoteServiceRef?.reconnect();
       return account;
     },
   );
@@ -3116,9 +3577,11 @@ async function main(): Promise<void> {
       if (!nextActive) {
         cuaRelay.stop();
         void agyRemoteService.stop().catch(() => undefined);
+        void workbenchRemoteServiceRef?.stop().catch(() => undefined);
       } else {
         cuaRelay.reconnect();
         agyRemoteService.reconnect();
+        workbenchRemoteServiceRef?.reconnect();
       }
     },
   );
@@ -3544,9 +4007,10 @@ async function main(): Promise<void> {
       });
       if (size?.focusable === true) {
         desktopMountMenuOpen = true;
-        desktopMountWindow.setFocusable(true);
+        setAuxiliaryWindowFocusable(desktopMountWindow, true);
         desktopMountWindow.show();
         desktopMountWindow.focus();
+        enforceAuxiliaryWindowSkipTaskbar(desktopMountWindow);
       } else if (size?.focusable === false) {
         desktopMountMenuOpen = false;
         if (desktopMountWindow.isFocused()) {
@@ -3620,23 +4084,45 @@ async function main(): Promise<void> {
   });
 
   // Floating voice call capsule (CallBar)
+  const getCallBarDisplayWorkArea = (anchor: { x: number; y: number } | null) => {
+    if (!anchor) return getActiveDisplayWorkArea();
+    try {
+      return screen.getDisplayNearestPoint({
+        x: Math.round(anchor.x + CALL_BAR_WIDTH / 2),
+        y: Math.round(anchor.y + CALL_BAR_COMPACT_HEIGHT / 2),
+      }).workArea;
+    } catch {
+      return getActiveDisplayWorkArea();
+    }
+  };
+  const setCallBarWindowBounds = (
+    win: BrowserWindow,
+    bounds: { x: number; y: number; width: number; height: number },
+  ) => {
+    if (process.platform === 'win32') {
+      // Avoid Electron Windows HiDPI hit-test drift when resizing a `resizable: false` HWND.
+      win.setResizable(true);
+      win.setBounds(bounds);
+      win.setResizable(false);
+    } else {
+      win.setBounds(bounds);
+    }
+  };
+
   secureIpc.handle(IPC.CALL_BAR_GET, () => ({ ...currentCallBarState }));
   secureIpc.handle(IPC.CALL_BAR_SHOW, async (_event, patch?: Record<string, unknown>) => {
     const win = await ensureCallBarWindow();
     const wasVisible = win.isVisible();
-    currentCallBarState = { ...currentCallBarState, ...(patch ?? {}), visible: true };
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.setBackgroundThrottling(false);
+    }
+    currentCallBarState = createShownCallBarState(
+      currentCallBarState,
+      patch as Partial<typeof currentCallBarState> | undefined,
+      wasVisible,
+    );
     if (!wasVisible) {
-      let area = getActiveDisplayWorkArea();
-      if (callBarAnchor) {
-        try {
-          area = screen.getDisplayNearestPoint({
-            x: Math.round(callBarAnchor.x + CALL_BAR_WIDTH / 2),
-            y: Math.round(callBarAnchor.y + CALL_BAR_COMPACT_HEIGHT / 2),
-          }).workArea;
-        } catch {
-          area = getActiveDisplayWorkArea();
-        }
-      }
+      const area = getCallBarDisplayWorkArea(callBarAnchor);
       const clamped = clampCallBarPosition(
         callBarAnchor?.x,
         callBarAnchor?.y,
@@ -3644,9 +4130,11 @@ async function main(): Promise<void> {
         CALL_BAR_WIDTH,
         CALL_BAR_COMPACT_HEIGHT,
       );
+      callBarDragSession = null;
       callBarAnchor = clamped;
       callBarVerticalAlign = 'top';
-      win.setBounds({
+      setAuxiliaryWindowFocusable(win, false);
+      setCallBarWindowBounds(win, {
         x: clamped.x,
         y: clamped.y,
         width: CALL_BAR_WIDTH,
@@ -3655,18 +4143,22 @@ async function main(): Promise<void> {
       win.setIgnoreMouseEvents(true, { forward: true });
       if (typeof win.showInactive === 'function') win.showInactive();
       else win.show();
+      enforceAuxiliaryWindowSkipTaskbar(win);
     }
     broadcastCallBarState();
     return { ...currentCallBarState };
   });
   secureIpc.handle(IPC.CALL_BAR_HIDE, () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !currentTeachBarState.visible) {
+      mainWindow.webContents.setBackgroundThrottling(true);
+    }
     if (callBarWindow && !callBarWindow.isDestroyed()) {
       callBarDragSession = null;
       if (callBarWindow.isFocused()) {
         callBarWindow.blur();
       }
-      callBarWindow.setFocusable(false);
-      const area = getActiveDisplayWorkArea();
+      setAuxiliaryWindowFocusable(callBarWindow, false);
+      const area = getCallBarDisplayWorkArea(callBarAnchor);
       const clamped = clampCallBarPosition(
         callBarAnchor?.x,
         callBarAnchor?.y,
@@ -3676,21 +4168,16 @@ async function main(): Promise<void> {
       );
       callBarAnchor = clamped;
       callBarVerticalAlign = 'top';
-      callBarWindow.setBounds({
+      setCallBarWindowBounds(callBarWindow, {
         x: clamped.x,
         y: clamped.y,
         width: CALL_BAR_WIDTH,
         height: CALL_BAR_COMPACT_HEIGHT,
       });
+      callBarWindow.setIgnoreMouseEvents(true, { forward: true });
       callBarWindow.hide();
     }
-    currentCallBarState = {
-      ...currentCallBarState,
-      visible: false,
-      transcript: undefined,
-      streamingText: undefined,
-      caption: undefined,
-    };
+    currentCallBarState = createHiddenCallBarState(currentCallBarState);
     broadcastCallBarState();
     return { ...currentCallBarState };
   });
@@ -3707,18 +4194,10 @@ async function main(): Promise<void> {
   secureIpc.handle(
     IPC.CALL_BAR_RESIZE,
     (_event, payload?: { width?: number; height?: number; focusable?: boolean }) => {
-      if (!callBarWindow || callBarWindow.isDestroyed()) return;
+      if (!callBarWindow || callBarWindow.isDestroyed() || !currentCallBarState.visible) return;
       const bounds = callBarWindow.getBounds();
       const anchor = callBarAnchor ?? { x: bounds.x, y: bounds.y };
-      let area = getActiveDisplayWorkArea();
-      try {
-        area = screen.getDisplayNearestPoint({
-          x: Math.round(anchor.x + CALL_BAR_WIDTH / 2),
-          y: Math.round(anchor.y + CALL_BAR_COMPACT_HEIGHT / 2),
-        }).workArea;
-      } catch {
-        area = getActiveDisplayWorkArea();
-      }
+      const area = getCallBarDisplayWorkArea(anchor);
       const next = computeAnchoredCallBarBounds(
         anchor,
         {
@@ -3730,7 +4209,7 @@ async function main(): Promise<void> {
       );
       callBarAnchor = { x: next.anchorX, y: next.anchorY };
       callBarVerticalAlign = next.verticalAlign;
-      callBarWindow.setBounds({
+      setCallBarWindowBounds(callBarWindow, {
         x: next.x,
         y: next.y,
         width: next.width,
@@ -3738,14 +4217,15 @@ async function main(): Promise<void> {
       });
       if (payload?.focusable === true) {
         callBarWindow.setIgnoreMouseEvents(false);
-        callBarWindow.setFocusable(true);
+        setAuxiliaryWindowFocusable(callBarWindow, true);
         callBarWindow.show();
         callBarWindow.focus();
+        enforceAuxiliaryWindowSkipTaskbar(callBarWindow);
       } else if (payload?.focusable === false) {
         if (callBarWindow.isFocused()) {
           callBarWindow.blur();
         }
-        callBarWindow.setFocusable(false);
+        setAuxiliaryWindowFocusable(callBarWindow, false);
       }
       return {
         x: next.x,
@@ -3861,6 +4341,139 @@ async function main(): Promise<void> {
   secureIpc.handle(IPC.VOICE_RESET_VISION_SESSION, (_event, callId?: string) => {
     liveVisionController.reset(callId ?? null);
   });
+
+  // Teach-by-demonstration screen capture, floating bar, and annotation canvas
+  secureIpc.handle(
+    IPC.TEACH_CAPTURE_STEP_FRAME,
+    (_event, params?: { sessionId?: string; trigger?: string; force?: boolean; inspectCursor?: boolean }) =>
+      teachCaptureController.captureStepFrame(params ?? {}),
+  );
+  secureIpc.handle(IPC.TEACH_RESET_SESSION, (_event, sessionId?: string) => {
+    teachCaptureController.reset(sessionId ?? null);
+  });
+  secureIpc.handle(IPC.TEACH_BAR_GET, () => ({ ...currentTeachBarState }));
+  secureIpc.handle(
+    IPC.TEACH_BAR_SHOW,
+    async (_event, patch?: Partial<import('../shared/desktop-bridge.js').DesktopTeachBarState>) => {
+      const win = await ensureTeachBarWindow();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.setBackgroundThrottling(false);
+      }
+      currentTeachBarState = { ...currentTeachBarState, ...(patch ?? {}), visible: true };
+      registerTeachShortcuts();
+      if (!win.isVisible()) {
+        win.setIgnoreMouseEvents(true, { forward: true });
+        if (typeof win.showInactive === 'function') win.showInactive();
+        else win.show();
+        enforceAuxiliaryWindowSkipTaskbar(win);
+      }
+      broadcastTeachBarState();
+      return { ...currentTeachBarState };
+    },
+  );
+  secureIpc.handle(
+    IPC.TEACH_BAR_UPDATE,
+    (_event, patch?: Partial<import('../shared/desktop-bridge.js').DesktopTeachBarState>) => {
+      currentTeachBarState = { ...currentTeachBarState, ...(patch ?? {}) };
+      broadcastTeachBarState();
+      return { ...currentTeachBarState };
+    },
+  );
+  secureIpc.handle(IPC.TEACH_BAR_HIDE, () => {
+    unregisterTeachShortcuts();
+    closeTeachAnnotateOverlay();
+    if (mainWindow && !mainWindow.isDestroyed() && !currentCallBarState.visible) {
+      mainWindow.webContents.setBackgroundThrottling(true);
+    }
+    currentTeachBarState = { ...currentTeachBarState, visible: false };
+    if (teachBarWindow && !teachBarWindow.isDestroyed()) {
+      teachBarDragSession = null;
+      teachBarWindow.setIgnoreMouseEvents(true, { forward: true });
+      teachBarWindow.hide();
+    }
+    broadcastTeachBarState();
+  });
+  secureIpc.handle(IPC.TEACH_BAR_SET_INTERACTIVE, (_event, interactive: boolean) => {
+    if (teachBarWindow && !teachBarWindow.isDestroyed()) {
+      teachBarWindow.setIgnoreMouseEvents(!interactive, { forward: true });
+    }
+  });
+  secureIpc.handle(IPC.TEACH_BAR_DRAG_START, () => {
+    if (!teachBarWindow || teachBarWindow.isDestroyed()) return;
+    teachBarWindow.setIgnoreMouseEvents(false);
+    const cur = screen.getCursorScreenPoint();
+    const bounds = teachBarWindow.getBounds();
+    teachBarDragSession = {
+      startCursorX: cur.x,
+      startCursorY: cur.y,
+      startWinX: bounds.x,
+      startWinY: bounds.y,
+    };
+  });
+  secureIpc.on(IPC.TEACH_BAR_DRAG_MOVE, () => {
+    if (!teachBarDragSession || !teachBarWindow || teachBarWindow.isDestroyed()) return;
+    const cur = screen.getCursorScreenPoint();
+    const rawX = teachBarDragSession.startWinX + (cur.x - teachBarDragSession.startCursorX);
+    const rawY = teachBarDragSession.startWinY + (cur.y - teachBarDragSession.startCursorY);
+    teachBarAnchor = { x: Math.round(rawX), y: Math.round(rawY) };
+    teachBarWindow.setPosition(teachBarAnchor.x, teachBarAnchor.y, false);
+  });
+  secureIpc.handle(IPC.TEACH_BAR_DRAG_END, () => {
+    teachBarDragSession = null;
+  });
+  secureIpc.handle(
+    IPC.TEACH_BAR_ACTION,
+    (_event, action: import('../shared/desktop-bridge.js').TeachBarAction) => {
+      if (action === 'open-annotate') {
+        void openTeachAnnotateOverlay({
+          agentId: currentTeachBarState.agentId,
+          agentName: currentTeachBarState.agentName,
+          title: currentTeachBarState.title,
+        });
+        return;
+      }
+      broadcastTeachBarAction(action);
+    },
+  );
+  secureIpc.handle(IPC.TEACH_ANNOTATE_GET, () => ({ ...currentTeachAnnotateState }));
+  secureIpc.handle(
+    IPC.TEACH_ANNOTATE_OPEN,
+    (_event, patch?: Partial<import('../shared/desktop-bridge.js').DesktopTeachAnnotateState>) =>
+      openTeachAnnotateOverlay(patch),
+  );
+  secureIpc.handle(IPC.TEACH_ANNOTATE_CLOSE, () => {
+    closeTeachAnnotateOverlay();
+  });
+  secureIpc.handle(
+    IPC.TEACH_ANNOTATE_SUBMIT,
+    async (_event, payload: import('../shared/desktop-bridge.js').DesktopTeachAnnotateSubmitPayload) => {
+      closeTeachAnnotateOverlay();
+      await new Promise((r) => setTimeout(r, 60));
+      const shot = await teachCaptureController.captureStepFrame({
+        force: true,
+        trigger: 'annotation',
+        inspectCursor: true,
+      });
+      const merged = {
+        ...payload,
+        ...(shot.imageDataUrl ? { baseImageDataUrl: shot.imageDataUrl } : {}),
+        ...(shot.cursor ? { cursor: shot.cursor } : {}),
+        ...(shot.note ? { note: shot.note } : {}),
+        capturedAtMs: shot.capturedAtMs,
+      };
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC.TEACH_ANNOTATE_SUBMITTED, merged);
+      }
+      if (spotlightWindow && !spotlightWindow.isDestroyed()) {
+        spotlightWindow.webContents.send(IPC.TEACH_ANNOTATE_SUBMITTED, merged);
+      }
+      for (const popout of popoutWindows.values()) {
+        if (!popout.isDestroyed()) {
+          popout.webContents.send(IPC.TEACH_ANNOTATE_SUBMITTED, merged);
+        }
+      }
+    },
+  );
 
   // Spotlight custom shortcut + cursor follow prefs + resize + click-through + drag
   secureIpc.handle(IPC.SPOTLIGHT_RESIZE, (_event, size?: { width?: number; height?: number }) => {
@@ -4189,10 +4802,11 @@ async function main(): Promise<void> {
         const key = `${c.domain}\t${c.path}\t${c.name}`;
         if (seen.has(key)) continue;
         seen.add(key);
+        const secure = Boolean(c.secure);
         const sameSite =
           c.sameSite === 'strict'
             ? 'Strict'
-            : c.sameSite === 'no_restriction'
+            : c.sameSite === 'no_restriction' && secure
               ? 'None'
               : 'Lax';
         cookies.push({
@@ -4200,7 +4814,7 @@ async function main(): Promise<void> {
           value: c.value,
           domain: c.domain ?? domain,
           path: c.path ?? '/',
-          secure: Boolean(c.secure),
+          secure,
           httpOnly: Boolean(c.httpOnly),
           sameSite,
           ...(typeof c.expirationDate === 'number' && c.expirationDate > 0
@@ -4376,10 +4990,10 @@ async function main(): Promise<void> {
     (_event, actionOrTool, args) => cuaDriver.executeCommand(actionOrTool, args ?? {}),
   );
   secureIpc.handleValidated(IPC.CUA_SCREENSHOT, IPC_ARG_SCHEMAS[IPC.CUA_SCREENSHOT], (_event, opts) =>
-    cuaDriver.executeCommand('cua_screenshot', opts ?? {}),
+    cuaDriver.executeCommand('cua_screenshot', opts ?? {}, { silent: true }),
   );
   secureIpc.handleValidated(IPC.CUA_UI_TREE, IPC_ARG_SCHEMAS[IPC.CUA_UI_TREE], (_event, opts) =>
-    cuaDriver.executeCommand('cua_ui_tree', opts ?? {}),
+    cuaDriver.executeCommand('cua_ui_tree', opts ?? {}, { silent: true }),
   );
   secureIpc.handle(IPC.CUA_ACTION_LOG, () => cuaDriver.getActionLog());
   secureIpc.handleValidated(IPC.CUA_EMERGENCY_STOP, IPC_ARG_SCHEMAS[IPC.CUA_EMERGENCY_STOP], (_event, reason) =>
@@ -4389,9 +5003,47 @@ async function main(): Promise<void> {
 
   secureIpc.handle(IPC.CODEX_STATUS, () => probeCodexCli());
 
-  const codingWorkbench = new CodingWorkbenchService(app.getPath('userData'), (event) => {
-    broadcastToAllRenderers(IPC.WORKBENCH_EVENT, event);
+  const codingWorkbench = new CodingWorkbenchService(
+    app.getPath('userData'),
+    (event) => {
+      broadcastToAllRenderers(IPC.WORKBENCH_EVENT, event);
+    },
+    {
+      getMcpInjectionConfig: async () => {
+        const creds = await credentialStore.getCredentials();
+        if (!creds?.account?.gatewayUrl || !creds.token) return null;
+        return {
+          url: `${creds.account.gatewayUrl.replace(/\/+$/, '')}/mcp`,
+          token: creds.token,
+          name: 'rokbot',
+        };
+      },
+      onLifecycleEvent: (ev) => {
+        workbenchRemoteServiceRef?.notifyLifecycleEvent(ev);
+      },
+    },
+  );
+  const workbenchRemoteService = new DesktopCodingWorkbenchRemoteService({
+    machineId: clientDeviceId,
+    label: os.hostname(),
+    preferredPort: 18998,
+    service: codingWorkbench,
+    pickDirectory: async () => {
+      const res = await dialog.showOpenDialog({
+        properties: ['openDirectory'],
+        title: '选择项目文件夹',
+      });
+      if (res.canceled || !res.filePaths[0]) return null;
+      return res.filePaths[0];
+    },
+    getAccount: async () => {
+      const creds = await credentialStore.getCredentials();
+      if (!creds) return null;
+      return { id: creds.account.id, gatewayUrl: creds.account.gatewayUrl, token: creds.token };
+    },
+    getTailcatBaseUrl: () => tailcat.getLocalBaseUrl(),
   });
+  workbenchRemoteServiceRef = workbenchRemoteService;
   secureIpc.handle(IPC.WORKBENCH_SNAPSHOT, () => codingWorkbench.getSnapshot());
   secureIpc.handleValidated(IPC.WORKBENCH_DETECT_ENGINES, IPC_ARG_SCHEMAS[IPC.WORKBENCH_DETECT_ENGINES], (_e, force) =>
     codingWorkbench.detectEngines(Boolean(force)),
@@ -4439,7 +5091,10 @@ async function main(): Promise<void> {
   secureIpc.handleValidated(IPC.WORKBENCH_RUN_COMMAND, IPC_ARG_SCHEMAS[IPC.WORKBENCH_RUN_COMMAND], (_e, payload) =>
     codingWorkbench.runCommand(payload.threadId, payload.command),
   );
-  app.once('before-quit', () => codingWorkbench.dispose());
+  app.once('before-quit', () => {
+    void workbenchRemoteService.stop().catch(() => undefined);
+    codingWorkbench.dispose();
+  });
 
   secureIpc.handle(IPC.TAILCAT_STATUS, () => tailcat.getStatus());
   secureIpc.handleValidated(
@@ -4459,10 +5114,26 @@ async function main(): Promise<void> {
     },
   );
 
+  secureIpc.handle(IPC.MCP_BRIDGE_DETECT, () => detectLocalMcpClients());
+  secureIpc.handleValidated(IPC.MCP_BRIDGE_INSTALL, IPC_ARG_SCHEMAS[IPC.MCP_BRIDGE_INSTALL], (_e, payload) => {
+    const res = installLocalMcpClient({
+      toolId: payload.toolId,
+      mcpUrl: payload.mcpUrl,
+      token: payload.token,
+      mode: payload.mode,
+    });
+    return { ...res, clients: detectLocalMcpClients() };
+  });
+  secureIpc.handleValidated(IPC.MCP_BRIDGE_UNINSTALL, IPC_ARG_SCHEMAS[IPC.MCP_BRIDGE_UNINSTALL], (_e, payload) => {
+    const res = uninstallLocalMcpClient(payload.toolId);
+    return { ...res, clients: detectLocalMcpClients() };
+  });
+
   tailcat.setOnReady(() => {
     hostBridge.restartStreams();
     cuaRelay.reconnect();
     agyRemoteService.reconnect();
+    workbenchRemoteServiceRef?.reconnect();
   });
   tailcat.setOnUnhealthy(() => {
     void refreshTailcatLinkFromHost({ force: true, minIntervalMs: 15_000 });
@@ -5134,6 +5805,7 @@ async function main(): Promise<void> {
         void cuaRelay.registerNow().catch(() => undefined);
         cuaRelay.start();
         void agyRemoteService.start().catch(() => undefined);
+        void workbenchRemoteServiceRef?.start().catch(() => undefined);
       }
     });
   }
@@ -5150,8 +5822,10 @@ async function main(): Promise<void> {
       blurIdleTimer = null;
     }
     updater.stopPeriodicChecks();
+    cuaIndicatorVisibility.dispose();
     cuaRelay.stop();
     void agyRemoteService.stop();
+    void workbenchRemoteServiceRef?.stop().catch(() => undefined);
     void stablePluginProxy.stop();
     hostBridge.stopAllStreams();
     hostBridge.disposeVoiceProxy();

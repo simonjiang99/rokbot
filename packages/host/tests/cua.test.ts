@@ -423,4 +423,72 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     const singleRes = await singlePromise;
     expect(singleRes.ok).toBe(true);
   });
+
+  it('clears stale updateError when a desktop computer reconnects with a newer appVersion without an active update command', () => {
+    const admin = server.db.getUserByUsername('admin')!;
+    server.cuaRelay.registerComputer(
+      { id: 'desk-linux-upg', label: 'Linux Box', platform: 'linux', appVersion: '0.1.25' },
+      admin.id,
+    );
+    server.cuaRelay.recordComputerUpdateStatus('desk-linux-upg', {
+      state: 'error',
+      error: 'In-app auto-update is not implemented for platform: linux',
+    });
+    const before = server.cuaRelay.getComputer('desk-linux-upg');
+    expect(before?.updateError).toBe('In-app auto-update is not implemented for platform: linux');
+    expect(before?.updateState).toBe('error');
+
+    // Reconnecting at the same version preserves the error.
+    server.cuaRelay.registerComputer(
+      { id: 'desk-linux-upg', label: 'Linux Box', platform: 'linux', appVersion: '0.1.25' },
+      admin.id,
+    );
+    expect(server.cuaRelay.getComputer('desk-linux-upg')?.updateError).toBe(
+      'In-app auto-update is not implemented for platform: linux',
+    );
+
+    // Manually upgrading to v0.2.0 clears the stale error and resets failed/error updateState.
+    const after = server.cuaRelay.registerComputer(
+      { id: 'desk-linux-upg', label: 'Linux Box', platform: 'linux', appVersion: '0.2.0' },
+      admin.id,
+    );
+    expect(after.appVersion).toBe('0.2.0');
+    expect(after.updateError).toBeNull();
+    expect(after.updateState).toBe('idle');
+  });
+
+  it('propagates agentId and conversationAgentId onto pending CUA commands', async () => {
+    const admin = server.db.listUsers().find((u) => u.role === 'admin')!;
+    await fetch(`${server.url}/local/computers/register`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'desk-attr', label: 'Attributed Mac', platform: 'darwin', cuaEnabled: true }),
+    });
+
+    const cmdPromise = server.cuaRelay.dispatchCommand('desk-attr', 'displays', {}, 5000, {
+      userId: admin.id,
+      role: 'admin',
+      agentId: 'bot-worker',
+      conversationAgentId: 'group-room-1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const pendRes = await fetch(`${server.url}/local/computers/desk-attr/cua/pending`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const pendJson = (await pendRes.json()) as {
+      commands: { requestId: string; agentId?: string; conversationAgentId?: string }[];
+    };
+    expect(pendJson.commands).toHaveLength(1);
+    expect(pendJson.commands[0]!.agentId).toBe('bot-worker');
+    expect(pendJson.commands[0]!.conversationAgentId).toBe('group-room-1');
+
+    await fetch(`${server.url}/local/computers/desk-attr/cua/result`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: pendJson.commands[0]!.requestId, result: { ok: true, action: 'displays' } }),
+    });
+    const res = await cmdPromise;
+    expect(res.ok).toBe(true);
+  });
 });

@@ -13,10 +13,112 @@ export interface ChangelogRelease {
   date: string;
   highlightsZh: string[];
   highlightsEn: string[];
+  highlightsByLocale?: Record<string, string[]>;
   items?: TaggedHighlight[];
 }
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '0.3.0',
+    date: '2026-12-28',
+    highlightsZh: [
+      '双脑前台默认开启与并行加速：主从模式（dualBrainFrontdesk）现已默认开启，更新后直接生效（管理后台可随时关闭）；主线程专注即时沟通与轻量问答，重任务并发派发至独立后台线程并在派单后单轮自动收尾，路由提示改为持久化隐藏锚点不破坏 KV 缓存（#427、#442、#449）。',
+      '跨轮 KV 缓存稳定化与 Harness v3：引入 dsh 启发式上下文增量、热压缩、规范化工具与分叉子代理策略，消除缓存悬崖并恢复语音缓存命中；升级只读并发、结果落盘、持久化恢复、ToolSearch、Plan Mode、Goal/Ralph 循环与多上下文独立压缩（#416、#419、#422、#431、#435、#440）。',
+      '主动语音来电与全端语音革新：支持可选 Bot 主动来电弹窗与后台唤醒（#443）；隔离语音工作线程防止阻塞与重复播报（#434）；新增 Watch-Along 屏幕记忆与边讲边画演示教学录屏（#438）；语音备忘录支持流式占位与合成就绪自动播放（#426、#451），打断说话完整保留 ASR 开口词（#441），并统一 /model 语音媒体注册表（#407）。',
+      'Memory v2、Vault 与统一 MCP / 编码工作台：支持 Memory v2 自动提取、Auto Dream 与外部记忆提供商（Mem0 / Supermemory / Honcho / Hindsight）及 Vault 密钥重复编辑（#447）；统一 MCP 桥接、跨工具交接与 ACP 编码工作台引擎（#414、#430）；接入 trycua cua-driver 后台无感 CUA（#411、#413）。',
+      '小组件、灵动岛与稳定性修复：统一任务胶囊 / 小组件 / 实时活动并新增样式定制预览（#429、#444）；后台任务期间左下角动态 Bot 常驻并去除弹窗闪烁（#433、#439、#450）；修复后台视频/文件产物交付（#450）、未读角标自动对账（#446）、Favicon 抖动（#452）、图表悬停抖动（#448）与 Markdown 表格滚动条（#409、#410）。',
+    ],
+    highlightsEn: [
+      'Dual-Brain Frontdesk Default-ON & Parallel Dispatch: Dual-brain orchestration (dualBrainFrontdesk) is now enabled by default and active immediately after upgrading (toggleable in Admin UI); dispatches heavy work to parallel non-blocking worker threads (1-call auto-end) with persisted anchored lane hints preserving KV cache stability (#427, #442, #449).',
+      'KV Cache Stabilization & Harness v3: Ships dsh-inspired context deltas, warm compaction, canonical tool ordering, and forked subagents to eliminate cache cliffs and restore voice cache hits; upgrades read-only concurrency, spill-to-disk, durable resume, ToolSearch, Plan Mode, Goal/Ralph loops, and multi-thread context windows with scoped compaction (#416, #419, #422, #431, #435, #440).',
+      'Proactive Incoming Calls & Voice Overhaul: Adds opt-in Bot-initiated voice calls with popups and background wake-up (#443), isolated voice workers (#434), Watch-Along screen memory and Teach-by-Demonstration recording (#438), streaming voice memo bubbles with auto-play on synthesis ready (#426, #451), barge-in ASR preservation (#441), and a unified /model voice & media registry (#407).',
+      'Memory v2, Vault & Unified MCP / Coding Workbench: Adds Memory v2 auto-extraction, Auto Dream, external providers (Mem0/Supermemory/Honcho/Hindsight), and repeatable Vault secret editing (#447); ships unified MCP bridge, ACP workbench engine, and coding-workbench plugin (#414, #430); integrates trycua cua-driver background CUA (#411, #413).',
+      'Widgets, Live Activities & Reliability Fixes: Unifies Task Capsule, Smart Widgets, and Live Activities with style preview and quick pin (#429, #444); keeps the living bottom-left Bot visible during background work without popover flicker (#433, #439, #450); fixes worker video/file delivery (#450), activity inbox unread badges (#446), favicon flicker (#452), chart hover jitter (#448), and Markdown table scrollbars (#409, #410).',
+    ],
+    items: [
+      {
+        zh: '双脑前台（主从模式）现已默认开启（管理后台可随时关闭），支持并行非阻塞派单、可选 JEV 决策路由、4 向 + NEW_TASK 运行中插话，并持久化路由锚点保护跨轮 KV 缓存（#427、#442、#449）。',
+        en: 'Dual-brain frontdesk is now enabled by default (toggleable in Admin UI) with parallel non-blocking dispatch, optional JEV routing, 4-way + NEW_TASK interjection, and persisted lane hints preserving KV cache stability (#427, #442, #449).',
+        platforms: ['all'],
+      },
+      {
+        zh: '消除跨轮 KV 缓存悬崖，新增上下文增量、热压缩、规范化工具与多上下文线程独立检查/压缩/角色化用量统计（#415、#416、#431、#435、#440）。',
+        en: 'Eliminates cross-turn KV cache cliffs with context deltas, warm compaction, canonical tools, and multi-thread context inspection/compaction/analytics (#415, #416, #431, #435, #440).',
+        platforms: ['all'],
+      },
+      {
+        zh: '新增可选 Bot 主动语音来电、隔离语音工作线程、Watch-Along 屏幕记忆、边讲边画演示教学录屏、Barge-in ASR 保留与语音备忘录自动播放（#426、#434、#438、#441、#443、#451）。',
+        en: 'Adds opt-in proactive Bot calls, isolated voice workers, Watch-Along screen memory, Teach-by-Demo recording, barge-in ASR preservation, and voice memo auto-play (#426, #434, #438, #441, #443, #451).',
+        platforms: ['all'],
+      },
+      {
+        zh: '新增 Memory v2 自动提取、外部记忆提供商与 Vault 密钥重复编辑（#447）；统一 MCP 桥接、ACP 编码工作台与后台无感 CUA（trycua cua-driver）（#411、#413、#414、#430）。',
+        en: 'Adds Memory v2 auto-extraction, external memory providers, repeatable Vault secret editing (#447), unified MCP bridge, ACP workbench, and trycua cua-driver CUA (#411, #413, #414, #430).',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复后台任务视频/文件产物交付、未读角标自动对账与自然第一人称话术，后台任务期间左下角动态 Bot 常驻（#446、#450）。',
+        en: 'Fixes worker video/file artifact delivery, activity inbox unread reconciliation, and first-person voice, keeping the living Bot visible during background work (#446, #450).',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复行内链接 Favicon 水平闪烁（#452）、图表悬停抖动（#448）、Markdown 裸 <br> 与表格滚动条/全屏弹窗适配（#409、#410）。',
+        en: 'Fixes inline link favicon horizontal flicker (#452), chart hover jitter (#448), bare <br> line breaks, and Markdown table scrollbars/modals (#409, #410).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '改进 Windows 麦克风拾音、AGC、设备选择、STT 语言处理与 CUA UTF-8 编码（#428、#434）。',
+        en: 'Improves Windows mic pickup, AGC, device selection, STT language handling, and CUA UTF-8 encoding (#428, #434).',
+        platforms: ['win'],
+      },
+    ],
+  },
+  {
+    version: '0.2.1',
+    date: '2026-12-27',
+    highlightsZh: [
+      'Host v0.2.1 新增智能旋转桌面小组件数据接口（GET /local/widget/deck）、灵动岛与实时任务状态推送，以及移动端四维网络诊断与手动重连错误反馈支持。',
+      '新增 Google / OpenAI / System-One 多厂商 Decisions 决策模型适配（#393）；修复 VNC 顶层桥接浮层与跨模式共享浏览器状态同步（#400）。',
+      '修复 Host 无感重启时的 HTTP 长连接死锁（#395）以及 Box 镜像摘要一致时的重复更新循环（#397），并优化桌面端 CUA 指示器按长任务门控与独立「原生电脑控制」设置。',
+    ],
+    highlightsEn: [
+      'Host v0.2.1 adds the smart rotating home-screen widget deck API (GET /local/widget/deck), Dynamic Island & Live Updates push support, and 4-category mobile network diagnostics with humanized reconnect error feedback.',
+      'Adds multi-vendor Google / OpenAI / System-One Decisions model adapters (#393) and fixes VNC parent-origin bridge overlays and cross-mode shared browser sync (#400).',
+      'Prevents seamless Host restart deadlocks on open HTTP sockets (#395), stops Box manifest update loops when digests match (#397), and gates desktop CUA indicators to long-running Bot-scoped tasks with standalone Native Computer Control settings.',
+    ],
+    items: [
+      {
+        zh: 'Host v0.2.1 新增智能旋转桌面小组件数据接口（GET /local/widget/deck）、灵动岛与实时任务状态推送，以及四维网络诊断与手动重连错误反馈支持。',
+        en: 'Host v0.2.1 adds the smart rotating home-screen widget deck API (GET /local/widget/deck), Dynamic Island & Live Updates push support, and 4-category network diagnostics with humanized reconnect feedback.',
+        platforms: ['all'],
+      },
+      {
+        zh: '新增 Google / OpenAI / System-One 多厂商 Decisions 决策模型适配（#393）；修复 VNC 顶层桥接浮层与跨模式共享浏览器状态同步（#400）。',
+        en: 'Adds Google / OpenAI / System-One Decisions model adapters (#393) and fixes VNC parent-origin bridge overlays and cross-mode shared browser sync (#400).',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复 Host 无感重启时的 HTTP 长连接死锁（#395）以及 Box 镜像摘要一致时的重复更新循环（#397）。',
+        en: 'Prevents seamless Host restart deadlocks on open HTTP sockets (#395) and stops Box manifest update loops when digests match (#397).',
+        platforms: ['all'],
+      },
+      {
+        zh: '桌面端 CUA 指示器按长任务与 Bot 维度精准门控，并拆出独立「原生电脑控制」设置面板。',
+        en: 'Desktop CUA indicators are now gated to long-running Bot-scoped tasks with a standalone Native Computer Control settings panel.',
+        platforms: ['desktop'],
+      },
+      {
+        zh: '修复 Windows 悬浮按钮在任务栏显示为独立窗口的问题。',
+        en: 'Fixes the Windows floating button appearing as a separate taskbar window.',
+        platforms: ['win'],
+      },
+      {
+        zh: '为 v0.2.0 之前的 Linux 桌面客户端提供明确的手动升级引导提示（#396）。',
+        en: 'Prompts manual upgrade guidance for pre-v0.2.0 Linux desktop clients (#396).',
+        platforms: ['linux'],
+      },
+    ],
+  },
   {
     version: '0.2.0',
     date: '2026-12-27',
@@ -690,28 +792,80 @@ export async function fetchRemoteChangelogRelease(
     if (!res.ok) return null;
     const data = (await res.json()) as {
       updatedAt?: string;
-      win?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
-      mac?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
-      linux?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
-      web?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
+      win?: {
+        versionName?: string;
+        version?: string;
+        releaseNotes?: string;
+        notes?: string;
+        releaseNotesZh?: string;
+        releaseNotesEn?: string;
+        releaseNotesByLocale?: Record<string, string>;
+        publishedAt?: string;
+      };
+      mac?: {
+        versionName?: string;
+        version?: string;
+        releaseNotes?: string;
+        notes?: string;
+        releaseNotesZh?: string;
+        releaseNotesEn?: string;
+        releaseNotesByLocale?: Record<string, string>;
+        publishedAt?: string;
+      };
+      linux?: {
+        versionName?: string;
+        version?: string;
+        releaseNotes?: string;
+        notes?: string;
+        releaseNotesZh?: string;
+        releaseNotesEn?: string;
+        releaseNotesByLocale?: Record<string, string>;
+        publishedAt?: string;
+      };
+      web?: {
+        versionName?: string;
+        version?: string;
+        releaseNotes?: string;
+        notes?: string;
+        releaseNotesZh?: string;
+        releaseNotesEn?: string;
+        releaseNotesByLocale?: Record<string, string>;
+        publishedAt?: string;
+      };
     };
     const pick = platform
       ? data?.[platform]
-      : data?.win?.releaseNotes || data?.win?.notes
+      : data?.win?.releaseNotes || data?.win?.notes || data?.win?.releaseNotesZh || data?.win?.releaseNotesEn
         ? data.win
         : data?.mac;
     const versionRaw = pick?.versionName || pick?.version;
-    const notesRaw = pick?.releaseNotes || pick?.notes;
-    if (!versionRaw || !notesRaw) return null;
-    const bullets = filterBulletsForPlatform(splitNotesToBullets(notesRaw), platform);
-    if (bullets.length === 0) return null;
+    const byLocaleRaw =
+      pick?.releaseNotesByLocale && typeof pick.releaseNotesByLocale === 'object' && !Array.isArray(pick.releaseNotesByLocale)
+        ? pick.releaseNotesByLocale
+        : undefined;
+    const notesRaw = pick?.releaseNotes || pick?.notes || '';
+    const zhRaw = pick?.releaseNotesZh || byLocaleRaw?.['zh-CN'] || byLocaleRaw?.zh || notesRaw;
+    const enRaw = pick?.releaseNotesEn || byLocaleRaw?.en || notesRaw;
+    if (!versionRaw || (!zhRaw && !enRaw && !notesRaw)) return null;
+    const zhBullets = filterBulletsForPlatform(splitNotesToBullets(zhRaw || enRaw), platform);
+    const enBullets = filterBulletsForPlatform(splitNotesToBullets(enRaw || zhRaw), platform);
+    if (zhBullets.length === 0 && enBullets.length === 0) return null;
+    const highlightsByLocale: Record<string, string[]> = {};
+    if (byLocaleRaw) {
+      for (const [loc, text] of Object.entries(byLocaleRaw)) {
+        if (typeof text !== 'string' || !text.trim()) continue;
+        const b = filterBulletsForPlatform(splitNotesToBullets(text), platform);
+        if (b.length > 0) highlightsByLocale[loc] = b;
+      }
+    }
     const dateRaw = pick?.publishedAt || data?.updatedAt || '';
     const dateMatch = /^\d{4}-\d{2}-\d{2}/.exec(dateRaw);
     return {
       version: normalizeVersion(versionRaw),
       date: dateMatch ? dateMatch[0] : '',
-      highlightsZh: bullets,
-      highlightsEn: bullets,
+      highlightsZh: zhBullets.length > 0 ? zhBullets : enBullets,
+      highlightsEn: enBullets.length > 0 ? enBullets : zhBullets,
+      ...(Object.keys(highlightsByLocale).length > 0 ? { highlightsByLocale } : {}),
     };
   } catch {
     return null;

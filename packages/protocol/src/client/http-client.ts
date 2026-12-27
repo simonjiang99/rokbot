@@ -38,6 +38,8 @@ import {
   type UserProfile,
 } from '../schemas/common.js';
 import {
+  ActiveIncomingCallResponseSchema,
+  type ActiveIncomingCallResponse,
   AutomationRunsPageSchema,
   type AutomationRunsPage,
   AutomationSummarySchema,
@@ -127,6 +129,20 @@ import {
   type SecretMutationResponse,
   type UpdateSecretRequest,
 } from '../schemas/vault.js';
+import {
+  type CreateMemoryItemRequest,
+  MemoryDocumentResponseSchema,
+  type MemoryDocumentResponse,
+  MemoryDreamResponseSchema,
+  type MemoryDreamResponse,
+  MemoryExtractResponseSchema,
+  type MemoryExtractResponse,
+  MemoryItemMutationResponseSchema,
+  type MemoryItemMutationResponse,
+  MemoryItemsListResponseSchema,
+  type MemoryItemsListResponse,
+  type UpdateMemoryItemRequest,
+} from '../schemas/memory.js';
 import {
   type ExportBotTemplateRequest,
   type ImportBotTemplateRequest,
@@ -1016,6 +1032,35 @@ export class HostHttpClient {
     });
   }
 
+  getActiveIncomingCall(options?: RequestOptions): Promise<ActiveIncomingCallResponse> {
+    return this.request('GET', '/local/voice/incoming', {
+      ...options,
+      schema: ActiveIncomingCallResponseSchema,
+    });
+  }
+
+  respondIncomingCall(
+    callId: string,
+    action: 'accept' | 'decline',
+    options?: RequestOptions,
+  ): Promise<{ ok: boolean; callId: string; status: string }> {
+    return this.request('POST', `/local/voice/incoming/${encodeURIComponent(callId)}/respond`, {
+      ...options,
+      body: { action },
+    });
+  }
+
+  triggerProactiveCall(
+    agentId: string,
+    body: { reason?: string; openingLine?: string; urgent?: boolean; test?: boolean } = {},
+    options?: RequestOptions,
+  ): Promise<unknown> {
+    return this.request('POST', `/local/agents/${encodeURIComponent(agentId)}/proactive-call`, {
+      ...options,
+      body,
+    });
+  }
+
   transcribeAudio(
     body: VoiceTranscriptionRequest,
     options?: RequestOptions,
@@ -1426,6 +1471,80 @@ export class HostHttpClient {
 
   deleteSecret(id: string, options?: RequestOptions): Promise<{ ok: boolean; id: string }> {
     return this.request('DELETE', `/local/secrets/${encodeURIComponent(id)}`, { ...options });
+  }
+
+  // Memory v2 APIs
+  getUserMemory(options?: RequestOptions): Promise<MemoryDocumentResponse> {
+    return this.request('GET', '/local/memory', {
+      ...options,
+      schema: MemoryDocumentResponseSchema,
+    });
+  }
+
+  updateUserMemory(content: string, options?: RequestOptions): Promise<MemoryDocumentResponse> {
+    return this.request('PUT', '/local/memory', {
+      ...options,
+      body: { content },
+      schema: MemoryDocumentResponseSchema,
+    });
+  }
+
+  listMemoryItems(
+    query: { scope?: string; agentId?: string; status?: string; category?: string; limit?: number } = {},
+    options?: RequestOptions,
+  ): Promise<MemoryItemsListResponse> {
+    return this.request('GET', '/local/memory/items', {
+      ...options,
+      query,
+      schema: MemoryItemsListResponseSchema,
+    });
+  }
+
+  createMemoryItem(body: CreateMemoryItemRequest, options?: RequestOptions): Promise<MemoryItemMutationResponse> {
+    return this.request('POST', '/local/memory/items', {
+      ...options,
+      body,
+      schema: MemoryItemMutationResponseSchema,
+    });
+  }
+
+  updateMemoryItem(id: string, body: UpdateMemoryItemRequest, options?: RequestOptions): Promise<MemoryItemMutationResponse> {
+    return this.request('PATCH', `/local/memory/items/${encodeURIComponent(id)}`, {
+      ...options,
+      body,
+      schema: MemoryItemMutationResponseSchema,
+    });
+  }
+
+  deleteMemoryItem(id: string, options?: RequestOptions): Promise<{ ok: boolean; id: string }> {
+    return this.request('DELETE', `/local/memory/items/${encodeURIComponent(id)}`, { ...options });
+  }
+
+  extractAgentMemory(agentId: string, options?: RequestOptions): Promise<MemoryExtractResponse> {
+    return this.request('POST', `/local/agents/${encodeURIComponent(agentId)}/memory/extract`, {
+      ...options,
+      body: {},
+      schema: MemoryExtractResponseSchema,
+    });
+  }
+
+  setAgentMemoryLearnEnabled(
+    agentId: string,
+    learnEnabled: boolean,
+    options?: RequestOptions,
+  ): Promise<{ ok: boolean; agentId: string; learnEnabled: boolean }> {
+    return this.request('PATCH', `/local/agents/${encodeURIComponent(agentId)}/memory/settings`, {
+      ...options,
+      body: { learnEnabled },
+    });
+  }
+
+  runMemoryDream(agentId?: string, options?: RequestOptions): Promise<MemoryDreamResponse> {
+    return this.request('POST', '/local/memory/dream', {
+      ...options,
+      body: agentId ? { agentId, force: true } : { force: true },
+      schema: MemoryDreamResponseSchema,
+    });
   }
 
   getMainAgent(options?: RequestOptions): Promise<MainAgentResponse> {

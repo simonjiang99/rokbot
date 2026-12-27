@@ -119,7 +119,9 @@ sealed interface HostEvent {
         val versionName: String?,
         val versionCode: Long?,
         val downloadUrl: String?,
-        val releaseNotes: String?
+        val releaseNotes: String?,
+        val releaseNotesZh: String? = null,
+        val releaseNotesEn: String? = null
     ) : HostEvent
     data class ActivityInboxChanged(val action: String?, val itemId: String?, val agentId: String?) : HostEvent
     data class VoiceCallNudge(
@@ -127,6 +129,22 @@ sealed interface HostEvent {
         val callId: String?,
         val reason: String?,
         val label: String?
+    ) : HostEvent
+    data class IncomingVoiceCall(
+        val action: String,
+        val callId: String,
+        val agentId: String,
+        val agentName: String?,
+        val agentTitle: String?,
+        val avatarColor: String?,
+        val avatarShape: String?,
+        val avatarStyle: String?,
+        val avatarUrl: String?,
+        val reason: String?,
+        val openingLine: String?,
+        val urgent: Boolean,
+        val createdAtMs: Long,
+        val expiresAtMs: Long
     ) : HostEvent
     data class InvalidateChannel(val channel: String, val agentId: String?) : HostEvent
     data class VoiceTransferred(
@@ -291,7 +309,9 @@ object HostEventDecoder {
                     ?: obj?.get("url")?.jsonPrimitive?.contentOrNull
                 val releaseNotes = obj?.get("releaseNotes")?.jsonPrimitive?.contentOrNull
                     ?: obj?.get("notes")?.jsonPrimitive?.contentOrNull
-                HostEvent.AppUpdateAvailable(platform, versionName, versionCode, downloadUrl, releaseNotes)
+                val releaseNotesZh = obj?.get("releaseNotesZh")?.jsonPrimitive?.contentOrNull
+                val releaseNotesEn = obj?.get("releaseNotesEn")?.jsonPrimitive?.contentOrNull
+                HostEvent.AppUpdateAvailable(platform, versionName, versionCode, downloadUrl, releaseNotes, releaseNotesZh, releaseNotesEn)
             }
             "activity-inbox" -> {
                 val obj = payload as? JsonObject
@@ -307,6 +327,29 @@ object HostEventDecoder {
                 val reason = obj["reason"]?.jsonPrimitive?.contentOrNull
                 val label = obj["label"]?.jsonPrimitive?.contentOrNull
                 HostEvent.VoiceCallNudge(agentId, callId, reason, label)
+            }
+            "incoming-call" -> {
+                val obj = payload as? JsonObject ?: return null
+                val action = obj["action"]?.jsonPrimitive?.contentOrNull ?: return null
+                val callId = obj["callId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+                val agentId = obj["agentId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+                val nowMs = System.currentTimeMillis()
+                HostEvent.IncomingVoiceCall(
+                    action = action,
+                    callId = callId,
+                    agentId = agentId,
+                    agentName = obj["agentName"]?.jsonPrimitive?.contentOrNull,
+                    agentTitle = obj["agentTitle"]?.jsonPrimitive?.contentOrNull,
+                    avatarColor = obj["avatarColor"]?.jsonPrimitive?.contentOrNull,
+                    avatarShape = obj["avatarShape"]?.jsonPrimitive?.contentOrNull,
+                    avatarStyle = obj["avatarStyle"]?.jsonPrimitive?.contentOrNull,
+                    avatarUrl = obj["avatarUrl"]?.jsonPrimitive?.contentOrNull,
+                    reason = obj["reason"]?.jsonPrimitive?.contentOrNull,
+                    openingLine = obj["openingLine"]?.jsonPrimitive?.contentOrNull,
+                    urgent = obj["urgent"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    createdAtMs = obj["createdAtMs"]?.jsonPrimitive?.longOrNull ?: nowMs,
+                    expiresAtMs = obj["expiresAtMs"]?.jsonPrimitive?.longOrNull ?: (nowMs + 45_000L)
+                )
             }
             "forever-box", "automations", "workflows", "outline", "todos", "mcp-servers", "mcp-auth", "tray", "skills-review", "main-agent" -> {
                 val obj = payload as? JsonObject

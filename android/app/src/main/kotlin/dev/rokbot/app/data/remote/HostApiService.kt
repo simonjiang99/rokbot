@@ -8,6 +8,7 @@ import dev.rokbot.app.data.model.*
 import dev.rokbot.nativeapp.HostApiClient
 import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,6 +56,44 @@ internal fun isHttpGatewayUrl(url: String?): Boolean {
     val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
     return clean.startsWith("http://", ignoreCase = true) ||
         clean.startsWith("https://", ignoreCase = true)
+}
+
+internal fun buildUpdateMemoryItemPayload(
+    category: String? = null,
+    status: String? = null,
+    title: String? = null,
+    content: String? = null,
+    pinned: Boolean? = null
+): JsonObject = buildJsonObject {
+    if (!category.isNullOrBlank()) put("category", category)
+    if (!status.isNullOrBlank()) put("status", status)
+    if (title != null) put("title", title)
+    if (content != null) put("content", content)
+    if (pinned != null) put("pinned", pinned)
+}
+
+internal fun buildUpdateVaultSecretPayload(
+    name: String? = null,
+    value: String? = null,
+    scope: String? = null,
+    agentId: String? = null,
+    envVarName: String? = null,
+    clearEnvVarName: Boolean = false,
+    description: String? = null
+): JsonObject = buildJsonObject {
+    if (name != null) put("name", name)
+    if (!value.isNullOrEmpty()) put("value", value)
+    if (scope != null) {
+        put("scope", scope)
+        if (scope == "global") put("agentId", JsonNull)
+    }
+    if (scope != "global" && agentId != null) put("agentId", agentId)
+    if (clearEnvVarName || (envVarName != null && envVarName.isBlank())) {
+        put("envVarName", JsonNull)
+    } else if (envVarName != null) {
+        put("envVarName", envVarName.trim())
+    }
+    if (description != null) put("description", description)
 }
 
 internal fun buildResolveApprovalRpc(
@@ -183,6 +222,16 @@ internal fun synthesizeModelSummaryFromLegacy(
             botRoutes[agentId] = it
         }
     }
+    val voiceCallRoute = ((cfg["scenarioRoutes"] as? JsonObject)?.get("voiceCall") as? JsonObject)?.let {
+        runCatching { json.decodeFromJsonElement<RouteInfo>(it) }.getOrNull()
+    }
+    val botVoiceRoutes = mutableMapOf<String, RouteInfo>()
+    (cfg["botVoiceRoutes"] as? JsonObject)?.forEach { (agentId, routeElem) ->
+        val routeObj = routeElem as? JsonObject ?: return@forEach
+        runCatching { json.decodeFromJsonElement<RouteInfo>(routeObj) }.getOrNull()?.let {
+            botVoiceRoutes[agentId] = it
+        }
+    }
     val revision = (rawResp["reload"] as? JsonObject)?.get("revision")?.str ?: "0"
     val canConfigure = rawResp["canConfigureModel"]?.boolVal ?: false
     val okFlag = rawResp["ok"]?.boolVal ?: true
@@ -191,6 +240,8 @@ internal fun synthesizeModelSummaryFromLegacy(
         revision = revision,
         defaultRoute = defaultRoute,
         botRoutes = botRoutes,
+        voiceCallRoute = voiceCallRoute,
+        botVoiceRoutes = botVoiceRoutes,
         profiles = summaryProfiles,
         canEditDefaultRoute = canConfigure
     )
@@ -269,9 +320,10 @@ class HostApiService(
             if (!forceRefresh && cachedResolvedGateway != null && freshNow - cachedResolvedAtMs < 15_000L) {
                 return@withLock cachedResolvedGateway
             }
-            val resolved = runCatching { HostApiClient.resolveServer(context) }.getOrNull()
+            val resolved = runCatching { dev.rokbot.nativeapp.GatewayEndpointRouter.resolveGatewayBaseUrl(context) }.getOrNull()
                 ?.trimEnd('/')
                 ?.takeIf { isHttpGatewayUrl(it) }
+                ?: Storage.getDirectFallbackUrl(context).trimEnd('/').takeIf { isHttpGatewayUrl(it) }
                 ?: Storage.getGatewayUrl(context)?.trimEnd('/')?.takeIf { isHttpGatewayUrl(it) }
             if (resolved != null) {
                 cachedResolvedGateway = resolved
@@ -325,9 +377,16 @@ class HostApiService(
             }
             runCatching { okHttpClient.connectionPool.evictAll() }
             runCatching { RokBotApp.evictImageConnections() }
-            if (gatewayUrlProvider == null && Storage.isTailcatEnabled(context) && (longBackground || forceProbe)) {
+            if (gatewayUrlProvider == null && Storage.isTailcatEnabled(context) && Storage.isPreferTailcat(context) && (longBackground || forceProbe)) {
                 runCatching {
-                    dev.rokbot.nativeapp.TailcatManager.get().ensureReadyForForeground(context, longBackground)
+                    val tm = dev.rokbot.nativeapp.TailcatManager.get()
+                    tm.resetRecoveryBackoff()
+                    if (!tm.isFallbackActive()) {
+                        val res = tm.ensureReadyForForeground(context, longBackground)
+                        if (!res.reachable && Storage.getDirectFallbackUrl(context).isNotBlank()) {
+                            tm.markFallbackActive(20_000L)
+                        }
+                    }
                 }
             }
             val resolved = resolveGatewayUrl(forceRefresh = true)?.trimEnd('/')
@@ -336,19 +395,26 @@ class HostApiService(
         }
     }
 
-    private suspend fun recoverTransportAndRefreshGateway(): String? = recoveryMutex.withLock {
+    private suspend fun recoverTransportAndRefreshGateway(failedBase: String? = null): String? = recoveryMutex.withLock {
         val now = System.currentTimeMillis()
-        if (now - lastRecoveryAtMs in 0L until 1_500L && !cachedResolvedGateway.isNullOrBlank()) {
+        if (failedBase == null && now - lastRecoveryAtMs in 0L until 1_500L && !cachedResolvedGateway.isNullOrBlank()) {
             return@withLock cachedResolvedGateway?.trimEnd('/')
         }
         invalidateGatewayCache()
         runCatching { okHttpClient.connectionPool.evictAll() }
-        if (gatewayUrlProvider == null && Storage.isTailcatEnabled(context)) {
+        val resolved = if (gatewayUrlProvider == null) {
             runCatching {
-                dev.rokbot.nativeapp.TailcatManager.get().ensureReadyForForeground(context, false)
-            }
+                dev.rokbot.nativeapp.GatewayEndpointRouter.recoverAfterTransportFailure(context, failedBase)
+            }.getOrNull()?.trimEnd('/')?.takeIf { isHttpGatewayUrl(it) }
+                ?: resolveGatewayUrl(forceRefresh = true)?.trimEnd('/')
+        } else {
+            resolveGatewayUrl(forceRefresh = true)?.trimEnd('/')
         }
-        val resolved = resolveGatewayUrl(forceRefresh = true)?.trimEnd('/')
+        if (resolved != null) {
+            cachedResolvedGateway = resolved
+            cachedResolvedAtMs = System.currentTimeMillis()
+            _liveGatewayUrl.value = resolved
+        }
         lastRecoveryAtMs = System.currentTimeMillis()
         resolved
     }
@@ -382,7 +448,7 @@ class HostApiService(
                     }
                     throw e
                 }
-                resolvedBase = recoverTransportAndRefreshGateway() ?: throw e
+                resolvedBase = recoverTransportAndRefreshGateway(resolvedBase) ?: throw e
             } finally {
                 activeInteractiveCalls.remove(call)
             }
@@ -392,6 +458,17 @@ class HostApiService(
 
     suspend fun getConnectStatus(): ConnectStatusResponse = getJson("/connect/status", fastInteractive = true)
     suspend fun getLocalStatus(): LocalStatusResponse = getJson("/local/status")
+
+    suspend fun getWidgetDeck(
+        timeZone: String = java.util.TimeZone.getDefault().id,
+        context: String = "default",
+        limit: Int = 6
+    ): dev.rokbot.app.widget.WidgetDeckSnapshot? = runCatching {
+        val qTz = encodeSegment(timeZone)
+        val qCtx = encodeSegment(context)
+        val clamped = limit.coerceIn(1, 12)
+        getJson<dev.rokbot.app.widget.WidgetDeckSnapshot>("/local/widget/deck?tz=$qTz&ctx=$qCtx&limit=$clamped")
+    }.getOrNull()
     suspend fun getHostStatus(): HostStatusResponse = rpc("getHostStatus", JsonObject(emptyMap()))
     suspend fun getHostSettings(): HostSettings = rpc("getHostSettings", JsonObject(emptyMap()), fastInteractive = true)
 
@@ -402,6 +479,7 @@ class HostApiService(
             it == "notifications" ||
                 it == "autoReviewInstructions" ||
                 it == "localToolPermission" ||
+                it == "localToolPermissionByMachineId" ||
                 it == "highRiskCommandApprovalEnabled" ||
                 it == "pinnedAgentIds" ||
                 it == "sidebarSections" ||
@@ -1028,15 +1106,11 @@ class HostApiService(
                 if (content.isNotEmpty() && key !in metaMap) metaMap[key] = content
             }
             var canonicalRaw: String? = null
-            var faviconRaw: String? = null
             for (m in Regex("""<link\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(html)) {
                 val tag = m.value
                 val relTokens = attrOf(tag, "rel")?.lowercase()?.split(Regex("""\s+""")).orEmpty()
                 val href = attrOf(tag, "href")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() } ?: continue
                 if ("canonical" in relTokens && canonicalRaw == null) canonicalRaw = href
-                if (faviconRaw == null && relTokens.any { it in setOf("icon", "shortcut", "apple-touch-icon", "apple-touch-icon-precomposed") }) {
-                    faviconRaw = href
-                }
             }
             val titleTag = Regex("""<title\b[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
                 .find(html)?.groupValues?.getOrNull(1)?.let { decodeEntities(it) }.orEmpty()
@@ -1058,7 +1132,10 @@ class HostApiService(
             }
             val canonicalUrl = resolveRel(canonicalRaw) ?: finalUri.toString()
             val imageUrl = resolveRel(metaMap["og:image:secure_url"] ?: metaMap["og:image"] ?: metaMap["og:image:url"] ?: metaMap["twitter:image"] ?: metaMap["twitter:image:src"])
-            val faviconUrl = resolveRel(faviconRaw) ?: "${finalUri.scheme}://${finalUri.authority}/favicon.ico"
+            val faviconCandidates = buildList {
+                addAll(dev.rokbot.app.ui.chat.FaviconDecoder.extractHeadIconCandidates(html, finalUri.toString()))
+                add("${finalUri.scheme}://${finalUri.authority}/favicon.ico")
+            }.distinct()
 
             fun fetchDataUrl(assetUrl: String?, maxBytes: Int): String? {
                 if (assetUrl.isNullOrBlank()) return null
@@ -1075,7 +1152,7 @@ class HostApiService(
             }
 
             val imgData = fetchDataUrl(imageUrl, 1536 * 1024)
-            val favData = fetchDataUrl(faviconUrl, 128 * 1024)
+            val favData = faviconCandidates.take(4).firstNotNullOfOrNull { fetchDataUrl(it, 128 * 1024) }
             LinkPreviewData(
                 url = rawUrl.trim(),
                 canonicalUrl = canonicalUrl,
@@ -1866,11 +1943,7 @@ class HostApiService(
                     content = target["content"]?.str ?: target["text"]?.str ?: target["profile"]?.str.orEmpty()
                 )
             }
-        return if (decoded.content.isBlank() && decoded.profile.isBlank() && decoded.allEntries.isNotEmpty()) {
-            decoded.copy(content = decoded.resolvedContent)
-        } else {
-            decoded
-        }
+        return decoded.copy(content = decoded.content.ifBlank { decoded.profile })
     }
 
     private suspend fun fallbackMemoryFromContext(agentId: String): BotMemoryResponse {
@@ -1914,6 +1987,93 @@ class HostApiService(
         val target = (elem as? JsonObject)?.let { it["memory"] as? JsonObject ?: it }
         return target?.let { runCatching { json.decodeFromJsonElement<BotMemoryResponse>(it) }.getOrNull() }
             ?: BotMemoryResponse(agentId = agentId, content = content, updatedAtMs = System.currentTimeMillis())
+    }
+
+    suspend fun getSharedUserMemory(): BotMemoryResponse {
+        val raw = getRaw("/local/memory")
+        val elem = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return BotMemoryResponse()
+        val obj = elem as? JsonObject ?: return BotMemoryResponse(content = elem.str.orEmpty())
+        val target = obj["memory"] as? JsonObject ?: obj
+        val decoded = runCatching { json.decodeFromJsonElement<BotMemoryResponse>(target) }
+            .getOrElse { BotMemoryResponse(content = target["content"]?.str ?: target["profile"]?.str.orEmpty()) }
+        return decoded.copy(content = decoded.content.ifBlank { decoded.profile })
+    }
+
+    suspend fun updateSharedUserMemory(content: String): BotMemoryResponse {
+        val body = buildJsonObject { put("content", content) }
+        val raw = requestRaw("PUT", "/local/memory", body.toString(), 20L)
+        val elem = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        val target = (elem as? JsonObject)?.let { it["memory"] as? JsonObject ?: it }
+        return target?.let { runCatching { json.decodeFromJsonElement<BotMemoryResponse>(it) }.getOrNull() }
+            ?: BotMemoryResponse(content = content, updatedAtMs = System.currentTimeMillis())
+    }
+
+    suspend fun createMemoryItem(
+        scope: String = "agent",
+        agentId: String? = null,
+        category: String = "fact",
+        content: String,
+        title: String? = null,
+        pinned: Boolean = false
+    ): BotMemoryEntry {
+        val body = buildJsonObject {
+            put("scope", scope)
+            if (scope == "agent" && !agentId.isNullOrBlank()) put("agentId", agentId)
+            put("category", category)
+            put("content", content)
+            if (!title.isNullOrBlank()) put("title", title)
+            put("pinned", pinned)
+        }
+        val raw = requestRaw("POST", "/local/memory/items", body.toString(), 20L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
+        val target = obj?.get("item") as? JsonObject ?: obj
+        return target?.let { runCatching { json.decodeFromJsonElement<BotMemoryEntry>(it) }.getOrNull() }
+            ?: throw HostHttpException(500, "Invalid memory item response")
+    }
+
+    suspend fun updateMemoryItem(
+        id: String,
+        category: String? = null,
+        status: String? = null,
+        title: String? = null,
+        content: String? = null,
+        pinned: Boolean? = null
+    ): BotMemoryEntry {
+        val body = buildUpdateMemoryItemPayload(category, status, title, content, pinned)
+        val raw = requestRaw("PATCH", "/local/memory/items/${encodeSegment(id)}", body.toString(), 20L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
+        val target = obj?.get("item") as? JsonObject ?: obj
+        return target?.let { runCatching { json.decodeFromJsonElement<BotMemoryEntry>(it) }.getOrNull() }
+            ?: throw HostHttpException(500, "Invalid memory item response")
+    }
+
+    suspend fun deleteMemoryItem(id: String) {
+        requestRaw("DELETE", "/local/memory/items/${encodeSegment(id)}", null, 20L)
+    }
+
+    suspend fun extractAgentMemory(agentId: String): MemoryExtractResponse {
+        val raw = requestRaw("POST", "/local/agents/${encodeSegment(agentId)}/memory/extract", "{}", 45L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        return obj?.let { runCatching { json.decodeFromJsonElement<MemoryExtractResponse>(it) }.getOrNull() }
+            ?: MemoryExtractResponse(ok = true)
+    }
+
+    suspend fun setAgentMemoryLearnEnabled(agentId: String, enabled: Boolean): Boolean {
+        val body = buildJsonObject { put("learnEnabled", enabled) }
+        val raw = requestRaw("PATCH", "/local/agents/${encodeSegment(agentId)}/memory/settings", body.toString(), 20L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
+        return obj?.get("learnEnabled")?.jsonPrimitive?.booleanOrNull ?: enabled
+    }
+
+    suspend fun runMemoryDream(agentId: String? = null): MemoryDreamResponse {
+        val body = buildJsonObject {
+            put("force", true)
+            if (!agentId.isNullOrBlank()) put("agentId", agentId)
+        }
+        val raw = requestRaw("POST", "/local/memory/dream", body.toString(), 60L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        return obj?.let { runCatching { json.decodeFromJsonElement<MemoryDreamResponse>(it) }.getOrNull() }
+            ?: MemoryDreamResponse(ok = true)
     }
 
     suspend fun getAgentExchange(
@@ -2158,6 +2318,7 @@ class HostApiService(
                     put("profiles", profiles)
                     currentCfg["defaultRoute"]?.let { put("defaultRoute", it) }
                     put("botRoutes", JsonObject(existingBotRoutes))
+                    currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
                     currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
                     currentCfg["adaptiveRouting"]?.let { put("adaptiveRouting", it) }
                     if (rawResp["routingMigrated"]?.boolVal == true) {
@@ -2174,6 +2335,74 @@ class HostApiService(
                 agentId = agentId,
                 applied = "next_turn",
                 wasBusy = false,
+                route = nextRouteModel,
+                revision = rev
+            )
+        }
+    }
+
+    suspend fun switchBotVoiceModelRoute(
+        agentId: String,
+        profileId: String?,
+        effort: String? = null
+    ): SetBotVoiceModelRouteResponse {
+        val body = buildJsonObject {
+            if (profileId.isNullOrBlank()) {
+                put("profileId", JsonNull)
+            } else {
+                put("profileId", profileId)
+            }
+            if (!effort.isNullOrBlank()) {
+                put("effort", effort)
+            }
+        }
+        return try {
+            postJson("/local/agents/${encodeSegment(agentId)}/voice-model", body)
+        } catch (e: HostHttpException) {
+            if (e.statusCode != 404 && e.statusCode != 405 && e.statusCode != 501) throw e
+            val rawResp = getModelConfigRaw() ?: throw e
+            val currentCfg = rawResp["config"] as? JsonObject ?: rawResp
+            val providers = currentCfg["providers"] as? JsonArray ?: JsonArray(emptyList())
+            val profiles = currentCfg["profiles"] as? JsonArray ?: JsonArray(emptyList())
+            val existingVoiceRoutes = (currentCfg["botVoiceRoutes"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+            var nextRouteObj: JsonObject? = null
+            var nextRouteModel: RouteInfo? = null
+            if (profileId.isNullOrBlank()) {
+                existingVoiceRoutes.remove(agentId)
+            } else {
+                val existing = existingVoiceRoutes[agentId] as? JsonObject
+                val coercedEffort = coerceLegacyEffort(
+                    profileId = profileId,
+                    requestedEffort = effort ?: existing?.get("effort")?.str,
+                    profiles = profiles
+                )
+                nextRouteObj = buildJsonObject {
+                    put("profileId", profileId)
+                    put("effort", coercedEffort)
+                }
+                existingVoiceRoutes[agentId] = nextRouteObj
+                nextRouteModel = runCatching { json.decodeFromJsonElement<RouteInfo>(nextRouteObj) }.getOrNull()
+            }
+            val saveBody = buildJsonObject {
+                put("version", currentCfg["version"]?.intVal ?: 1)
+                put("providers", providers)
+                put("profiles", profiles)
+                currentCfg["defaultRoute"]?.let { put("defaultRoute", it) }
+                currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+                put("botVoiceRoutes", JsonObject(existingVoiceRoutes))
+                currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
+                currentCfg["adaptiveRouting"]?.let { put("adaptiveRouting", it) }
+                if (rawResp["routingMigrated"]?.boolVal == true) {
+                    put("migrateLegacyRouting", true)
+                }
+            }
+            val saved = putJson<JsonElement>("/local/model", saveBody) as? JsonObject
+            val rev = (saved?.get("reload") as? JsonObject)?.get("revision")?.str
+                ?: (rawResp["reload"] as? JsonObject)?.get("revision")?.str
+                ?: "0"
+            SetBotVoiceModelRouteResponse(
+                ok = true,
+                agentId = agentId,
                 route = nextRouteModel,
                 revision = rev
             )
@@ -2231,6 +2460,7 @@ class HostApiService(
                     put("profiles", profiles)
                     put("defaultRoute", nextDefaultObj ?: JsonNull)
                     currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+                    currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
                     currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
                     currentCfg["adaptiveRouting"]?.let { put("adaptiveRouting", it) }
                     if (rawResp["routingMigrated"]?.boolVal == true) {
@@ -2529,13 +2759,16 @@ class HostApiService(
     suspend fun createVoiceSession(
         agentId: String,
         voiceId: String? = null,
-        speed: Float? = null
+        speed: Float? = null,
+        incomingCallId: String? = null
     ): VoiceSessionResponse {
         val cleanVoiceId = voiceId?.trim()?.takeIf { it.isNotEmpty() }
         val nonDefaultSpeed = speed?.takeIf { it in 0.5f..2.0f }
+        val cleanIncomingId = incomingCallId?.trim()?.takeIf { it.isNotEmpty() }
         return postJson("/local/voice/session", buildJsonObject {
             put("agentId", agentId)
-            put("audioProcessing", "legacy")
+            put("audioProcessing", "native-aec-v1")
+            if (cleanIncomingId != null) put("incomingCallId", cleanIncomingId)
             if (cleanVoiceId != null || nonDefaultSpeed != null) {
                 putJsonObject("voice") {
                     if (cleanVoiceId != null) put("id", cleanVoiceId)
@@ -2544,6 +2777,42 @@ class HostApiService(
             }
         })
     }
+
+    suspend fun getActiveIncomingCall(): IncomingVoiceCallEvent? {
+        val raw = runCatching { requestRaw("GET", "/local/voice/incoming", null, 15L) }.getOrNull() ?: return null
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        val obj = root["call"] as? JsonObject ?: return null
+        val status = obj["status"]?.jsonPrimitive?.contentOrNull
+        if (status != "ringing") return null
+        val callId = obj["callId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val agentId = obj["agentId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val nowMs = System.currentTimeMillis()
+        return IncomingVoiceCallEvent(
+            callId = callId,
+            agentId = agentId,
+            agentName = obj["agentName"]?.jsonPrimitive?.contentOrNull,
+            agentTitle = obj["agentTitle"]?.jsonPrimitive?.contentOrNull,
+            avatarColor = obj["avatarColor"]?.jsonPrimitive?.contentOrNull,
+            avatarShape = obj["avatarShape"]?.jsonPrimitive?.contentOrNull,
+            avatarStyle = obj["avatarStyle"]?.jsonPrimitive?.contentOrNull,
+            avatarUrl = obj["avatarUrl"]?.jsonPrimitive?.contentOrNull,
+            reason = obj["reason"]?.jsonPrimitive?.contentOrNull,
+            openingLine = obj["openingLine"]?.jsonPrimitive?.contentOrNull,
+            urgent = obj["urgent"]?.jsonPrimitive?.booleanOrNull ?: false,
+            createdAtMs = obj["createdAtMs"]?.jsonPrimitive?.longOrNull ?: nowMs,
+            expiresAtMs = obj["expiresAtMs"]?.jsonPrimitive?.longOrNull ?: (nowMs + 45_000L)
+        )
+    }
+
+    suspend fun respondIncomingCall(callId: String, action: String): Boolean = runCatching {
+        requestRaw(
+            "POST",
+            "/local/voice/incoming/${java.net.URLEncoder.encode(callId, "UTF-8")}/respond",
+            buildJsonObject { put("action", action) }.toString(),
+            15L
+        )
+        true
+    }.getOrDefault(false)
 
     suspend fun getVoiceOptions(): VoiceOptionsResponse = getJson("/local/voice/options")
 
@@ -2585,6 +2854,17 @@ class HostApiService(
                 }
             }
         }, timeoutSeconds = 60L)
+    }
+
+    suspend fun retryVoiceMemo(agentId: String, entryId: String): Boolean {
+        val raw = requestRaw("POST", "/local/voice/memo/retry", buildJsonObject {
+            put("agentId", agentId)
+            put("entryId", entryId)
+        }.toString(), 30L)
+        return runCatching {
+            val obj = json.parseToJsonElement(raw) as? JsonObject
+            obj?.get("ok")?.jsonPrimitive?.booleanOrNull ?: true
+        }.getOrDefault(true)
     }
 
     suspend fun getVoiceCall(
@@ -2970,13 +3250,51 @@ class HostApiService(
         }.isSuccess
     }
 
-    suspend fun testComputerObserve(computerId: String): Boolean {
+    data class ComputerScreenshotResult(
+        val ok: Boolean,
+        val screenshotBase64: String? = null,
+        val mimeType: String? = null,
+        val width: Int? = null,
+        val height: Int? = null,
+        val error: String? = null
+    )
+
+    suspend fun captureComputerScreenshot(computerId: String): ComputerScreenshotResult {
         return runCatching {
-            postJsonRaw("/local/computers/${encodeSegment(computerId)}/cua", buildJsonObject {
+            val raw = postJsonRaw("/local/computers/${encodeSegment(computerId)}/cua", buildJsonObject {
                 put("action", "computer_observe")
+                put("format", "jpeg")
+                put("quality", 80)
             })
-        }.isSuccess
+            val obj = json.parseToJsonElement(raw).jsonObject
+            val nested = obj["data"] as? JsonObject
+            val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: true
+            val error = obj["error"]?.jsonPrimitive?.contentOrNull
+            val rawDataUrl = obj["dataUrl"]?.jsonPrimitive?.contentOrNull
+                ?: nested?.get("dataUrl")?.jsonPrimitive?.contentOrNull
+            val b64 = obj["screenshotBase64"]?.jsonPrimitive?.contentOrNull
+                ?: nested?.get("screenshotBase64")?.jsonPrimitive?.contentOrNull
+                ?: rawDataUrl?.substringAfter(',', missingDelimiterValue = "")?.takeIf { it.isNotBlank() }
+            val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull
+                ?: nested?.get("mimeType")?.jsonPrimitive?.contentOrNull
+                ?: "image/jpeg"
+            val w = obj["width"]?.jsonPrimitive?.intOrNull ?: nested?.get("width")?.jsonPrimitive?.intOrNull
+            val h = obj["height"]?.jsonPrimitive?.intOrNull ?: nested?.get("height")?.jsonPrimitive?.intOrNull
+            ComputerScreenshotResult(
+                ok = ok,
+                screenshotBase64 = b64,
+                mimeType = mime,
+                width = w,
+                height = h,
+                error = error
+            )
+        }.getOrElse { err ->
+            ComputerScreenshotResult(ok = false, error = err.message)
+        }
     }
+
+    suspend fun testComputerObserve(computerId: String): Boolean =
+        captureComputerScreenshot(computerId).ok
 
     // ---- Unified Plugin Platform ----
 
@@ -3164,6 +3482,264 @@ class HostApiService(
         })
     }
 
+    // ---- AGY Remote & Coding Workbench ----
+
+    suspend fun listAgyMachines(): List<AgyMachineInfo> {
+        return runCatching {
+            val raw = getRaw("/local/plugins/agy-remote/machines")
+            val obj = json.parseToJsonElement(raw).jsonObject
+            val arr = obj["machines"] as? JsonArray ?: return@runCatching emptyList()
+            arr.mapNotNull { runCatching { json.decodeFromJsonElement<AgyMachineInfo>(it) }.getOrNull() }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun getAgyLanPorts(machineId: String? = null): List<AgyLanPortItem> {
+        return runCatching {
+            val payload = if (!machineId.isNullOrBlank()) {
+                buildJsonObject { put("machineId", machineId) }
+            } else null
+            val res = executePluginAction(
+                pluginId = "agy-remote",
+                actionId = "lan.ports",
+                payload = payload
+            )
+            val arr = (res.data as? JsonObject)?.get("ports") as? JsonArray ?: return@runCatching emptyList()
+            arr.mapNotNull { runCatching { json.decodeFromJsonElement<AgyLanPortItem>(it) }.getOrNull() }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun toggleAgyCaffeinate(enabled: Boolean, machineId: String? = null): Boolean {
+        val payload = buildJsonObject {
+            put("enabled", enabled)
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        }
+        val res = executePluginAction(
+            pluginId = "agy-remote",
+            actionId = "caffeinate",
+            payload = payload
+        )
+        return (res.data as? JsonObject)?.get("enabled")?.jsonPrimitive?.booleanOrNull ?: enabled
+    }
+
+    suspend fun listWorkbenchProxyMachines(): List<WorkbenchProxyMachineInfo> {
+        return runCatching {
+            val raw = getRaw("/local/plugins/coding-workbench/proxy-machines")
+            val obj = json.parseToJsonElement(raw).jsonObject
+            val arr = obj["machines"] as? JsonArray ?: return emptyList()
+            arr.mapNotNull { runCatching { json.decodeFromJsonElement<WorkbenchProxyMachineInfo>(it) }.getOrNull() }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun listWorkbenchMachines(): List<WorkbenchMachineInfo> {
+        val raw = getRaw("/local/plugins/coding-workbench/machines")
+        val obj = json.parseToJsonElement(raw).jsonObject
+        val arr = obj["machines"] as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { runCatching { json.decodeFromJsonElement<WorkbenchMachineInfo>(it) }.getOrNull() }
+    }
+
+    suspend fun getWorkbenchSnapshot(machineId: String? = null): WorkbenchSnapshot {
+        val qs = if (!machineId.isNullOrBlank()) "?machineId=${encodeSegment(machineId)}" else ""
+        val raw = getRaw("/local/plugins/coding-workbench/snapshot$qs")
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun detectWorkbenchEngines(machineId: String? = null, force: Boolean = true): List<WorkbenchEngineInfo> {
+        val raw = postJsonRaw("/local/plugins/coding-workbench/detect-engines", buildJsonObject {
+            put("force", force)
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        })
+        val arr = json.parseToJsonElement(raw).jsonObject["engines"] as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { runCatching { json.decodeFromJsonElement<WorkbenchEngineInfo>(it) }.getOrNull() }
+    }
+
+    suspend fun browseWorkbenchDirectory(path: String? = null, machineId: String? = null): WorkbenchBrowseResult {
+        val parts = mutableListOf<String>()
+        if (!machineId.isNullOrBlank()) parts.add("machineId=${encodeSegment(machineId)}")
+        if (!path.isNullOrBlank()) parts.add("path=${encodeSegment(path)}")
+        val qs = if (parts.isEmpty()) "" else "?${parts.joinToString("&")}"
+        val raw = getRaw("/local/plugins/coding-workbench/browse$qs")
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun addWorkbenchProject(dirPath: String, machineId: String? = null): WorkbenchProject? {
+        val raw = postJsonRaw("/local/plugins/coding-workbench/projects", buildJsonObject {
+            put("dirPath", dirPath)
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        })
+        val proj = json.parseToJsonElement(raw).jsonObject["project"] ?: return null
+        return runCatching { json.decodeFromJsonElement<WorkbenchProject>(proj) }.getOrNull()
+    }
+
+    suspend fun removeWorkbenchProject(projectId: String, machineId: String? = null) {
+        val qs = if (!machineId.isNullOrBlank()) "?machineId=${encodeSegment(machineId)}" else ""
+        requestRaw("DELETE", "/local/plugins/coding-workbench/projects/${encodeSegment(projectId)}$qs", null, 20L)
+    }
+
+    suspend fun createWorkbenchThread(
+        projectId: String,
+        title: String? = null,
+        engine: String = "codex",
+        model: String? = null,
+        effort: String? = null,
+        permissionMode: String = "acceptEdits",
+        useWorktree: Boolean = false,
+        machineId: String? = null
+    ): WorkbenchThread? {
+        val raw = postJsonRaw("/local/plugins/coding-workbench/threads", buildJsonObject {
+            put("projectId", projectId)
+            put("engine", engine)
+            put("permissionMode", permissionMode)
+            put("useWorktree", useWorktree)
+            if (!title.isNullOrBlank()) put("title", title)
+            if (!model.isNullOrBlank()) put("model", model)
+            if (!effort.isNullOrBlank()) put("effort", effort)
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        })
+        val thread = json.parseToJsonElement(raw).jsonObject["thread"] ?: return null
+        return runCatching { json.decodeFromJsonElement<WorkbenchThread>(thread) }.getOrNull()
+    }
+
+    suspend fun deleteWorkbenchThread(threadId: String, machineId: String? = null) {
+        val qs = if (!machineId.isNullOrBlank()) "?machineId=${encodeSegment(machineId)}" else ""
+        requestRaw("DELETE", "/local/plugins/coding-workbench/threads/${encodeSegment(threadId)}$qs", null, 20L)
+    }
+
+    suspend fun sendWorkbenchTurn(
+        threadId: String,
+        prompt: String,
+        engine: String,
+        model: String? = null,
+        effort: String? = null,
+        permissionMode: String,
+        machineId: String? = null
+    ) {
+        postJsonRaw("/local/plugins/coding-workbench/threads/${encodeSegment(threadId)}/turn", buildJsonObject {
+            put("prompt", prompt)
+            put("engine", engine)
+            put("permissionMode", permissionMode)
+            if (!model.isNullOrBlank()) put("model", model)
+            if (!effort.isNullOrBlank()) put("effort", effort)
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        })
+    }
+
+    suspend fun interruptWorkbenchThread(threadId: String, machineId: String? = null) {
+        postJsonRaw("/local/plugins/coding-workbench/threads/${encodeSegment(threadId)}/interrupt", buildJsonObject {
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        })
+    }
+
+    suspend fun resolveWorkbenchApproval(
+        approvalId: String,
+        decision: String,
+        machineId: String? = null
+    ): Boolean {
+        val raw = postJsonRaw("/local/plugins/coding-workbench/approvals/${encodeSegment(approvalId)}", buildJsonObject {
+            put("decision", decision)
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        })
+        return json.parseToJsonElement(raw).jsonObject["resolved"]?.jsonPrimitive?.booleanOrNull ?: false
+    }
+
+    suspend fun getWorkbenchDiff(threadId: String, machineId: String? = null): List<WorkbenchDiffFile> {
+        val qs = if (!machineId.isNullOrBlank()) "?machineId=${encodeSegment(machineId)}" else ""
+        val raw = getRaw("/local/plugins/coding-workbench/threads/${encodeSegment(threadId)}/diff$qs")
+        val arr = json.parseToJsonElement(raw).jsonObject["diffs"] as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { runCatching { json.decodeFromJsonElement<WorkbenchDiffFile>(it) }.getOrNull() }
+    }
+
+    suspend fun discardWorkbenchFile(
+        threadId: String,
+        filePath: String,
+        machineId: String? = null
+    ): List<WorkbenchDiffFile> {
+        val raw = postJsonRaw("/local/plugins/coding-workbench/threads/${encodeSegment(threadId)}/discard", buildJsonObject {
+            put("filePath", filePath)
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        })
+        val arr = json.parseToJsonElement(raw).jsonObject["diffs"] as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { runCatching { json.decodeFromJsonElement<WorkbenchDiffFile>(it) }.getOrNull() }
+    }
+
+    suspend fun commitWorkbench(threadId: String, message: String, machineId: String? = null): String {
+        val raw = postJsonRaw("/local/plugins/coding-workbench/threads/${encodeSegment(threadId)}/commit", buildJsonObject {
+            put("message", message)
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        })
+        return json.parseToJsonElement(raw).jsonObject["commit"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    }
+
+    suspend fun runWorkbenchCommand(
+        threadId: String,
+        command: String,
+        machineId: String? = null
+    ): WorkbenchItem? {
+        val raw = postJsonRaw("/local/plugins/coding-workbench/threads/${encodeSegment(threadId)}/command", buildJsonObject {
+            put("command", command)
+            if (!machineId.isNullOrBlank()) put("machineId", machineId)
+        })
+        val itemEl = json.parseToJsonElement(raw).jsonObject["item"] ?: return null
+        return runCatching { json.decodeFromJsonElement<WorkbenchItem>(itemEl) }.getOrNull()
+    }
+
+    fun streamWorkbenchEvents(machineId: String? = null): kotlinx.coroutines.flow.Flow<WorkbenchEvent> =
+        kotlinx.coroutines.flow.callbackFlow {
+            val base = resolveGatewayUrl(forceRefresh = false)?.trimEnd('/')
+            val token = tokenProvider?.invoke() ?: Storage.getToken(context)
+            if (base.isNullOrBlank() || token.isNullOrBlank()) {
+                close()
+                return@callbackFlow
+            }
+            val qs = if (!machineId.isNullOrBlank()) "?machineId=${encodeSegment(machineId)}" else ""
+            val sseClient = okHttpClient.newBuilder().readTimeout(0, TimeUnit.SECONDS).build()
+            val req = Request.Builder()
+                .url("$base/local/plugins/coding-workbench/events$qs")
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "text/event-stream")
+                .get()
+                .build()
+            val call = sseClient.newCall(req)
+            val thread = Thread {
+                try {
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            close()
+                            return@use
+                        }
+                        val source = resp.body?.source() ?: run {
+                            close()
+                            return@use
+                        }
+                        val parser = SseLineParser()
+                        while (!call.isCanceled()) {
+                            val line = source.readUtf8Line() ?: break
+                            val out = parser.feedLine(line)
+                            if (out is SseParserOutput.Frame) {
+                                val f = out.frame
+                                if (f.event == null || f.event == "workbench") {
+                                    runCatching {
+                                        val obj = json.parseToJsonElement(f.data).jsonObject
+                                        val evEl = obj["event"] ?: return@runCatching
+                                        val ev = json.decodeFromJsonElement<WorkbenchEvent>(evEl)
+                                        trySend(ev)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // closed or cancelled
+                } finally {
+                    close()
+                }
+            }
+            thread.isDaemon = true
+            thread.start()
+            awaitClose {
+                call.cancel()
+            }
+        }
+
     suspend fun listPluginRegistries(): List<PluginRegistryItem> {
         val raw = getRaw("/local/plugins/marketplace/registries")
         val obj = json.parseToJsonElement(raw).jsonObject
@@ -3261,6 +3837,7 @@ class HostApiService(
                 put("effort", effort)
             }
             currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+            currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
             currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
         }
         return runCatching {
@@ -3290,6 +3867,7 @@ class HostApiService(
             put("profiles", profiles)
             currentCfg["defaultRoute"]?.let { put("defaultRoute", it) }
             currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+            currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
             putJsonObject("scenarioRoutes") {
                 prevScenarios?.forEach { (k, v) ->
                     if (k != scenarioKey) put(k, v)
@@ -3408,6 +3986,7 @@ class HostApiService(
             put("profiles", nextProfiles)
             currentCfg["defaultRoute"]?.let { put("defaultRoute", it) }
             currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+            currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
             currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
         }
         return if (runCatching { putJson<JsonElement>("/local/model", nextCfg) }.isSuccess) {
@@ -4003,19 +4582,21 @@ class HostApiService(
         scope: String? = null,
         agentId: String? = null,
         envVarName: String? = null,
+        clearEnvVarName: Boolean = false,
         description: String? = null
     ): VaultSecretItem {
         val raw = requestRaw(
             "PATCH",
             "/local/secrets/${encodeSegment(secretId)}",
-            buildJsonObject {
-                if (name != null) put("name", name)
-                if (!value.isNullOrEmpty()) put("value", value)
-                if (scope != null) put("scope", scope)
-                if (agentId != null) put("agentId", agentId)
-                if (envVarName != null) put("envVarName", envVarName)
-                if (description != null) put("description", description)
-            }.toString(),
+            buildUpdateVaultSecretPayload(
+                name = name,
+                value = value,
+                scope = scope,
+                agentId = agentId,
+                envVarName = envVarName,
+                clearEnvVarName = clearEnvVarName,
+                description = description
+            ).toString(),
             20L
         )
         val obj = json.parseToJsonElement(raw).jsonObject
@@ -4125,9 +4706,13 @@ class HostApiService(
                 } catch (e: IOException) {
                     if (e is HostHttpException) throw e
                     if (call.isCanceled()) throw e
-                    if (attempt == 0 && isSafeToRetryOnTransportFailure(method, path, e)) {
-                        base = recoverTransportAndRefreshGateway() ?: throw e
+                    if (attempt == 0 && (isSafeToRetryOnTransportFailure(method, path, e) || isLoopbackFailureWithDirectFallback(base, e))) {
+                        base = recoverTransportAndRefreshGateway(base) ?: throw e
                         continue
+                    }
+                    if (isLoopbackFailureWithDirectFallback(base, e)) {
+                        runCatching { dev.rokbot.nativeapp.TailcatManager.get().markFallbackActive(20_000L) }
+                        invalidateGatewayCache()
                     }
                     runCatching { dev.rokbot.nativeapp.TailcatManager.get().onRequestFailure(context) }
                     throw e
@@ -4139,6 +4724,14 @@ class HostApiService(
             }
             throw HostHttpException(0, "Request failed")
         }
+
+    private fun isLoopbackFailureWithDirectFallback(base: String, err: IOException): Boolean {
+        if (gatewayUrlProvider != null || err is HostHttpException) return false
+        val direct = Storage.getDirectFallbackUrl(context)
+        if (direct.isBlank()) return false
+        val host = runCatching { URI.create(base).host }.getOrNull().orEmpty()
+        return dev.rokbot.nativeapp.GatewayEndpointRouter.isLoopbackHost(host)
+    }
 
     fun parseErrorMessage(code: Int, rawBody: String): String {
         if (rawBody.isNotBlank()) {

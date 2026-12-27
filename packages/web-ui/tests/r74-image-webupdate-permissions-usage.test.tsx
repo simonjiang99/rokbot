@@ -143,7 +143,9 @@ describe('r74 image layout, web hot-update, member gating, and compact usage tot
     expect(screen.queryByTestId('settings-nav-autoreview')).toBeNull();
     expect(screen.queryByTestId('settings-nav-migrate')).toBeNull();
     expect(screen.queryByTestId('settings-nav-diagnostics')).toBeNull();
+    expect(screen.queryByTestId('settings-nav-plugins')).toBeNull();
     expect(screen.queryByTestId('settings-nav-connectors')).toBeNull();
+    expect(screen.queryByTestId('settings-nav-computer-control')).toBeNull();
     expect(screen.queryByTestId('settings-nav-computers')).toBeNull();
     expect(screen.queryByTestId('settings-open-host-admin-btn')).toBeNull();
     unmount();

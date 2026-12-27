@@ -5,8 +5,12 @@ import type {
   NotificationItem,
   SetBotModelRoute,
   SetBotModelRouteResponse,
+  SetBotVoiceModelRoute,
+  SetBotVoiceModelRouteResponse,
   SetDefaultModelRoute,
   SetDefaultModelRouteResponse,
+  SetVoiceCallModelRoute,
+  SetVoiceCallModelRouteResponse,
 } from '@rokbot/protocol';
 import {
   applyAppearance,
@@ -298,6 +302,22 @@ export interface VoiceCallNudge {
   receivedAtMs: number;
 }
 
+export interface IncomingVoiceCallState {
+  callId: string;
+  agentId: string;
+  agentName?: string;
+  agentTitle?: string;
+  avatarColor?: string;
+  avatarShape?: string;
+  avatarStyle?: string;
+  avatarUrl?: string | null;
+  reason?: string;
+  openingLine?: string;
+  urgent?: boolean;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
 interface SessionState {
   initialized: boolean;
   authenticated: boolean;
@@ -335,6 +355,7 @@ interface SessionState {
   activityInbox: ActivityInboxItem[];
   activityInboxUnreadCount: number;
   voiceCallNudge: VoiceCallNudge | null;
+  incomingCall: IncomingVoiceCallState | null;
 
   markSessionActive: () => void;
   markNotificationRead: (id: string) => void;
@@ -353,6 +374,8 @@ interface SessionState {
   ) => Promise<void>;
   rerunAutomationFromCard: (automationId: string, activityItemId?: string) => Promise<void>;
   setVoiceCallNudge: (nudge: Omit<VoiceCallNudge, 'receivedAtMs'> | null) => void;
+  setIncomingCall: (call: IncomingVoiceCallState | null) => void;
+  clearIncomingCall: (callId?: string) => void;
   dismissVoiceCallNudge: () => void;
   hydrateSavedAccounts: () => SavedAccount[];
   initSession: () => Promise<TransportAccount | null>;
@@ -365,8 +388,12 @@ interface SessionState {
   loadModelSummary: () => Promise<ModelSummaryResponse | null>;
   setModelSummaryLocal: (summary: ModelSummaryResponse | null) => void;
   switchBotModelRoute: (agentId: string, body: SetBotModelRoute) => Promise<SetBotModelRouteResponse>;
+  switchBotVoiceModelRoute: (agentId: string, body: SetBotVoiceModelRoute) => Promise<SetBotVoiceModelRouteResponse>;
+  switchVoiceCallModelRoute: (body: SetVoiceCallModelRoute) => Promise<SetVoiceCallModelRouteResponse>;
   switchDefaultModelRoute: (body: SetDefaultModelRoute) => Promise<SetDefaultModelRouteResponse>;
-  updateHostSettings: (patch: Partial<HostSettings>) => Promise<void>;
+  updateHostSettings: (
+    patch: Partial<HostSettings> & { localToolPermissionMachineId?: string },
+  ) => Promise<void>;
   setAppearance: (mode: AppearanceMode) => void;
   setLocaleMode: (mode: LocaleMode) => void;
   setSoundId: (id: SoundName) => void;
@@ -447,6 +474,7 @@ export function resetWorkspaceForAccountSwitch(opts?: {
     activityInbox: [],
     activityInboxUnreadCount: 0,
     voiceCallNudge: null,
+    incomingCall: null,
     trays: [],
     boxDiskPressure: null,
     connectionState: 'closed',
@@ -475,6 +503,7 @@ export function resetWorkspaceForAccountSwitch(opts?: {
 }
 
 let inFlightModelSummary: Promise<ModelSummaryResponse | null> | null = null;
+let lastSyncedHostLocaleKey: string | null = null;
 
 export const useSessionStore = create<SessionState>((set, get) => {
   const initialAppearance = readStoredAppearance();
@@ -526,6 +555,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     activityInbox: [],
     activityInboxUnreadCount: 0,
     voiceCallNudge: null,
+    incomingCall: null,
 
     markSessionActive: () => set({ hadSession: true }),
 
@@ -628,6 +658,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     switchAccount: async (id) => {
       const wasSyncing = isRealtimeSyncActive();
       const account = await api.transport.switchAccount(id);
+      lastSyncedHostLocaleKey = null;
       const accounts = dedupeAccountsByHostAndUser(await api.transport.listAccounts(), account.id);
       const hostId = computeHostId(account.gatewayUrl, account.deviceId);
       const cache = new HostLocalCache(hostId);
@@ -845,6 +876,14 @@ export const useSessionStore = create<SessionState>((set, get) => {
         };
       });
       const latest = get();
+      if (settingsRes.status === 'fulfilled' && latest.authenticated) {
+        const currentLang = latest.lang;
+        const syncKey = `${latest.hostId ?? ''}:${currentLang}`;
+        if (settingsRes.value?.osLocale !== currentLang && lastSyncedHostLocaleKey !== syncKey) {
+          lastSyncedHostLocaleKey = syncKey;
+          void api.setHostSettings({ osLocale: currentLang }).catch(() => undefined);
+        }
+      }
       if (latest.cache) {
         const curAgents = useRosterStore.getState().agents;
         if (curAgents.length > 0) {
@@ -923,6 +962,49 @@ export const useSessionStore = create<SessionState>((set, get) => {
       return res;
     },
 
+    switchBotVoiceModelRoute: async (agentId, body) => {
+      const res = await api.setBotVoiceModelRoute(agentId, body);
+      set((s) => {
+        if (!s.modelSummary) return {};
+        const nextBotVoiceRoutes = { ...(s.modelSummary.botVoiceRoutes ?? {}) };
+        if (res.route) {
+          nextBotVoiceRoutes[agentId] = res.route;
+        } else if (body.profileId === null) {
+          delete nextBotVoiceRoutes[agentId];
+        } else if (body.profileId) {
+          nextBotVoiceRoutes[agentId] = {
+            profileId: body.profileId,
+            effort: body.effort ?? 'default',
+          };
+        }
+        return {
+          modelSummary: {
+            ...s.modelSummary,
+            revision: res.revision ?? s.modelSummary.revision,
+            botVoiceRoutes: nextBotVoiceRoutes,
+          },
+          modelSummaryRevision: s.modelSummaryRevision + 1,
+        };
+      });
+      return res;
+    },
+
+    switchVoiceCallModelRoute: async (body) => {
+      const res = await api.setVoiceCallModelRoute(body);
+      set((s) => {
+        if (!s.modelSummary) return {};
+        return {
+          modelSummary: {
+            ...s.modelSummary,
+            revision: res.revision ?? s.modelSummary.revision,
+            voiceCallRoute: res.voiceCallRoute ?? null,
+          },
+          modelSummaryRevision: s.modelSummaryRevision + 1,
+        };
+      });
+      return res;
+    },
+
     switchDefaultModelRoute: async (body) => {
       const res = await api.setDefaultModelRoute(body);
       set((s) => {
@@ -941,8 +1023,9 @@ export const useSessionStore = create<SessionState>((set, get) => {
 
     updateHostSettings: async (patch) => {
       const requestedNotifEnabled = patch.notifications?.isEnabled;
+      const isPerMachinePermPatch = Boolean(patch.localToolPermissionMachineId);
       const before = get().hostSettings;
-      if (requestedNotifEnabled !== undefined) {
+      if (requestedNotifEnabled !== undefined && !isPerMachinePermPatch) {
         writeLocalNotificationsEnabled(get().hostId, requestedNotifEnabled);
         set({
           hostSettings: {
@@ -977,6 +1060,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
       applyDocumentLocale(nextLang);
       set({ localeMode, lang: nextLang });
       void getDesktopBridge()?.app?.setLanguage?.(nextLang);
+      if (get().authenticated) {
+        lastSyncedHostLocaleKey = `${get().hostId ?? ''}:${nextLang}`;
+        void api.setHostSettings({ osLocale: nextLang }).catch(() => undefined);
+      }
       void loadLocalePack(nextLang).then((loaded) => {
         if (loaded) {
           set((s) => ({ localePackVersion: s.localePackVersion + 1 }));
@@ -1209,5 +1296,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
         voiceCallNudge: nudge ? { ...nudge, receivedAtMs: Date.now() } : null,
       }),
     dismissVoiceCallNudge: () => set({ voiceCallNudge: null }),
+    setIncomingCall: (incomingCall) => set({ incomingCall }),
+    clearIncomingCall: (callId) =>
+      set((s) => {
+        if (!s.incomingCall) return s;
+        if (callId && s.incomingCall.callId !== callId) return s;
+        return { incomingCall: null };
+      }),
   };
 });

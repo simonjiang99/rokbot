@@ -78,6 +78,8 @@ export interface HostRequest {
   body?: unknown;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  /** True for intentional HTTP long-poll requests (disables short Tailcat fallback timeout). */
+  longPoll?: boolean;
   /** How main should return the body. Default 'auto' (json when content-type is JSON, else text). */
   responseType?: 'auto' | 'json' | 'text' | 'base64';
 }
@@ -195,6 +197,9 @@ export interface DesktopUpdateInfo {
   currentVersion: string;
   latestVersion?: string;
   notes?: string;
+  notesZh?: string;
+  notesEn?: string;
+  notesByLocale?: Record<string, string>;
   downloadUrl?: string;
   track?: DesktopUpdateTrack;
   status?: DesktopUpdateStatus;
@@ -260,7 +265,7 @@ export interface DesktopBootSnapshot {
     openAtLogin: boolean;
   };
   activeAccountId?: string | null;
-  windowRole?: 'main' | 'popout' | 'spotlight' | 'desktop-mount' | 'call-bar' | 'workbench-popout' | 'cua-indicator' | 'screen-pick-overlay' | 'floating-approval';
+  windowRole?: 'main' | 'popout' | 'spotlight' | 'desktop-mount' | 'call-bar' | 'workbench-popout' | 'cua-indicator' | 'screen-pick-overlay' | 'floating-approval' | 'teach-bar' | 'teach-annotate';
   popoutAgentId?: string | null;
   popoutWorkbenchTabId?: string | null;
   popoutWorkbenchTitle?: string | null;
@@ -286,6 +291,7 @@ export interface DesktopContextMenuRequest {
 export interface DesktopRuntimePreferences {
   spellCheckEnabled: boolean;
   hardwareAccelerationEnabled: boolean;
+  cuaIndicatorEnabled?: boolean;
   tailcatEnabled?: boolean;
   openAtLogin?: boolean;
   language?: string;
@@ -374,6 +380,8 @@ export interface CuaActiveTaskSnapshot {
   stepIndex?: number;
   totalSteps?: number;
   previewDataUrl?: string;
+  agentId?: string;
+  conversationAgentId?: string;
 }
 
 export interface CuaDriverSnapshot {
@@ -393,6 +401,7 @@ export interface CuaDriverSnapshot {
   actionLogCount: number;
   updatedAtMs: number;
   activeTask?: CuaActiveTaskSnapshot;
+  activeTasks?: CuaActiveTaskSnapshot[];
 }
 
 export interface DesktopMountState {
@@ -428,6 +437,7 @@ export interface DesktopCallBarResizeResult {
 
 export interface DesktopCallBarState {
   visible: boolean;
+  showSeq?: number;
   agentId?: string;
   agentName?: string;
   avatarColor?: string;
@@ -617,6 +627,79 @@ export interface DesktopUpdaterBridge {
   onStateChanged(cb: (state: DesktopUpdateInfo) => void): Unsub;
 }
 
+export type TeachBarAction =
+  | 'stop'
+  | 'cancel'
+  | 'toggle-mic'
+  | 'open-annotate'
+  | 'pick-element'
+  | 'capture-step';
+
+export interface DesktopTeachCursorMeta {
+  x: number;
+  y: number;
+  nx: number;
+  ny: number;
+  displayWidth: number;
+  displayHeight: number;
+  appName?: string;
+  windowTitle?: string;
+  element?: {
+    role?: string;
+    roleDescription?: string;
+    label?: string;
+    value?: string;
+    url?: string;
+  };
+}
+
+export interface DesktopTeachStepFrame {
+  ok: boolean;
+  imageDataUrl?: string;
+  mimeType?: 'image/jpeg' | 'image/png';
+  note?: string;
+  cursor?: DesktopTeachCursorMeta;
+  skippedReason?: 'in_flight' | 'rate_limited' | 'unchanged' | 'capture_failed';
+  frameCount: number;
+  capturedAtMs: number;
+}
+
+export interface DesktopTeachBarState {
+  visible: boolean;
+  agentId?: string;
+  agentName?: string;
+  title?: string;
+  elapsedSec?: number;
+  framesCount?: number;
+  annotationsCount?: number;
+  narrationsCount?: number;
+  micEnabled?: boolean;
+  cursor?: DesktopTeachCursorMeta | null;
+}
+
+export interface DesktopTeachAnnotationStroke {
+  tool: 'pen' | 'arrow' | 'rect';
+  color?: string;
+  label?: string;
+  points: Array<{ x: number; y: number }>;
+}
+
+export interface DesktopTeachAnnotateState {
+  visible: boolean;
+  agentId?: string;
+  agentName?: string;
+  title?: string;
+}
+
+export interface DesktopTeachAnnotateSubmitPayload {
+  strokes: DesktopTeachAnnotationStroke[];
+  caption?: string;
+  baseImageDataUrl?: string;
+  cursor?: DesktopTeachCursorMeta;
+  note?: string;
+  capturedAtMs?: number;
+}
+
 export interface RokBotDesktopBridge {
   readonly version: typeof DESKTOP_BRIDGE_VERSION;
   readonly platform: DesktopPlatform;
@@ -636,8 +719,10 @@ export interface RokBotDesktopBridge {
     dismissUpdateRestart?(): Promise<void>;
     quitAndInstallUpdate?(): Promise<void>;
     getRuntimePreferences?(): Promise<DesktopRuntimePreferences>;
+    onRuntimePreferencesChanged?(cb: (prefs: DesktopRuntimePreferences) => void): Unsub;
     setSpellCheckEnabled?(enabled: boolean): Promise<DesktopRuntimePreferences>;
     setHardwareAccelerationEnabled?(enabled: boolean): Promise<DesktopRuntimePreferences>;
+    setCuaIndicatorEnabled?(enabled: boolean): Promise<DesktopRuntimePreferences>;
     getOpenAtLogin?(): Promise<boolean>;
     setOpenAtLogin?(enabled: boolean): Promise<boolean>;
     setLanguage?(lang: 'zh' | 'en'): Promise<'zh' | 'en'>;
@@ -866,6 +951,33 @@ export interface RokBotDesktopBridge {
     resetVisionSession(callId?: string): Promise<void>;
   };
 
+  teach?: {
+    captureStepFrame(params?: {
+      sessionId?: string;
+      trigger?: string;
+      force?: boolean;
+      inspectCursor?: boolean;
+    }): Promise<DesktopTeachStepFrame>;
+    resetSession(sessionId?: string): Promise<void>;
+    getBarState(): Promise<DesktopTeachBarState>;
+    showBar(state: Partial<DesktopTeachBarState>): Promise<DesktopTeachBarState>;
+    updateBar(patch: Partial<DesktopTeachBarState>): Promise<DesktopTeachBarState>;
+    hideBar(): Promise<void>;
+    setBarInteractive(interactive: boolean): Promise<void>;
+    dragBarStart(): Promise<void>;
+    dragBarMove(): void;
+    dragBarEnd(): Promise<void>;
+    sendBarAction(action: TeachBarAction): Promise<void>;
+    onBarStateChanged(cb: (state: DesktopTeachBarState) => void): Unsub;
+    onBarAction(cb: (action: TeachBarAction) => void): Unsub;
+    getAnnotateState(): Promise<DesktopTeachAnnotateState>;
+    openAnnotate(state?: Partial<DesktopTeachAnnotateState>): Promise<DesktopTeachAnnotateState>;
+    closeAnnotate(): Promise<void>;
+    submitAnnotation(payload: DesktopTeachAnnotateSubmitPayload): Promise<void>;
+    onAnnotateStateChanged(cb: (state: DesktopTeachAnnotateState) => void): Unsub;
+    onAnnotationSubmitted(cb: (payload: DesktopTeachAnnotateSubmitPayload) => void): Unsub;
+  };
+
   spotlight?: {
     getPrefs(): Promise<DesktopSpotlightPrefs>;
     setPrefs(patch: {
@@ -933,6 +1045,17 @@ export interface RokBotDesktopBridge {
     setEnabled(enabled: boolean): Promise<DesktopTailcatStatus>;
   };
 
+  mcpBridge?: {
+    detectClients(): Promise<DesktopMcpClientInfo[]>;
+    installClient(opts: {
+      toolId: string;
+      mcpUrl: string;
+      token: string;
+      mode?: 'http' | 'stdio';
+    }): Promise<{ ok: true; toolId: string; configPath: string; mode: 'http' | 'stdio'; clients: DesktopMcpClientInfo[] }>;
+    uninstallClient(toolId: string): Promise<{ ok: true; toolId: string; removed: boolean; configPath: string; clients: DesktopMcpClientInfo[] }>;
+  };
+
   canvas: {
     /** e.g. `rokbot-canvas://<agentId>/<canvasId>` */
     urlFor(agentId: string, canvasId: string): string;
@@ -946,7 +1069,19 @@ declare global {
   }
 }
 
-export type WorkbenchEngineId = 'codex' | 'claude';
+export interface DesktopMcpClientInfo {
+  id: string;
+  name: string;
+  description: { zh: string; en: string };
+  detected: boolean;
+  installed: boolean;
+  configPath: string;
+  mode: 'http' | 'stdio' | null;
+  endpointUrl: string | null;
+  cliCommand?: string;
+}
+
+export type WorkbenchEngineId = 'codex' | 'claude' | 'agy' | 'acp';
 export type WorkbenchPermissionMode = 'default' | 'acceptEdits' | 'plan' | 'fullAccess';
 export type WorkbenchApprovalDecision = 'accept' | 'acceptForSession' | 'decline';
 

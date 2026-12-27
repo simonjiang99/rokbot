@@ -218,6 +218,7 @@ struct BotDetailView: View {
     @State private var showToolPermissionsSheet = false
     @State private var showSkillsSheet = false
     @State private var showMemorySheet = false
+    @State private var showVaultSheet = false
     @State private var showDeleteConfirm = false
     @State private var showCompactConfirm = false
     @State private var isCompacting = false
@@ -434,13 +435,20 @@ struct BotDetailView: View {
                             RokBotDivider()
                         }
 
-                        // Context Window with exact < 1000 token formatting
+                        // Context Window with exact < 1000 token formatting + multi-thread aggregate
                         let used = vm.contextInfo?["usedTokens"]?.int ?? 0
                         let win = vm.contextInfo?["contextWindowTokens"]?.int ?? 0
                         let hasCtx = vm.contextInfo != nil && win > 0
-                        let ctxSubtitle = hasCtx
+                        let aggObj = vm.contextInfo?["aggregate"]?.object
+                        let workerArrCount = vm.contextInfo?["workers"]?.array?.count ?? 0
+                        let workerCount = aggObj?["workerCount"]?.int ?? workerArrCount
+                        let maxWorkerPct = aggObj?["maxWorkerUsagePercent"]?.double ?? 0
+                        let baseSubtitle = hasCtx
                             ? formatContextWindowLabel(usedTokens: used, contextWindowTokens: win)
                             : L10n.t("查看上下文占用与摘要", "Inspect context usage & summary")
+                        let ctxSubtitle = workerCount > 0
+                            ? "\(baseSubtitle) · +\(workerCount) \(L10n.t("子线程", "workers")) (\(L10n.t("最高", "max")) \(Int(maxWorkerPct.rounded()))%)"
+                            : baseSubtitle
 
                         VStack(spacing: 0) {
                             detailSubtitleRow(
@@ -451,15 +459,16 @@ struct BotDetailView: View {
                                 showContextSheet = true
                             }
                             if hasCtx {
-                                let ratio = min(1.0, max(0.0, Double(used) / Double(max(1, win))))
+                                let mainRatio = min(1.0, max(0.0, Double(used) / Double(max(1, win))))
+                                let overallRatio = max(mainRatio, min(1.0, max(0.0, maxWorkerPct / 100.0)))
                                 GeometryReader { geo in
                                     ZStack(alignment: .leading) {
                                         Capsule()
                                             .fill(p.bgSurface2)
                                             .frame(height: 4)
                                         Capsule()
-                                            .fill(ratio > 0.85 ? p.warning : p.accent)
-                                            .frame(width: ratio > 0 ? max(4, geo.size.width * ratio) : 0, height: 4)
+                                            .fill(overallRatio >= 0.9 ? p.danger : (overallRatio >= 0.75 ? p.warning : p.accent))
+                                            .frame(width: mainRatio > 0 ? max(4, geo.size.width * mainRatio) : 0, height: 4)
                                     }
                                 }
                                 .frame(height: 4)
@@ -585,6 +594,15 @@ struct BotDetailView: View {
                                 palette: p
                             ) {
                                 showToolPermissionsSheet = true
+                            }
+                            RokBotDivider()
+                            detailRow(
+                                icon: "key.fill",
+                                title: L10n.t("密钥保险库", "Vault Secrets"),
+                                trailing: nil,
+                                palette: p
+                            ) {
+                                showVaultSheet = true
                             }
                             RokBotDivider()
                             detailRow(
@@ -866,6 +884,9 @@ struct BotDetailView: View {
         }
         .sheet(isPresented: $showMemorySheet) {
             BotMemorySheet(vm: vm)
+        }
+        .sheet(isPresented: $showVaultSheet) {
+            VaultSecretsView(session: session, initialAgentId: agentId, isPresentedAsSheet: true)
         }
         .fullScreenCover(item: $vncPayload) { payload in
             VNCWebViewSheet(
@@ -2359,6 +2380,30 @@ private struct BotTaskProgressSheet: View {
                                     Text(summary)
                                         .font(.system(size: 14))
                                         .foregroundStyle(p.textSecondary)
+                                }
+                                if prog.lane != nil || prog.workerModel != nil || prog.touchedFilesCount > 0 || prog.lastVerificationPassed != nil {
+                                    HStack(spacing: 8) {
+                                        if let lane = prog.lane {
+                                            Text(lane == "worker" ? L10n.t("后台子线程 · 主聊可用", "Background · Chat ready") : (lane == "hybrid" ? L10n.t("主聊 + 后台", "Main + Bg") : L10n.t("主聊", "Main")))
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(p.accent)
+                                        }
+                                        if let model = prog.workerModel, !model.isEmpty {
+                                            Text(model)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(p.textSecondary)
+                                        }
+                                        if prog.touchedFilesCount > 0 {
+                                            Text(L10n.t("\(prog.touchedFilesCount) 个文件", "\(prog.touchedFilesCount) files"))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(p.textSecondary)
+                                        }
+                                        if let passed = prog.lastVerificationPassed {
+                                            Text(passed ? L10n.t("验证通过", "Verified") : L10n.t("验证失败", "Check failed"))
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(passed ? p.success : p.danger)
+                                        }
+                                    }
                                 }
                             }
                             .padding(16)
@@ -4317,9 +4362,13 @@ private struct BotMemorySheet: View {
     @State private var draftContent: String = ""
     @State private var didHydrate = false
     @State private var savedBanner = false
+    @State private var itemTab: String = "active"
 
     var body: some View {
         let p = RokBotPalette.forScheme(scheme)
+        let activeItems = vm.memoryDocument.items.filter { $0.status == "active" }
+        let archivedItems = vm.memoryDocument.items.filter { $0.status == "archived" || $0.status == "superseded" }
+        let visibleItems = itemTab == "active" ? activeItems : archivedItems
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -4348,25 +4397,136 @@ private struct BotMemorySheet: View {
                         .transition(.opacity)
                     }
 
-                    if !vm.memoryDocument.items.isEmpty {
-                        Text(L10n.t("结构化记忆条目", "Memory Entries"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(p.textSecondary)
-                            .padding(.leading, 4)
-
+                    if !vm.memoryDocument.readOnly {
                         RokBotCardGroup {
-                            ForEach(Array(vm.memoryDocument.items.enumerated()), id: \.element.id) { idx, entry in
-                                if idx > 0 { RokBotDivider() }
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(entry.kind.uppercased())
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(p.textSecondary)
-                                    Text(entry.content)
-                                        .font(.system(size: 14))
+                            Toggle(
+                                L10n.t("自动从对话提炼记忆", "Auto-extract from chats"),
+                                isOn: Binding(
+                                    get: { vm.memoryDocument.learnEnabled },
+                                    set: { next in Task { await vm.toggleMemoryLearnEnabled(next) } }
+                                )
+                            )
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            RokBotDivider()
+                            HStack(spacing: 10) {
+                                Button {
+                                    RokBotHaptics.lightClick()
+                                    Task { await vm.extractMemoryNow() }
+                                } label: {
+                                    Label(L10n.t("立即提炼", "Extract Now"), systemImage: "sparkles")
+                                        .font(.system(size: 13, weight: .medium))
                                         .foregroundStyle(p.textPrimary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(p.bgSurface2)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
-                                .padding(14)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .buttonStyle(.plain)
+                                .disabled(vm.isLoadingMemory)
+
+                                Button {
+                                    RokBotHaptics.lightClick()
+                                    Task { await vm.runMemoryDream() }
+                                } label: {
+                                    Label(L10n.t("整理记忆", "Auto Dream"), systemImage: "brain.head.profile")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(p.textPrimary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(p.bgSurface2)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.isLoadingMemory)
+                            }
+                            .padding(12)
+                        }
+                    }
+
+                    if !vm.memoryDocument.items.isEmpty {
+                        RokBotSegmentedTabs(
+                            options: [
+                                RokBotSegmentedTabOption(value: "active", label: L10n.t("活跃 (\(activeItems.count))", "Active (\(activeItems.count))")),
+                                RokBotSegmentedTabOption(value: "archived", label: L10n.t("归档 (\(archivedItems.count))", "Archive (\(archivedItems.count))")),
+                            ],
+                            selection: $itemTab,
+                            isCompact: true
+                        )
+
+                        if !visibleItems.isEmpty {
+                            RokBotCardGroup {
+                                ForEach(Array(visibleItems.enumerated()), id: \.element.id) { idx, entry in
+                                    if idx > 0 { RokBotDivider() }
+                                    HStack(alignment: .top, spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                Text(entry.category.uppercased())
+                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                    .foregroundStyle(p.textSecondary)
+                                                if entry.pinned {
+                                                    Image(systemName: "pin.fill")
+                                                        .font(.system(size: 10))
+                                                        .foregroundStyle(p.textPrimary)
+                                                }
+                                                if entry.status == "superseded" {
+                                                    Text(L10n.t("已替代", "Superseded"))
+                                                        .font(.system(size: 10))
+                                                        .foregroundStyle(p.textMuted)
+                                                }
+                                            }
+                                            Text(entry.content)
+                                                .font(.system(size: 14))
+                                                .foregroundStyle(p.textPrimary)
+                                        }
+                                        Spacer(minLength: 4)
+                                        if !vm.memoryDocument.readOnly {
+                                            HStack(spacing: 2) {
+                                                if itemTab == "active" {
+                                                    Button {
+                                                        Task { await vm.toggleMemoryItemPin(entry) }
+                                                    } label: {
+                                                        Image(systemName: entry.pinned ? "pin.slash" : "pin")
+                                                            .font(.system(size: 13))
+                                                            .foregroundStyle(p.textSecondary)
+                                                            .frame(width: 28, height: 28)
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                    Button {
+                                                        Task { await vm.setMemoryItemStatus(entry, status: "archived") }
+                                                    } label: {
+                                                        Image(systemName: "archivebox")
+                                                            .font(.system(size: 13))
+                                                            .foregroundStyle(p.textSecondary)
+                                                            .frame(width: 28, height: 28)
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                } else {
+                                                    Button {
+                                                        Task { await vm.setMemoryItemStatus(entry, status: "active") }
+                                                    } label: {
+                                                        Image(systemName: "arrow.uturn.backward")
+                                                            .font(.system(size: 13))
+                                                            .foregroundStyle(p.textSecondary)
+                                                            .frame(width: 28, height: 28)
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                }
+                                                Button {
+                                                    Task { await vm.deleteMemoryItem(entry) }
+                                                } label: {
+                                                    Image(systemName: "trash")
+                                                        .font(.system(size: 13))
+                                                        .foregroundStyle(p.danger)
+                                                        .frame(width: 28, height: 28)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
                     }

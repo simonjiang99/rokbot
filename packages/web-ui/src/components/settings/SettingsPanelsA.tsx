@@ -33,6 +33,7 @@ import {
   LayoutGrid,
   Loader2,
   LogOut,
+  Mic,
   Play,
   Plus,
   RefreshCw,
@@ -56,12 +57,16 @@ import type {
 } from '@rokbot/protocol';
 import {
   USAGE_COMPOSITION_COLORS,
+  formatCacheHitPct,
   formatClockTime,
   formatCompactCount,
   formatDeltaPct,
   formatKindLabel,
   formatLatencyMs,
   formatSpeedTps,
+  formatTokenShort,
+  resolveRequestCacheHitRate,
+  resolveRequestOutputTps,
   usageSeriesColor,
 } from '@/lib/usage-palette';
 import {
@@ -73,7 +78,17 @@ import {
 } from '@/components/usage/UsageCharts';
 import { isSimplifiedChinese } from '@rokbot/protocol';
 import { LanguageSelect } from '@/components/common/LanguageSelect';
-import { bi } from '@/lib/i18n';
+import { bi, type Lang } from '@/lib/i18n';
+import {
+  acquireMicStream,
+  listAudioInputDevices,
+  readMicPreferences,
+  subscribeMicPreferences,
+  writeMicPreferences,
+  type AudioInputDeviceOption,
+  type MicPreferences,
+} from '@/lib/mic-capture';
+import { SoftwareMicAgc, isMicPermissionDeniedError } from '@/lib/voice-audio';
 import { isAdminAccount, isMemberAccount } from '@/lib/permissions';
 import { playNotificationSound, SOUND_OPTIONS, triggerHaptic } from '@/lib/sounds';
 import type { AppearanceMode, LocaleMode } from '@/lib/theme';
@@ -160,6 +175,7 @@ const SCENARIOS: Array<{ key: ScenarioKey; zh: string; en: string }> = [
   { key: 'automation', zh: '定时任务', en: 'Automations' },
   { key: 'proactive', zh: '主动互动', en: 'Proactive check-ins' },
   { key: 'voiceCall', zh: '语音通话', en: 'Voice call' },
+  { key: 'computerUse', zh: '桌面操控 (CUA)', en: 'Computer use (CUA)' },
 ];
 
 function isDecisionModelId(id: string): boolean {
@@ -1128,6 +1144,8 @@ export const AccountSettingsPanel: React.FC = () => {
 export const DesktopQuickAccessSettingsPanel: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
   const pushToast = useUiStore((s) => s.pushToast);
+  const cuaIndicatorEnabled = useUiStore((s) => s.cuaIndicatorEnabled);
+  const setCuaIndicatorEnabled = useUiStore((s) => s.setCuaIndicatorEnabled);
   const bridge = getDesktopBridge();
   const isMac =
     bridge?.platform === 'darwin' ||
@@ -1356,36 +1374,64 @@ export const DesktopQuickAccessSettingsPanel: React.FC = () => {
         </section>
       )}
 
-      {bridge.desktopMount && (
+      {(bridge.desktopMount || bridge.cua) && (
         <section className="space-y-2" data-testid="settings-desktop-floating-section">
           <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
             {bi('桌面悬浮窗', 'Floating Windows', lang)}
           </div>
           <div className="rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] divide-y divide-[var(--rok-border-subtle)] overflow-hidden">
+            {bridge.desktopMount && (
+              <div
+                data-setting-item-id="desktop-quick-access.floating-bot"
+                className="p-4 flex items-center justify-between gap-4"
+              >
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-semibold text-[var(--rok-text-primary)]">
+                    {bi('在桌面上显示悬浮 Bot', 'Show Floating Bot on Desktop', lang)}
+                  </div>
+                  <div className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
+                    {bi(
+                      '在桌面角落常驻 Bot 头像，支持快捷切换对话与语音通话状态展示',
+                      'Keep a floating Bot avatar on your desktop for quick chat access and call status',
+                      lang,
+                    )}
+                  </div>
+                </div>
+                <RokBotSwitch
+                  testId="desktop-mount-toggle-switch"
+                  checked={Boolean(desktopMountState?.visible)}
+                  onChange={(checked) => {
+                    const dm = bridge.desktopMount;
+                    if (!dm) return;
+                    const task = checked ? dm.show() : dm.hide();
+                    void task.then((st) => setDesktopMountState(st)).catch(() => undefined);
+                  }}
+                />
+              </div>
+            )}
+
             <div
-              data-setting-item-id="desktop-quick-access.floating-bot"
+              data-setting-item-id="desktop-quick-access.cua-indicator"
               className="p-4 flex items-center justify-between gap-4"
             >
               <div className="min-w-0">
                 <div className="text-[13.5px] font-semibold text-[var(--rok-text-primary)]">
-                  {bi('在桌面上显示悬浮 Bot', 'Show Floating Bot on Desktop', lang)}
+                  {bi('显示 CUA 运行状态提示', 'Show CUA running indicator', lang)}
                 </div>
                 <div className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
                   {bi(
-                    '在桌面角落常驻 Bot 头像，支持快捷切换对话与语音通话状态展示',
-                    'Keep a floating Bot avatar on your desktop for quick chat access and call status',
+                    '长耗时 CUA 任务运行期间，在屏幕底部悬浮条与当前会话胶囊右侧显示状态与急停提示；关闭后不影响 CUA 执行（仍可用 ⌘/Ctrl+Shift+. 急停）',
+                    'Show the bottom floating bar and active chat header badge during long-running CUA tasks; turning this off hides the UI only (Cmd/Ctrl+Shift+. emergency stop stays available)',
                     lang,
                   )}
                 </div>
               </div>
               <RokBotSwitch
-                testId="desktop-mount-toggle-switch"
-                checked={Boolean(desktopMountState?.visible)}
+                testId="cua-indicator-toggle-switch"
+                checked={cuaIndicatorEnabled}
                 onChange={(checked) => {
-                  const dm = bridge.desktopMount;
-                  if (!dm) return;
-                  const task = checked ? dm.show() : dm.hide();
-                  void task.then((st) => setDesktopMountState(st)).catch(() => undefined);
+                  setCuaIndicatorEnabled(checked);
+                  void bridge.app?.setCuaIndicatorEnabled?.(checked).catch(() => undefined);
                 }}
               />
             </div>
@@ -1403,6 +1449,7 @@ export const ModelsSettingsPanel: React.FC = () => {
   const loadModelSummary = useSessionStore((s) => s.loadModelSummary);
   const switchDefaultModelRoute = useSessionStore((s) => s.switchDefaultModelRoute);
   const switchBotModelRoute = useSessionStore((s) => s.switchBotModelRoute);
+  const switchBotVoiceModelRoute = useSessionStore((s) => s.switchBotVoiceModelRoute);
   const agents = useRosterStore((s) => s.agents);
   const pushToast = useUiStore((s) => s.pushToast);
 
@@ -2423,6 +2470,7 @@ export const ModelsSettingsPanel: React.FC = () => {
               <div className="px-4 pb-3.5 pt-1 grid grid-cols-1 sm:grid-cols-2 gap-2.5 border-t border-[var(--rok-border-subtle)]">
                 {SCENARIOS.map((sc) => {
                   const cur = config.scenarioRoutes?.[sc.key]?.profileId ?? '';
+                  const isVoiceCallScenario = sc.key === 'voiceCall';
                   return (
                     <div
                       key={sc.key}
@@ -2431,13 +2479,26 @@ export const ModelsSettingsPanel: React.FC = () => {
                       <span className="block text-[12px] font-medium text-[var(--rok-text-secondary)]">
                         {bi(sc.zh, sc.en, lang)}
                       </span>
+                      {isVoiceCallScenario && (
+                        <span className="block text-[10.5px] leading-snug text-[var(--rok-text-muted)]">
+                          {bi(
+                            '未设置时默认跟随各 Bot 自身模型；通话时作为低延迟前台，复杂操作异步派单给主线程。',
+                            'Defaults to each Bot’s own model when unset; runs as a fast spoken frontdesk that dispatches tasks to the main thread.',
+                            lang,
+                          )}
+                        </span>
+                      )}
                       <HostModelPicker
                         profiles={summaryProfiles}
                         providers={config.providers}
                         value={cur}
                         defaultProfileId={effectiveDefaultRoute?.profileId ?? null}
                         allowInherit
-                        inheritLabel={bi('沿用默认路由', 'Follow default route', lang)}
+                        inheritLabel={
+                          isVoiceCallScenario
+                            ? bi('跟随 Bot 模型', 'Follow Bot model', lang)
+                            : bi('沿用默认路由', 'Follow default route', lang)
+                        }
                         catalogModelsByProvider={catalogByProvider}
                         allowedModalities={sc.key === 'decisionGate' ? ['decision', 'chat'] : undefined}
                         size="sm"
@@ -2478,7 +2539,40 @@ export const ModelsSettingsPanel: React.FC = () => {
         const configurableBots = agents.filter((a) => !a.isGroup);
         if (configurableBots.length === 0) return null;
         const botRoutesMap = modelSummary?.botRoutes ?? config?.botRoutes ?? {};
-        const botOverrideCount = configurableBots.filter((b) => Boolean(botRoutesMap[b.id]?.profileId)).length;
+        const botVoiceRoutesMap = modelSummary?.botVoiceRoutes ?? config?.botVoiceRoutes ?? {};
+        const globalVoiceProfileId =
+          modelSummary?.voiceCallRoute?.profileId ?? config?.scenarioRoutes?.voiceCall?.profileId ?? '';
+        const botOverrideCount = configurableBots.filter(
+          (b) => Boolean(botRoutesMap[b.id]?.profileId || botVoiceRoutesMap[b.id]?.profileId),
+        ).length;
+        const handleSwitchBotVoice = async (botId: string, nextProfileId: string | null) => {
+          if (savingBotId) return;
+          setSavingBotId(botId);
+          try {
+            await switchBotVoiceModelRoute(botId, { profileId: nextProfileId });
+            if (config) {
+              const nextBotVoiceRoutes = { ...(config.botVoiceRoutes ?? {}) };
+              if (!nextProfileId) delete nextBotVoiceRoutes[botId];
+              else {
+                nextBotVoiceRoutes[botId] = {
+                  profileId: nextProfileId,
+                  effort: nextBotVoiceRoutes[botId]?.effort ?? 'default',
+                };
+              }
+              setConfig({ ...config, botVoiceRoutes: nextBotVoiceRoutes });
+            }
+            pushToast(
+              nextProfileId
+                ? bi('已更新语音通话模型，下一句生效', 'Voice call model updated for next turn', lang)
+                : bi('已恢复跟随 Bot/全局通话模型', 'Voice call model reset to inherit', lang),
+              'success',
+            );
+          } catch (err) {
+            pushToast(err instanceof Error ? err.message : bi('切换失败', 'Switch failed', lang), 'danger');
+          } finally {
+            setSavingBotId(null);
+          }
+        };
         const handleSwitchBot = async (
           botId: string,
           nextProfileId: string | null,
@@ -2666,6 +2760,31 @@ export const ModelsSettingsPanel: React.FC = () => {
                             </button>
                           )}
                         </div>
+                        <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--rok-border-subtle)]/60">
+                          <span className="text-[11px] text-[var(--rok-text-muted)] pl-1">
+                            {bi('语音通话模型', 'Voice call model', lang)}
+                          </span>
+                          <HostModelPicker
+                            profiles={summaryProfiles}
+                            providers={config?.providers}
+                            value={botVoiceRoutesMap[bot.id]?.profileId ?? ''}
+                            defaultProfileId={curPid || globalVoiceProfileId || effectiveDefaultRoute?.profileId || null}
+                            allowInherit
+                            inheritLabel={
+                              globalVoiceProfileId
+                                ? bi('跟随全局通话模型', 'Follow global voice model', lang)
+                                : bi('跟随 Bot 模型', 'Follow Bot model', lang)
+                            }
+                            catalogModelsByProvider={catalogByProvider}
+                            size="pill"
+                            testId={`models-bot-voice-route-select-${bot.id}`}
+                            title={bi(`选择 ${bot.name || bot.id} 语音通话模型`, `Voice call model for ${bot.name || bot.id}`, lang)}
+                            disabled={savingBotId === bot.id}
+                            lang={lang}
+                            onChange={(val) => void handleSwitchBotVoice(bot.id, val || null)}
+                            className="max-w-[195px] rounded-lg"
+                          />
+                        </div>
                         {isCustom && curFallbacks.length > 0 && (
                           <div className="ml-8 pl-2.5 border-l-2 border-[var(--rok-border-subtle)] space-y-1.5">
                             {curFallbacks.map((fb, idx) => (
@@ -2786,6 +2905,7 @@ export const UsageSettingsPanel: React.FC = () => {
     provider?: string;
     profile?: string;
     kind?: string;
+    role?: string;
     user?: string;
     status?: string;
   }>({});
@@ -2811,7 +2931,7 @@ export const UsageSettingsPanel: React.FC = () => {
 
   useEffect(() => {
     setOffset(0);
-  }, [range, customFrom, customTo, scope, usageFilterAgentId, filters.model, filters.provider, filters.profile, filters.kind, filters.user, filters.status]);
+  }, [range, customFrom, customTo, scope, usageFilterAgentId, filters.model, filters.provider, filters.profile, filters.kind, filters.role, filters.user, filters.status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2826,6 +2946,7 @@ export const UsageSettingsPanel: React.FC = () => {
         ...(filters.provider ? { provider: filters.provider } : {}),
         ...(filters.profile ? { profile: filters.profile } : {}),
         ...(filters.kind ? { kind: filters.kind } : {}),
+        ...(filters.role ? { role: filters.role } : {}),
         ...(filters.user ? { user: filters.user } : {}),
         ...(filters.status ? { status: filters.status } : {}),
         offset,
@@ -2857,6 +2978,7 @@ export const UsageSettingsPanel: React.FC = () => {
         ...(filters.provider ? { provider: filters.provider } : {}),
         ...(filters.profile ? { profile: filters.profile } : {}),
         ...(filters.kind ? { kind: filters.kind } : {}),
+        ...(filters.role ? { role: filters.role } : {}),
         ...(filters.user ? { user: filters.user } : {}),
         ...(filters.status ? { status: filters.status } : {}),
       });
@@ -2958,12 +3080,25 @@ export const UsageSettingsPanel: React.FC = () => {
     const bName = botList.find((b) => b.id === usageFilterAgentId)?.name || usageFilterAgentId;
     activeFilterEntries.push({ key: 'agent', label: `${bi('Bot', 'Bot', lang)}: ${bName}`, onClear: () => setUsageFilterAgentId(null) });
   }
-  (['model', 'provider', 'profile', 'kind', 'user', 'status'] as const).forEach((k) => {
+  (['model', 'provider', 'profile', 'kind', 'role', 'user', 'status'] as const).forEach((k) => {
     const v = filters[k];
     if (v) {
+      const roleMap: Record<string, { zh: string; en: string }> = {
+        main: { zh: '前台主线程', en: 'Main Thread' },
+        worker: { zh: '工作子线程', en: 'Workers' },
+        decision: { zh: '决策与旁路', en: 'Decision & Sidecar' },
+        compaction: { zh: '压缩与摘要', en: 'Compaction & Memory' },
+        other: { zh: '其他', en: 'Other' },
+      };
       activeFilterEntries.push({
         key: k,
-        label: `${k}: ${k === 'kind' ? formatKindLabel(v, lang) : v}`,
+        label: `${k}: ${
+          k === 'kind'
+            ? formatKindLabel(v, lang)
+            : k === 'role'
+              ? bi(roleMap[v]?.zh ?? v, roleMap[v]?.en ?? v, lang)
+              : v
+        }`,
         onClear: () => setFilters((prev) => ({ ...prev, [k]: undefined })),
       });
     }
@@ -3293,6 +3428,59 @@ export const UsageSettingsPanel: React.FC = () => {
         </div>
       </div>
 
+      {/* Role-separated breakdown cards */}
+      {(report?.roleBreakdown?.length ?? 0) > 0 && (
+        <div data-testid="usage-role-breakdown" className="space-y-1.5">
+          <div className="px-0.5 text-[11.5px] font-medium text-[var(--rok-text-muted)]">
+            {bi('按执行角色拆分对比', 'By Execution Role', lang)}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            {report!.roleBreakdown!.map((rb) => {
+              const selected = filters.role === rb.role;
+              const hitPct = rb.cacheHitRate != null ? `${Math.round(rb.cacheHitRate * 100)}%` : '—';
+              const sharePct = `${Math.round((rb.share ?? 0) * 100)}%`;
+              return (
+                <button
+                  key={rb.role}
+                  type="button"
+                  data-testid={`usage-role-card-${rb.role}`}
+                  onClick={() =>
+                    setFilters((prev) => ({
+                      ...prev,
+                      role: prev.role === rb.role ? undefined : rb.role,
+                    }))
+                  }
+                  className={`p-3 rounded-[14px] border text-left cursor-pointer transition ${
+                    selected
+                      ? 'bg-[var(--rok-accent)]/10 border-[var(--rok-accent)]'
+                      : 'bg-[var(--rok-bg-card)] border-[var(--rok-border-subtle)] hover:bg-[var(--rok-bg-surface-2)]/50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1 text-[11px] text-[var(--rok-text-muted)]">
+                    <span className="truncate font-medium">{bi(rb.labelZh, rb.labelEn, lang)}</span>
+                    <span className="font-mono tabular-nums shrink-0">{sharePct}</span>
+                  </div>
+                  <div className="text-[16px] font-bold font-mono tabular-nums mt-0.5 truncate">
+                    {formatCompactCount(rb.total, lang)}
+                  </div>
+                  <div className="text-[10.5px] text-[var(--rok-text-muted)] tabular-nums mt-0.5 flex items-center justify-between gap-1">
+                    <span className={rb.cacheHitRate != null && rb.cacheHitRate > 0 ? 'text-[#1BAF7A]' : undefined}>
+                      {bi('缓存', 'Cache', lang)} {hitPct}
+                    </span>
+                    <span className="font-mono">{formatLatencyMs(rb.avgDurationMs)}</span>
+                  </div>
+                  {rb.cost != null && (
+                    <div className="text-[10px] font-mono text-[var(--rok-text-muted)] mt-0.5">
+                      {currencySym}{rb.cost.toFixed(rb.cost >= 1 ? 2 : 4)}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* 4-segment Token composition */}
       <TokenCompositionBar
         input={totals.input ?? 0}
@@ -3450,38 +3638,101 @@ export const UsageSettingsPanel: React.FC = () => {
             {recentItems.map((it, idx) => {
               const st = String(it.status ?? '').toLowerCase();
               const failed = st === 'error' || st === 'failed';
+              const reqInput = Number(it.input ?? 0);
+              const reqOutput = Number(it.output ?? 0);
+              const reqCached = Number(it.cached ?? 0);
+              const reqDurationMs =
+                typeof it.durationMs === 'number' && Number.isFinite(it.durationMs) ? it.durationMs : null;
+              const reqTtftMs =
+                typeof it.ttftMs === 'number' && Number.isFinite(it.ttftMs) ? it.ttftMs : null;
+              const reqCacheHitRate = resolveRequestCacheHitRate({
+                cacheHitRate: it.cacheHitRate,
+                cached: reqCached,
+                input: reqInput,
+              });
+              const reqOutputTps = resolveRequestOutputTps({
+                outputTokensPerSec: it.outputTokensPerSec,
+                output: reqOutput,
+                generationMs: it.generationMs,
+                durationMs: reqDurationMs,
+              });
+              const rawAt = (it.at as string | undefined) ?? (it.createdAtMs as number | undefined);
               return (
                 <div
                   key={String(it.id ?? idx)}
-                  className="py-2 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
+                  data-testid="usage-request-row"
+                  className="py-2.5 first:pt-0 last:pb-0 space-y-1 text-[11.5px]"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: failed ? USAGE_COMPOSITION_COLORS.failed : USAGE_COMPOSITION_COLORS.cacheRead }}
-                    />
-                    <span className="font-mono truncate text-[var(--rok-text-primary)]">{String(it.model ?? '—')}</span>
-                    <span className="px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[10px] text-[var(--rok-text-secondary)] shrink-0">
-                      {formatKindLabel(String(it.kind ?? 'chat'), lang)}
-                    </span>
-                    {Boolean(it.provider) && (
-                      <span className="text-[10.5px] text-[var(--rok-text-muted)] truncate">{String(it.provider)}</span>
-                    )}
-                    {Boolean(it.agent) && (
-                      <span className="text-[10.5px] text-[var(--rok-text-muted)] truncate">· {String(it.agent)}</span>
-                    )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: failed ? USAGE_COMPOSITION_COLORS.failed : USAGE_COMPOSITION_COLORS.cacheRead }}
+                      />
+                      <span className="font-mono truncate text-[var(--rok-text-primary)]">{String(it.model ?? '—')}</span>
+                      <span className="px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[10px] text-[var(--rok-text-secondary)] shrink-0">
+                        {formatKindLabel(String(it.kind ?? 'chat'), lang)}
+                      </span>
+                      {typeof it.subagentId === 'string' && it.subagentId && (
+                        <span
+                          data-testid="usage-request-subagent-tag"
+                          className="px-1.5 py-0.5 rounded-full bg-[var(--rok-accent)]/12 text-[10px] font-mono text-[var(--rok-accent)] shrink-0"
+                          title={it.subagentId}
+                        >
+                          #{it.subagentId.slice(0, 8)}
+                        </span>
+                      )}
+                      {Boolean(it.provider) && (
+                        <span className="text-[10.5px] text-[var(--rok-text-muted)] truncate">{String(it.provider)}</span>
+                      )}
+                      {Boolean(it.agent) && (
+                        <span className="text-[10.5px] text-[var(--rok-text-muted)] truncate">· {String(it.agent)}</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 font-mono tabular-nums text-[var(--rok-text-muted)] shrink-0">
+                      {typeof it.cost === 'number' && (
+                        <span>{currencySym}{it.cost.toFixed(it.cost >= 1 ? 2 : 4)}</span>
+                      )}
+                      <span title={rawAt !== undefined ? String(rawAt) : undefined}>
+                        {formatClockTime(rawAt)}
+                      </span>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums text-[var(--rok-text-muted)] shrink-0">
-                    <span>{formatLatencyMs(typeof it.durationMs === 'number' ? it.durationMs : null)}</span>
-                    {typeof it.ttftMs === 'number' && (
-                      <span className="text-[10.5px]">TTFT {formatLatencyMs(it.ttftMs)}</span>
-                    )}
-                    <span className="text-[#2A78D6]">{Number(it.input ?? 0).toLocaleString()}↑</span>
-                    <span className="text-[#EB6834]">{Number(it.output ?? 0).toLocaleString()}↓</span>
-                    {typeof it.cost === 'number' && (
-                      <span>{currencySym}{it.cost.toFixed(it.cost >= 1 ? 2 : 4)}</span>
-                    )}
-                    <span>{formatClockTime((it.at as string | undefined) ?? (it.createdAtMs as number | undefined))}</span>
+                  <div className="pl-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono tabular-nums text-[11px] text-[var(--rok-text-muted)]">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      <span
+                        data-testid="usage-request-input"
+                        title={`${reqInput.toLocaleString()} tokens`}
+                        className="text-[#2A78D6]"
+                      >
+                        {formatTokenShort(reqInput)}↑
+                      </span>
+                      <span
+                        data-testid="usage-request-output"
+                        title={`${reqOutput.toLocaleString()} tokens`}
+                        className="text-[#EB6834]"
+                      >
+                        {formatTokenShort(reqOutput)}↓
+                      </span>
+                      <span
+                        data-testid="usage-request-cache-hit"
+                        title={`${reqCached.toLocaleString()} / ${reqInput.toLocaleString()} tokens`}
+                        className={reqCacheHitRate !== null && reqCacheHitRate > 0 ? 'text-[#1BAF7A]' : undefined}
+                      >
+                        {bi('缓存', 'Cache', lang)} {formatCacheHitPct(reqCacheHitRate)}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      <span>
+                        {bi('耗时', 'Dur', lang)} {formatLatencyMs(reqDurationMs)}
+                      </span>
+                      <span data-testid="usage-request-ttft">
+                        {bi('首字', 'TTFT', lang)} {formatLatencyMs(reqTtftMs)}
+                      </span>
+                      <span data-testid="usage-request-speed">
+                        {bi('速度', 'Speed', lang)} {formatSpeedTps(reqOutputTps)}
+                      </span>
+                    </div>
                   </div>
                 </div>
               );
@@ -3829,6 +4080,362 @@ export const AppearanceSettingsPanel: React.FC = () => {
         </div>
       </section>
     </div>
+  );
+};
+
+const MicrophoneSettingsSection: React.FC<{ lang: Lang }> = ({ lang }) => {
+  const pushToast = useUiStore((s) => s.pushToast);
+  const [micPref, setMicPref] = useState<MicPreferences>(() => readMicPreferences());
+  const [devices, setDevices] = useState<AudioInputDeviceOption[]>([]);
+  const [testing, setTesting] = useState(false);
+  const [activeTrackLabel, setActiveTrackLabel] = useState('');
+  const [testLevel, setTestLevel] = useState(0);
+  const [testGain, setTestGain] = useState(1.0);
+  const [testError, setTestError] = useState<string | null>(null);
+  const testCleanupRef = useRef<(() => void) | null>(null);
+  const micPrefRef = useRef<MicPreferences>(micPref);
+  const agcRef = useRef<SoftwareMicAgc | null>(null);
+
+  const refreshDevices = async () => {
+    const list = await listAudioInputDevices();
+    setDevices(list);
+  };
+
+  useEffect(() => {
+    micPrefRef.current = micPref;
+    agcRef.current?.updateConfig({
+      enabled: micPref.autoBoost,
+      manualGain: micPref.inputGain,
+    });
+  }, [micPref]);
+
+  useEffect(() => {
+    void refreshDevices();
+    const unsub = subscribeMicPreferences((next) => {
+      micPrefRef.current = next;
+      setMicPref(next);
+    });
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    const onChange = () => {
+      void refreshDevices();
+    };
+    if (md && typeof md.addEventListener === 'function') {
+      md.addEventListener('devicechange', onChange);
+    }
+    return () => {
+      unsub();
+      if (md && typeof md.removeEventListener === 'function') {
+        md.removeEventListener('devicechange', onChange);
+      }
+      testCleanupRef.current?.();
+      testCleanupRef.current = null;
+    };
+  }, []);
+
+  const stopMicTest = () => {
+    testCleanupRef.current?.();
+    testCleanupRef.current = null;
+    agcRef.current = null;
+    setTesting(false);
+    setTestLevel(0);
+    setTestGain(1.0);
+    setActiveTrackLabel('');
+  };
+
+  const startMicTest = async () => {
+    stopMicTest();
+    setTestError(null);
+    let stream: MediaStream | null = null;
+    let audioCtx: AudioContext | null = null;
+    let rafId = 0;
+    let stopped = false;
+
+    const cleanup = () => {
+      if (stopped) return;
+      stopped = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      stream?.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+      void audioCtx?.close?.().catch(() => undefined);
+    };
+
+    try {
+      const pref = micPrefRef.current;
+      stream = await acquireMicStream('dictation', pref);
+      const track = stream.getAudioTracks()[0];
+      setActiveTrackLabel(track?.label?.trim() || bi('默认麦克风', 'Default microphone', lang));
+      void refreshDevices();
+
+      const AudioCtx =
+        typeof window !== 'undefined'
+          ? window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+          : undefined;
+      if (AudioCtx) {
+        audioCtx = new AudioCtx();
+        if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+          void audioCtx.resume().catch(() => undefined);
+        }
+        const source = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+
+        const agc = new SoftwareMicAgc({
+          enabled: pref.autoBoost,
+          manualGain: pref.inputGain,
+          targetRms: 0.11,
+          maxGain: 6.5,
+        });
+        agcRef.current = agc;
+
+        const floatBuf =
+          typeof analyser.getFloatTimeDomainData === 'function'
+            ? new Float32Array(analyser.fftSize || 512)
+            : null;
+        const byteBuf =
+          !floatBuf && typeof analyser.getByteTimeDomainData === 'function'
+            ? new Uint8Array(analyser.fftSize || 512)
+            : null;
+
+        const tick = () => {
+          if (stopped) return;
+          let sumSq = 0;
+          let peak = 0;
+          let count = 0;
+          if (floatBuf) {
+            analyser.getFloatTimeDomainData(floatBuf);
+            count = floatBuf.length;
+            for (let i = 0; i < count; i += 1) {
+              const s = floatBuf[i] ?? 0;
+              sumSq += s * s;
+              const a = Math.abs(s);
+              if (a > peak) peak = a;
+            }
+          } else if (byteBuf) {
+            analyser.getByteTimeDomainData(byteBuf);
+            count = byteBuf.length;
+            for (let i = 0; i < count; i += 1) {
+              const s = ((byteBuf[i] ?? 128) - 128) / 128;
+              sumSq += s * s;
+              const a = Math.abs(s);
+              if (a > peak) peak = a;
+            }
+          }
+          const rawRms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+          const gain = agc.computeGain(rawRms, peak);
+          const boostedRms = Math.min(1, rawRms * gain);
+          setTestGain(gain);
+          setTestLevel(Math.max(0, Math.min(1, boostedRms * 4.5)));
+          rafId = requestAnimationFrame(tick);
+        };
+        rafId = requestAnimationFrame(tick);
+      }
+
+      testCleanupRef.current = cleanup;
+      setTesting(true);
+    } catch (err) {
+      cleanup();
+      const msg = isMicPermissionDeniedError(err)
+        ? bi('麦克风权限被拒绝', 'Microphone permission denied', lang)
+        : bi('无法打开麦克风，请检查输入设备', 'Unable to open microphone, check input device', lang);
+      setTestError(msg);
+      pushToast(msg, 'danger');
+    }
+  };
+
+  return (
+    <section className="space-y-2" data-testid="settings-mic-section">
+      <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
+        {bi('麦克风与收音', 'Microphone & Voice Input', lang)}
+      </div>
+      <div className="p-4 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] space-y-3.5">
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[13.5px] font-medium">{bi('输入麦克风', 'Input microphone', lang)}</div>
+            <button
+              type="button"
+              data-testid="settings-mic-refresh-btn"
+              onClick={() => void refreshDevices()}
+              className="text-xs text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+              {bi('刷新设备', 'Refresh', lang)}
+            </button>
+          </div>
+          <select
+            data-testid="settings-mic-device-select"
+            value={micPref.deviceId}
+            onChange={(e) => {
+              const next = writeMicPreferences({ deviceId: e.target.value });
+              setMicPref(next);
+              if (testing) {
+                void startMicTest();
+              }
+            }}
+            className="w-full h-9 px-3 rounded-[10px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[13px] text-[var(--rok-text-primary)] outline-none cursor-pointer"
+          >
+            <option value="">{bi('系统默认麦克风', 'System default microphone', lang)}</option>
+            {devices.map((d) => (
+              <option key={d.deviceId} value={d.deviceId}>
+                {d.label ||
+                  (d.isDefault
+                    ? bi('默认输入设备', 'Default input device', lang)
+                    : d.isCommunications
+                      ? bi('通信输入设备', 'Communications input device', lang)
+                      : `${bi('麦克风', 'Microphone', lang)} (${d.deviceId.slice(0, 6)})`)}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[13.5px] font-medium">{bi('自动收音增强', 'Auto pickup boost', lang)}</div>
+            <div className="text-[12px] text-[var(--rok-text-muted)]">
+              {bi(
+                '智能抬升远距离或低音量麦克风电平，避免必须贴近说话',
+                'Automatically boosts quiet or far-field microphones safely',
+                lang,
+              )}
+            </div>
+          </div>
+          <RokBotSwitch
+            testId="settings-mic-autoboost-switch"
+            checked={micPref.autoBoost}
+            onChange={(checked) => {
+              setMicPref(writeMicPreferences({ autoBoost: checked }));
+            }}
+          />
+        </div>
+
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13.5px] font-medium">{bi('手动输入增益', 'Manual input gain', lang)}</span>
+            <span className="text-[12.5px] font-mono tabular-nums font-medium">
+              {micPref.inputGain.toFixed(1)}×
+            </span>
+          </div>
+          <input
+            type="range"
+            data-testid="settings-mic-gain-slider"
+            min="1.0"
+            max="4.0"
+            step="0.25"
+            value={micPref.inputGain}
+            onChange={(e) => {
+              setMicPref(writeMicPreferences({ inputGain: Number(e.target.value) }));
+            }}
+            className="w-full accent-[var(--rok-text-primary)] cursor-pointer"
+          />
+        </div>
+
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] space-y-2">
+          <div className="text-[13.5px] font-medium">{bi('通话收音灵敏度', 'Call pickup sensitivity', lang)}</div>
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                { id: 'auto', zh: '自动', en: 'Auto' },
+                { id: 'high', zh: '高灵敏（远场）', en: 'High (Far-field)' },
+                { id: 'normal', zh: '标准', en: 'Standard' },
+              ] as const
+            ).map((opt) => {
+              const active = micPref.sensitivity === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`settings-mic-sensitivity-${opt.id}`}
+                  aria-pressed={active}
+                  onClick={() => {
+                    setMicPref(writeMicPreferences({ sensitivity: opt.id }));
+                  }}
+                  className={`h-7 px-3 rounded-full text-xs transition cursor-pointer border ${
+                    active
+                      ? 'border-[var(--rok-text-primary)] bg-[var(--rok-bg-surface-2)] font-semibold text-[var(--rok-text-primary)]'
+                      : 'border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)]/60'
+                  }`}
+                >
+                  {bi(opt.zh, opt.en, lang)}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[13.5px] font-medium">
+              {bi('语音输入浏览器降噪', 'Dictation browser noise suppression', lang)}
+            </div>
+            <div className="text-[12px] text-[var(--rok-text-muted)]">
+              {bi(
+                'Windows 推荐保持关闭，避免与系统驱动降噪叠加导致正常距离人声被压低',
+                'Recommended off on Windows to avoid double noise suppression attenuating speech',
+                lang,
+              )}
+            </div>
+          </div>
+          <RokBotSwitch
+            testId="settings-mic-dictation-ns-switch"
+            checked={micPref.dictationNoiseSuppression}
+            onChange={(checked) => {
+              setMicPref(writeMicPreferences({ dictationNoiseSuppression: checked }));
+              if (testing) {
+                void startMicTest();
+              }
+            }}
+          />
+        </div>
+
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] space-y-2.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <button
+              type="button"
+              data-testid="settings-mic-test-btn"
+              onClick={() => {
+                if (testing) {
+                  stopMicTest();
+                } else {
+                  void startMicTest();
+                }
+              }}
+              className={`h-8 px-4 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                testing
+                  ? 'bg-[var(--rok-danger)] text-white'
+                  : 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
+              }`}
+            >
+              <Mic className="w-3.5 h-3.5" />
+              {testing ? bi('停止测试', 'Stop test', lang) : bi('测试收音', 'Test mic', lang)}
+            </button>
+            {testing && (
+              <span className="text-xs text-[var(--rok-text-secondary)] truncate">
+                {activeTrackLabel} ·{' '}
+                <span className="font-mono tabular-nums font-medium">{testGain.toFixed(1)}×</span>
+              </span>
+            )}
+          </div>
+          {testing && (
+            <div
+              data-testid="settings-mic-level-bar"
+              className="h-2.5 w-full rounded-full bg-[var(--rok-bg-surface-2)] overflow-hidden"
+            >
+              <div
+                className="h-full rounded-full bg-[#10B981] transition-all duration-75"
+                style={{ width: `${Math.round(testLevel * 100)}%` }}
+              />
+            </div>
+          )}
+          {testError && <div className="text-xs text-[var(--rok-danger)]">{testError}</div>}
+        </div>
+      </div>
+    </section>
   );
 };
 
@@ -4279,6 +4886,8 @@ export const NotificationsSettingsPanel: React.FC = () => {
           </div>
         </div>
       </section>
+
+      <MicrophoneSettingsSection lang={lang} />
     </div>
   );
 };

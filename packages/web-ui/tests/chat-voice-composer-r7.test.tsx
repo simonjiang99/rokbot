@@ -781,9 +781,7 @@ describe('Wave 21B 1:1 Desktop Shell, Sidebar, Cmd-K Search, Floating Chat Heade
     expect(screen.getByTestId('composer-attach-media-btn')).toHaveTextContent('照片或视频');
     expect(screen.getByTestId('composer-teach-task-btn')).toHaveTextContent('教它做一项任务');
     await userEvent.click(screen.getByTestId('composer-teach-task-btn'));
-    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toContain(
-      '教它做一项任务：',
-    );
+    expect(screen.getByTestId('teach-recorder-panel')).toBeInTheDocument();
   });
 });
 
@@ -1111,7 +1109,7 @@ describe('Round 15 Web & Desktop Composer Cleanup, Header Phone, Phone-Call Moda
     );
     expect(screen.getByTestId('voice-memo-transcript-gone')).toBeInTheDocument();
 
-    // TranscriptEntryCard with voice_memo + preloaded attachment transcript opens ready modal
+    // TranscriptEntryCard with voice_memo + preloaded attachment transcript expands inline card (no modal)
     rerender(
       <TranscriptEntryCard
         agentId="bot-1"
@@ -1143,7 +1141,8 @@ describe('Round 15 Web & Desktop Composer Cleanup, Header Phone, Phone-Call Moda
       />,
     );
     fireEvent.click(screen.getByTestId('waveform-scrub-track'));
-    await waitFor(() => expect(screen.getByTestId('voice-memo-transcript-ready')).toBeInTheDocument());
-    expect(screen.getByTestId('voice-memo-transcript-ready')).toHaveTextContent('Ship the release');
+    await waitFor(() => expect(screen.getByTestId('voice-memo-inline-ready')).toBeInTheDocument());
+    expect(screen.getByTestId('voice-memo-karaoke-view')).toHaveTextContent('Ship the release');
+    expect(screen.queryByTestId('voice-memo-transcript-modal')).not.toBeInTheDocument();
   });
 });

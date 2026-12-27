@@ -52,6 +52,7 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
       { id: 'gpt-4o-mini-tts', displayName: 'GPT-4o Mini TTS', modality: 'tts' },
       { id: 'tts-1', displayName: 'TTS 1', modality: 'tts' },
       { id: 'gpt-4o-realtime-preview', displayName: 'GPT-4o Realtime', modality: 'realtime' },
+      { id: 'gpt-6-luna', displayName: 'GPT-6 Luna (Decision)', modality: 'decision' },
       { id: 'omni-moderation-latest', displayName: 'Omni Moderation', modality: 'decision' },
     ],
     badge: 'Official',
@@ -195,6 +196,9 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
     iconKey: 'perplexity',
     apiFormat: 'openai',
     baseUrl: 'https://api.perplexity.ai',
+    defaultHeaders: {
+      'X-Pplx-Integration': 'rokbot',
+    },
     requiresKey: true,
     models: ['sonar-pro', 'sonar'],
     badge: 'Search',
@@ -536,8 +540,10 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
       { id: 'black-forest-labs/flux.2-pro', displayName: 'FLUX.2 Pro', modality: 'image' },
       { id: 'bytedance/seedance-2.6-flash', displayName: 'Seedance 2.6 Flash', modality: 'video' },
       { id: 'google/veo-3.1', displayName: 'Google Veo 3.1', modality: 'video' },
+      { id: 'fish-audio/s3-pro:free', displayName: 'Fish S3 Pro (Free)', modality: 'tts' },
       { id: 'resembleai/chatterbox-multilingual', displayName: 'Chatterbox Multilingual', modality: 'tts' },
       { id: 'mistralai/voxtral-mini-tts-2603', displayName: 'Voxtral Mini TTS', modality: 'tts' },
+      { id: 'fish-audio/transcribe-2-pro:free', displayName: 'Fish Transcribe 2 Pro (Free)', modality: 'stt' },
       { id: 'openai/whisper-large-v3', displayName: 'Whisper Large v3', modality: 'stt' },
       { id: 'mistralai/voxtral-small-transcribe-3-1', displayName: 'Voxtral Transcribe 3.1', modality: 'stt' },
     ],
@@ -672,6 +678,10 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
     iconKey: 'fishaudio',
     apiFormat: 'openai',
     baseUrl: 'https://api.fish.audio/v1',
+    extraEndpoints: {
+      tts: 'https://api.fish.audio/v1/tts',
+      stt: 'https://api.fish.audio/v1/asr',
+    },
     requiresKey: true,
     freeTier: true,
     models: [],
@@ -699,6 +709,10 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
     iconKey: 'elevenlabs',
     apiFormat: 'openai',
     baseUrl: 'https://api.elevenlabs.io/v1',
+    extraEndpoints: {
+      tts: 'https://api.elevenlabs.io/v1/text-to-speech',
+      stt: 'https://api.elevenlabs.io/v1/speech-to-text',
+    },
     requiresKey: true,
     models: [],
     mediaModels: [
@@ -720,6 +734,10 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
     iconKey: 'deepgram',
     apiFormat: 'openai',
     baseUrl: 'https://api.deepgram.com/v1',
+    extraEndpoints: {
+      stt: 'https://api.deepgram.com/v1/listen',
+      tts: 'https://api.deepgram.com/v1/speak',
+    },
     requiresKey: true,
     models: [],
     mediaModels: [
@@ -824,4 +842,38 @@ export function findCommonProviderByBaseUrl(baseUrl?: string | null): CommonProv
   } catch {
     return COMMON_PROVIDER_CATALOG.find((p) => low.includes(p.id));
   }
+}
+
+export function resolveCommonProviderDefaultHeaders(
+  baseUrl?: string | null,
+  extraBaseUrls?: readonly (string | null | undefined)[],
+): Record<string, string> {
+  const candidates = [baseUrl, ...(extraBaseUrls ?? [])].filter(
+    (u): u is string => typeof u === 'string' && u.trim().length > 0,
+  );
+  const merged: Record<string, string> = {};
+  for (const raw of candidates) {
+    const preset = findCommonProviderByBaseUrl(raw);
+    if (preset?.defaultHeaders) {
+      Object.assign(merged, preset.defaultHeaders);
+    }
+  }
+  return merged;
+}
+
+export function mergeProviderHeaders(
+  defaultHeaders?: Record<string, string>,
+  overrideHeaders?: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const overrideLower = new Set(Object.keys(overrideHeaders ?? {}).map((k) => k.toLowerCase()));
+  for (const [k, v] of Object.entries(defaultHeaders ?? {})) {
+    if (!overrideLower.has(k.toLowerCase())) {
+      out[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(overrideHeaders ?? {})) {
+    out[k] = v;
+  }
+  return out;
 }

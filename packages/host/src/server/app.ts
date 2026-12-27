@@ -27,7 +27,7 @@ import { ModelRouter } from '../kernel/router.js';
 import { AutomationScheduler, verifyWebhookBearer, verifyWebhookHmac } from '../kernel/scheduler.js';
 import { TeachRecordingService } from '../kernel/teach.js';
 import { DEFAULT_MAX_RESUME_ATTEMPTS, recoverInterruptedRuns } from '../kernel/turn-continuity.js';
-import { HostDatabase } from '../storage/db.js';
+import { HostDatabase, type CompactionArchiveRestoreReport } from '../storage/db.js';
 import { runCheckpointAndVacuum, runIntegrityCheck } from '../storage/maintenance.js';
 import {
   badRequest,
@@ -63,8 +63,18 @@ import {
 } from './attachments.js';
 import { renderCanvasShellHtml, renderSandboxedCanvasFrame } from './canvas-compiler.js';
 import { handleExtRoutes } from './ext-routes.js';
+import { RokBotMcpServer } from '../mcp/server.js';
 import { clearExternalServiceConfigCache } from './external-services.js';
 import { handlePluginRoutes } from '../plugins/routes.js';
+import {
+  CODING_WORKBENCH_MOUNT_PREFIX,
+  CODING_WORKBENCH_PLUGIN_ID,
+  CodingWorkbenchEventBridge,
+  createCodingWorkbenchRuntimeContext,
+  handleCodingWorkbenchHttp,
+  handleCodingWorkbenchUpgrade,
+  type CodingWorkbenchRuntimeContext,
+} from '../plugins/coding-workbench-remote.js';
 import { getPluginEngine } from '../plugins/engine.js';
 import { PluginProxyRegistry } from '../plugins/proxy-registry.js';
 import { PluginTriggerEngine } from '../plugins/triggers.js';
@@ -133,9 +143,9 @@ function isHashedStaticAsset(relPath: string, ext: string): boolean {
 const CORS_COMMON_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Authorization, Content-Type, Range, If-Range, Last-Event-ID, x-rokbot-foreground, x-rokbot-client, x-rokbot-admin-password, x-sand-slim-avatars, x-rokbot-web, x-rokbot-csrf',
+    'Authorization, Content-Type, Range, If-Range, Last-Event-ID, x-rokbot-foreground, x-rokbot-client, x-rokbot-admin-password, x-sand-slim-avatars, x-rokbot-web, x-rokbot-csrf, Mcp-Session-Id, MCP-Protocol-Version, X-RokBot-MCP-Token',
   'Access-Control-Expose-Headers':
-    'Accept-Ranges, Content-Range, Content-Length, Content-Disposition, Content-Type, x-rokbot-speedtest-bytes, x-rokbot-route',
+    'Accept-Ranges, Content-Range, Content-Length, Content-Disposition, Content-Type, x-rokbot-speedtest-bytes, x-rokbot-route, Mcp-Session-Id',
 };
 
 export interface HostServerOptions {
@@ -219,16 +229,20 @@ export class HostServer {
   readonly boxUpdater: BoxUpdaterService;
   readonly tailcat: TailcatNetworkService;
   readonly agyRuntime: AgyRuntimeContext;
+  readonly workbenchRuntime: CodingWorkbenchRuntimeContext;
   readonly pluginTriggers: PluginTriggerEngine;
   readonly pluginProxyRegistry: PluginProxyRegistry<{
     db: HostDatabase;
     engine: ReturnType<typeof getPluginEngine>;
     bus: EventBus;
     runtime: AgyRuntimeContext;
+    workbenchRuntime: CodingWorkbenchRuntimeContext;
     optionalAuth?: AuthContext | null;
     authenticate?: (r: http.IncomingMessage) => AuthContext | null;
   }>;
   readonly agyBridge: AgyRemoteEventBridge;
+  readonly workbenchBridge: CodingWorkbenchEventBridge;
+  readonly mcp: RokBotMcpServer;
   readonly rpc: RpcRouter;
   readonly httpServer: http.Server;
 
@@ -356,7 +370,17 @@ export class HostServer {
           online: true,
           cuaEnabled: true,
           cuaReady: !hostCuaExecutor.isEmergencyStopped(),
-          capabilities: ['cua', 'cua-v2', 'screen', 'input', 'accessibility', 'host-local'],
+          capabilities: [
+            'cua',
+            'cua-v2',
+            'screen',
+            'input',
+            'accessibility',
+            'host-local',
+            ...(hostCuaExecutor.hasTryCuaDriver() || cap.hasTryCuaDriver
+              ? ['trycua-driver', 'background-cua']
+              : []),
+          ],
           displays: [],
           permissions: {
             accessibility: 'granted',
@@ -416,9 +440,11 @@ export class HostServer {
       const turnReply = this.db.getLatestVisibleBotReplyAfterSeq(agentId, beforeSeq);
       return turnReply?.preview ? turnReply.preview.replace(/\s+/g, ' ').slice(0, 240) : undefined;
     });
-    this.voice = new VoiceGateway(this.db, this.bus, this.kernel, opts.fetchImpl);
+    this.voice = new VoiceGateway(this.db, this.bus, this.kernel, opts.fetchImpl, this.push);
+    this.kernel.setVoiceMainThreadNoticeHandler((notice) => this.voice.notifyMainThreadEvent(notice));
     this.kernel.tools.setHooks({
       transferVoiceCallFn: (p) => this.voice.transferCallForAgent(p),
+      initiateIncomingCallFn: (p) => this.voice.initiateIncomingCall(p),
     });
     this.vnc = new VncProxy(this.boxManager, this.db);
     this.teach = new TeachRecordingService(this.db, this.bus, this.boxManager);
@@ -502,8 +528,97 @@ export class HostServer {
       };
     });
     const pluginEngine = getPluginEngine(this.db, { bus: this.bus });
+    this.mcp = new RokBotMcpServer({
+      db: this.db,
+      bus: this.bus,
+      kernel: this.kernel,
+      attachments: this.attachments,
+      push: this.push,
+      hostVersion: HOST_VERSION,
+      getConnectedMachines: () => {
+        const out: Array<{
+          kind: 'agy-remote' | 'coding-workbench';
+          machineId: string;
+          label: string;
+          hubOnline: boolean;
+          platform?: string;
+        }> = [];
+        for (const s of this.agyRuntime.tunnelHub.listSessions()) {
+          out.push({
+            kind: 'agy-remote',
+            machineId: s.info.machineId,
+            label: s.info.label,
+            hubOnline: Boolean(s.info.hubOnline),
+            platform: s.info.platform,
+          });
+        }
+        for (const s of this.workbenchRuntime.tunnelHub.listSessions()) {
+          out.push({
+            kind: 'coding-workbench',
+            machineId: s.info.machineId,
+            label: s.info.label,
+            hubOnline: Boolean(s.info.hubOnline),
+            platform: s.info.platform,
+          });
+        }
+        return out;
+      },
+    });
+    this.kernel.setMcpQuestionResolutionHook((askId, resolution) => {
+      this.mcp.store.resolveQuestion(askId, resolution);
+    });
+    pluginEngine.attachMcpStore(this.mcp.store);
+    let cachedHostAcpToken: string | null = null;
+    this.workbenchRuntime = createCodingWorkbenchRuntimeContext(opts.dataDir, {
+      getMcpInjectionConfig: async () => {
+        if (!this.actualPort) return null;
+        if (!cachedHostAcpToken) {
+          const admin = this.db.getFirstAdminUser();
+          if (!admin) return null;
+          const created = this.mcp.store.createToken(admin.id, {
+            name: 'Host Coding Workbench (ACP Auto-Inject)',
+            clientKind: 'acp',
+          });
+          cachedHostAcpToken = created.token;
+        }
+        return {
+          url: `http://127.0.0.1:${this.actualPort}/mcp`,
+          token: cachedHostAcpToken,
+          name: 'rokbot',
+        };
+      },
+    });
     pluginEngine.attachAgyRuntime(this.agyRuntime);
+    pluginEngine.attachWorkbenchRuntime(this.workbenchRuntime);
     pluginEngine.attachTriggerEngine(this.pluginTriggers);
+    this.pluginTriggers.registerPluginMeta(CODING_WORKBENCH_PLUGIN_ID, {
+      builtin: true,
+      name: 'Coding Workbench',
+      events: ['task_done', 'waiting_for_user'],
+      permissions: { botWake: true, notifications: true },
+    });
+    this.pluginTriggers.registerEnricher(CODING_WORKBENCH_PLUGIN_ID, ({ event, data }) => {
+      const threadId = String(data.threadId ?? data.conversationId ?? data.id ?? '').trim();
+      const title = String(data.title ?? '').trim() || (threadId ? `线程 ${threadId.slice(0, 8)}` : '编码任务');
+      const link = threadId ? `${CODING_WORKBENCH_MOUNT_PREFIX}/c/${encodeURIComponent(threadId)}` : `${CODING_WORKBENCH_MOUNT_PREFIX}/`;
+      const label = event === 'waiting_for_user' ? '等待审批' : '已完成';
+      const projectId = typeof data.projectId === 'string' && data.projectId.trim() ? data.projectId.trim() : undefined;
+      const projectName = typeof data.projectName === 'string' && data.projectName.trim() ? data.projectName.trim() : undefined;
+      const branch = typeof data.branch === 'string' && data.branch.trim() ? data.branch.trim() : undefined;
+      const projLabel = [projectName, branch].filter(Boolean).join(' · ');
+      return {
+        title: `[编码工作台 · ${label}] ${title}`,
+        summary:
+          event === 'waiting_for_user'
+            ? String(data.approvalDetail ?? data.approvalTitle ?? `${title} 等待审批`).slice(0, 300)
+            : typeof data.latestReply === 'string' && data.latestReply
+              ? data.latestReply.slice(0, 300)
+              : `${title} (${label})`,
+        promptContext: `任务: ${title}${projLabel ? `\n项目/分支: ${projLabel}` : ''}\n线程 ID: ${threadId || 'N/A'}\n链接: ${link}`,
+        projectId,
+        conversationId: threadId,
+      };
+    });
     this.pluginProxyRegistry = new PluginProxyRegistry();
     this.pluginProxyRegistry.register(AGY_REMOTE_PLUGIN_ID, {
       handleHttp: (req, res, url, ctx) =>
@@ -522,7 +637,25 @@ export class HostServer {
           authenticate: ctx.authenticate ?? (() => null),
         }),
     });
+    this.pluginProxyRegistry.register(CODING_WORKBENCH_PLUGIN_ID, {
+      handleHttp: (req, res, url, ctx) =>
+        handleCodingWorkbenchHttp(req, res, url, ctx.optionalAuth ?? null, {
+          db: ctx.db,
+          engine: ctx.engine,
+          bus: ctx.bus,
+          runtime: ctx.workbenchRuntime,
+        }),
+      handleUpgrade: (req, socket, head, url, ctx) =>
+        handleCodingWorkbenchUpgrade(req, socket, head, url, {
+          db: ctx.db,
+          engine: ctx.engine,
+          bus: ctx.bus,
+          runtime: ctx.workbenchRuntime,
+          authenticate: ctx.authenticate ?? (() => null),
+        }),
+    });
     this.agyBridge = new AgyRemoteEventBridge(this.db, this.bus, pluginEngine, this.agyRuntime, this.pluginTriggers);
+    this.workbenchBridge = new CodingWorkbenchEventBridge(this.db, this.bus, pluginEngine, this.workbenchRuntime, this.pluginTriggers);
     pluginEngine.attachConnectorsReloader(() => {
       this.connectors.reloadPlugins();
     });
@@ -560,6 +693,8 @@ export class HostServer {
         }
       });
     });
+    this.httpServer.keepAliveTimeout = 65_000;
+    this.httpServer.headersTimeout = 70_000;
 
     this.httpServer.on('upgrade', (req, socket, head) => {
       let url: URL;
@@ -594,6 +729,21 @@ export class HostServer {
         this.agyRuntime.tunnelHub.handleDesktopUpgrade(req, socket, head, url, authCtx);
         return;
       }
+      if (normPath === '/local/plugins/coding-workbench/tunnel' || normPath === '/local/plugins/coding-workbench/proxy-tunnel') {
+        let authCtx = null;
+        try {
+          authCtx = this.auth.authenticateDeviceRequest(req);
+        } catch {
+          authCtx = null;
+        }
+        if (!authCtx) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        this.workbenchRuntime.tunnelHub.handleDesktopUpgrade(req, socket, head, url, authCtx);
+        return;
+      }
       if (normPath.startsWith('/plugins/')) {
         void this.pluginProxyRegistry
           .handleUpgrade(req, socket, head, url, {
@@ -601,6 +751,7 @@ export class HostServer {
             engine: getPluginEngine(this.db, { bus: this.bus }),
             bus: this.bus,
             runtime: this.agyRuntime,
+            workbenchRuntime: this.workbenchRuntime,
             authenticate: (r) => {
               try {
                 return this.auth.authenticateDeviceRequest(r);
@@ -666,6 +817,30 @@ export class HostServer {
     };
   }
 
+  /** Makes chat history that older auto-compaction checkpoints hid visible again; see HostDatabase. */
+  private restoreCompactionArchivedEntries(): void {
+    let report: CompactionArchiveRestoreReport;
+    try {
+      report = this.db.restoreCompactionArchivedEntries();
+    } catch (err) {
+      console.warn(
+        `[rokbot-host] Could not restore entries hidden by old compaction checkpoints: ${(err as Error)?.message ?? err}`,
+      );
+      return;
+    }
+    if (report.restoredEntries > 0) {
+      console.log(
+        `[rokbot-host] Restored ${report.restoredEntries} entries hidden by old compaction checkpoints` +
+          (report.keptSupersededEntries > 0 ? ` (${report.keptSupersededEntries} superseded entries left hidden)` : ''),
+      );
+    }
+    if (report.ambiguousAgents.length > 0) {
+      console.warn(
+        `[rokbot-host] Left ${report.ambiguousAgents.length} conversation(s) untouched: hidden entries below a compaction boundary could not be attributed unambiguously (${report.ambiguousAgents.slice(0, 5).join(', ')}${report.ambiguousAgents.length > 5 ? ', …' : ''})`,
+      );
+    }
+  }
+
   async start(startScheduler = true): Promise<void> {
     const integrity = runIntegrityCheck(this.db.db);
     if (!integrity.ok) {
@@ -675,6 +850,9 @@ export class HostServer {
         detail: { messages: integrity.messages },
       });
     }
+    this.restoreCompactionArchivedEntries();
+    // Settles approval cards that expired while the Host was down and keeps watching the rest.
+    this.kernel.approvalExpiry.start();
     const maxBindAttempts = process.env.ROKBOT_HANDOFF_WAIT_PID ? 60 : 1;
     let lastBindErr: unknown = null;
     for (let attempt = 0; attempt < maxBindAttempts; attempt++) {
@@ -745,6 +923,8 @@ export class HostServer {
       });
       this.kernel.setAutoOnboardingEnabled(true);
       this.kernel.backgroundWatchdog.start();
+      this.kernel.idleCompaction.start();
+      this.kernel.memoryScheduler.start();
       this.scheduler.start();
       this.kernel.proactive.start();
       this.updates.start();
@@ -776,15 +956,21 @@ export class HostServer {
     this.scheduler.stop();
     this.kernel.proactive.stop();
     this.kernel.backgroundWatchdog.stop();
-    this.connectors.stopWatching();
+    this.kernel.memoryScheduler.stop();
+    this.kernel.memoryExtractor.stop();
+    this.teach.disposeAll();
+    this.connectors.close();
     this.updates.stop();
     this.agyBridge.stop();
+    this.workbenchBridge.stop();
     await this.tailcat.close().catch(() => {});
     this.modelOAuth.close();
     unregisterExternalOAuthResolver(this.db.dataDir);
     unregisterExternalAdminMediaResolver(this.db.dataDir);
+    this.workbenchRuntime.tunnelHub.closeAll();
     this.agyRuntime.tunnelHub.closeAll();
     this.agyRuntime.tailcatForwarder.closeAll();
+    await this.workbenchRuntime.localProxy?.stop();
     await this.agyRuntime.localProxy.stop();
     await this.kernel.stopAll();
     this.bus.closeAll();
@@ -796,7 +982,30 @@ export class HostServer {
       // ignore on shutdown
     }
     await new Promise<void>((resolve) => {
-      this.httpServer.close(() => resolve());
+      if (!this.httpServer.listening) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      let forceCloseTimer: ReturnType<typeof setTimeout> | null = null;
+      let hardTimeout: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (forceCloseTimer) clearTimeout(forceCloseTimer);
+        if (hardTimeout) clearTimeout(hardTimeout);
+        resolve();
+      };
+      this.httpServer.close(done);
+      // Drop idle keep-alive sockets (e.g. reverse proxy pools) immediately so
+      // seamless self-update restarts cannot deadlock waiting on open sockets.
+      this.httpServer.closeIdleConnections?.();
+      forceCloseTimer = setTimeout(() => {
+        this.httpServer.closeAllConnections?.();
+      }, 250);
+      forceCloseTimer.unref?.();
+      hardTimeout = setTimeout(done, 3_000);
+      hardTimeout.unref?.();
     });
     this.db.close();
   }
@@ -1074,6 +1283,7 @@ export class HostServer {
             secure: isHttpsRequest(req),
           });
         }
+        const tailcatSummary = this.tailcat.getClientSummary();
         sendJson(
           res,
           201,
@@ -1083,6 +1293,8 @@ export class HostServer {
             gatewayUrl: result.gatewayUrl,
             notificationUrl: result.notificationUrl,
             user: result.user,
+            ...(tailcatSummary.link ? { tailcatLink: tailcatSummary.link } : {}),
+            tailcat: tailcatSummary,
           },
           headers,
         );
@@ -1745,6 +1957,12 @@ export class HostServer {
         return;
       }
 
+      /* ---------------------- 6.0 Unified RokBot MCP Server (/mcp) ---------------------- */
+      if (pathname === '/mcp' || pathname === '/mcp/') {
+        await this.mcp.handleMcpHttp(req, res, url);
+        return;
+      }
+
       /* ---------------------- 6a. Generic Plugin Reverse Proxies (/plugins/<id>/*) ---------------------- */
       if (pathname.startsWith('/plugins/')) {
         let optionalAuth = null;
@@ -1758,6 +1976,7 @@ export class HostServer {
           engine: getPluginEngine(this.db, { bus: this.bus }),
           bus: this.bus,
           runtime: this.agyRuntime,
+          workbenchRuntime: this.workbenchRuntime,
           optionalAuth,
         });
         if (handledProxy) return;
@@ -1777,6 +1996,7 @@ export class HostServer {
           cuaRelay: this.cuaRelay,
           auth: this.auth,
           agyRuntime: this.agyRuntime,
+          workbenchRuntime: this.workbenchRuntime,
         });
         if (handledPluginUi) return;
       }
@@ -1999,9 +2219,14 @@ export class HostServer {
       }
 
       if (pathname.startsWith('/local/')) {
+        if (pathname === '/local/mcp' || pathname.startsWith('/local/mcp/')) {
+          const handledMcp = await this.mcp.handleLocalMcpRoutes(req, res, url, auth, publicOrigin);
+          if (handledMcp) return;
+        }
         if (
           pathname.startsWith('/local/audio/') ||
           pathname === '/local/voice/session' ||
+          pathname === '/local/voice/memo/retry' ||
           pathname === '/local/avatar/generate'
         ) {
           this.rateLimiter.consumeOrThrow(
@@ -2038,6 +2263,7 @@ export class HostServer {
             voice: this.voice,
             localExec: this.localExec,
             agyRuntime: this.agyRuntime,
+            workbenchRuntime: this.workbenchRuntime,
             oauth: this.oauth,
             composio: this.composio,
             modelOAuth: this.modelOAuth,

@@ -524,6 +524,9 @@ public class UsageActivity extends Activity {
         boolean animate = mAnimateNext;
         mAnimateNext = false;
         mContent.addView(summaryCards(r));
+        if (r.roleBreakdown != null && !r.roleBreakdown.isEmpty()) {
+            mContent.addView(roleBreakdownSection(r));
+        }
         mContent.addView(compositionBlock(r));
         mContent.addView(trendBlock(r, animate));
         mContent.addView(breakdownBlock(r, animate));
@@ -722,6 +725,76 @@ public class UsageActivity extends Activity {
         tv.setText(text + t(" 较上一周期", " vs previous"));
         tv.setContentDescription("usage_change_" + key);
         return tv;
+    }
+
+    private View roleBreakdownSection(UsageReport.Report r) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wlp.topMargin = dp(8);
+        wrap.setLayoutParams(wlp);
+        wrap.setContentDescription("usage_role_breakdown");
+
+        TextView head = text(mP.textSecondary, 12, true);
+        head.setText(t("按执行角色拆分对比", "By Execution Role"));
+        head.setPadding(dp(2), 0, 0, dp(6));
+        wrap.addView(head);
+
+        int count = r.roleBreakdown.size();
+        for (int i = 0; i < count; i += 2) {
+            View c1 = roleCard(r.roleBreakdown.get(i));
+            View c2 = (i + 1 < count) ? roleCard(r.roleBreakdown.get(i + 1)) : new View(this);
+            wrap.addView(row(c1, c2));
+        }
+        return wrap;
+    }
+
+    private View roleCard(UsageReport.RoleBreakdownRow rb) {
+        boolean selected = rb.role.equals(mFilters.get("role"));
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.setBackground(UiChrome.roundRect(
+                selected ? wash(true) : mP.bgCard,
+                dp(14),
+                selected ? mP.accent : mP.border,
+                selected ? Math.max(2, dp(1.2f)) : Math.max(1, dp(0.5f))));
+        card.setContentDescription("usage_role_card_" + rb.role);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        TextView nameTv = text(mP.textSecondary, 11.5f, true);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+        nameTv.setText(mZh ? rb.labelZh : rb.labelEn);
+        top.addView(nameTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView shareTv = text(mP.textMuted, 11f, false);
+        shareTv.setText(Math.round(rb.share * 100.0) + "%");
+        top.addView(shareTv);
+        card.addView(top);
+
+        TextView valTv = count(rb.total, true, mP.textPrimary, 17f, true);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.topMargin = dp(3);
+        card.addView(valTv, vlp);
+
+        String cacheStr = rb.cacheHitRate != null ? (Math.round(rb.cacheHitRate * 100.0) + "%") : "—";
+        TextView metaTv = text(mP.textMuted, 10.5f, false);
+        metaTv.setSingleLine(true);
+        metaTv.setEllipsize(TextUtils.TruncateAt.END);
+        metaTv.setText(t("缓存 ", "Cache ") + cacheStr + " · " + UsageReport.formatDuration(rb.avgDurationMs, mZh));
+        metaTv.setPadding(0, dp(2), 0, 0);
+        card.addView(metaTv);
+
+        card.setOnClickListener(v -> {
+            if (rb.role.equals(mFilters.get("role"))) mFilters.remove("role");
+            else mFilters.put("role", rb.role);
+            mOffset = 0;
+            reload(true);
+        });
+        return card;
     }
 
     private LinearLayout stack(View... views) {
@@ -1194,6 +1267,10 @@ public class UsageActivity extends Activity {
         who.setSingleLine(true);
         who.setEllipsize(TextUtils.TruncateAt.END);
         String whoText = (q.agent != null ? q.agent : q.agentId != null ? q.agentId : "Bot " + missing) + " · " + UsageReport.kindLabel(q.kind, mZh);
+        if (q.subagentId != null && !q.subagentId.isEmpty()) {
+            String shortId = q.subagentId.length() > 8 ? q.subagentId.substring(0, 8) : q.subagentId;
+            whoText += " #" + shortId;
+        }
         if (r.showUserDimension()) {
             String userLabel = q.user != null ? q.user : q.userId;
             if (userLabel != null && !userLabel.isEmpty()) whoText = userLabel + " · " + whoText;
@@ -1215,39 +1292,31 @@ public class UsageActivity extends Activity {
         nums.setOrientation(LinearLayout.HORIZONTAL);
         nums.setGravity(Gravity.CENTER_VERTICAL);
         nums.setPadding(0, dp(6), 0, 0);
-        TextView tokens = count(q.total, true, mP.textPrimary, 13, true);
+        TextView tokens = text(mP.textPrimary, 13, true);
+        tokens.setTypeface(Typeface.MONOSPACE);
+        tokens.setText(UsageModel.formatTokenShort(q.total));
         nums.addView(tokens);
         TextView unit = text(mP.textMuted, 12, false);
-        unit.setText(" Token");
+        unit.setText(" tok");
         nums.addView(unit);
         TextView parts = text(mP.textMuted, 11, false);
         parts.setSingleLine(true);
         parts.setEllipsize(TextUtils.TruncateAt.END);
-        parts.setText("  " + t("输入 ", "in ") + UsageModel.formatCount(q.input, mZh) + t(" · 缓存 ", " · cached ") + UsageModel.formatCount(q.cached, mZh)
-                + t(" · 输出 ", " · out ") + UsageModel.formatCount(q.output, mZh));
+        parts.setText("  " + t("入 ", "in ") + UsageModel.formatTokenShort(q.input)
+                + t(" · 出 ", " · out ") + UsageModel.formatTokenShort(q.output));
         nums.addView(parts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView duration = text(q.durationMs == null ? mP.textMuted : mP.textSecondary, 12, false);
         duration.setText(UsageReport.formatDuration(q.durationMs == null ? null : (double) q.durationMs, mZh));
         nums.addView(duration);
         card.addView(nums);
 
-        if (q.ttftMs != null || q.outputTokensPerSec != null || q.generationMs != null) {
-            StringBuilder perf = new StringBuilder();
-            if (q.ttftMs != null) {
-                perf.append(t("首次延迟 ", "TTFT ")).append(UsageReport.formatDuration((double) q.ttftMs, mZh));
-            }
-            if (q.outputTokensPerSec != null) {
-                if (perf.length() > 0) perf.append(" · ");
-                perf.append(t("速度 ", "Speed ")).append(UsageReport.formatThroughput(q.outputTokensPerSec, mZh));
-            }
-            if (q.generationMs != null) {
-                if (perf.length() > 0) perf.append(" · ");
-                perf.append(t("生成 ", "Gen ")).append(UsageReport.formatDuration((double) q.generationMs, mZh));
-            }
-            TextView perfView = note(perf.toString());
-            perfView.setPadding(0, dp(3), 0, 0);
-            card.addView(perfView);
-        }
+        StringBuilder perf = new StringBuilder();
+        perf.append(t("缓存 ", "Cache ")).append(UsageReport.formatRate(UsageReport.effectiveCacheHitRate(q), "—"));
+        perf.append(" · ").append(t("首字 ", "TTFT ")).append(q.ttftMs != null ? UsageReport.formatDuration((double) q.ttftMs, mZh) : "—");
+        perf.append(" · ").append(t("速度 ", "Speed ")).append(UsageReport.formatThroughput(UsageReport.effectiveRequestOutputTps(q), "—"));
+        TextView perfView = note(perf.toString());
+        perfView.setPadding(0, dp(3), 0, 0);
+        card.addView(perfView);
 
         if (r.priced) {
             TextView cost = note(t("花费 ", "Cost ") + UsageReport.formatCost(q.cost, true, mZh));

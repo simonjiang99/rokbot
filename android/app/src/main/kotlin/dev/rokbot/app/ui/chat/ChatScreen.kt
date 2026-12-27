@@ -224,7 +224,7 @@ fun computeActiveBackgroundTasks(
         val st = w.status.orEmpty().lowercase(Locale.US)
         st == "running" || st == "in_progress" || w.stalled
     } ?: 0
-    val progWorkers = prog?.runningWorkers ?: 0
+    val progWorkers = ((prog?.runningWorkers ?: 0) + (prog?.runningJobs ?: 0)).coerceAtLeast(0)
     val activeWorkers = maxOf(snapWorkers, progWorkers)
 
     val snapTasks = snapshot?.tasks?.count { t ->
@@ -233,15 +233,22 @@ fun computeActiveBackgroundTasks(
     } ?: 0
     val progTasks = if (progressIsFresh && prog != null) {
         val total = prog.total ?: 0
+        val pendingApprovals = (prog.pendingApprovals ?: 0).coerceAtLeast(0)
         val isBlockedOrReview = prog.status.equals("for_review", true) ||
             prog.status.equals("blocked", true) ||
-            prog.phase.equals("blocked", true)
+            prog.phase.equals("blocked", true) ||
+            prog.planStatus == "awaiting_approval" ||
+            prog.goalStatus == "blocked" ||
+            pendingApprovals > 0
         val isScheduledOrBackground = prog.status.equals("scheduled", true) ||
             prog.phase.equals("background", true) ||
             prog.phase.equals("scheduled", true) ||
-            prog.phase.equals("cron", true)
+            prog.phase.equals("cron", true) ||
+            prog.goalStatus == "active" ||
+            prog.liveStep != null
         when {
             total > 0 -> total
+            pendingApprovals > 0 -> pendingApprovals
             isBlockedOrReview || isScheduledOrBackground -> 1
             else -> 0
         }
@@ -366,7 +373,8 @@ class BotActivityPacingStateMachine {
         val activeSubagentSpawning: Boolean,
         val activeToolName: String?,
         val activeProgressStep: String?,
-        val activeProgressPhase: String?
+        val activeProgressPhase: String?,
+        val activeBackgroundWorkers: Int = 0
     )
 
     data class Output(
@@ -425,6 +433,7 @@ class BotActivityPacingStateMachine {
             input.isComposing ||
             input.hasStreamingEntry ||
             input.activeSubagentSpawning ||
+            input.activeBackgroundWorkers > 0 ||
             !input.activeToolName.isNullOrBlank()
         if (active) {
             if (!wasActiveRun) {
@@ -453,7 +462,7 @@ class BotActivityPacingStateMachine {
                 return Output(
                     visible = true,
                     expression = LivingBotExpression.SPAWNING,
-                    semanticLabel = SemanticActivityLabel("spawning", "正在委派子任务", "Delegating task", true),
+                    semanticLabel = SemanticActivityLabel("spawning", "正在处理", "Working", true),
                     elapsedSec = elapsed,
                     elapsedMs = elapsedMs
                 )
@@ -531,6 +540,16 @@ class BotActivityPacingStateMachine {
                     visible = true,
                     expression = LivingBotExpression.TYPING,
                     semanticLabel = SemanticActivityLabel("typing", "正在回复", "Replying", false),
+                    elapsedSec = elapsed,
+                    elapsedMs = elapsedMs
+                )
+            }
+
+            if (!input.isRunning && !input.isComposing && input.activeBackgroundWorkers > 0) {
+                return Output(
+                    visible = true,
+                    expression = LivingBotExpression.WORKING,
+                    semanticLabel = SemanticActivityLabel("bg_working", "正在处理中", "Working", false),
                     elapsedSec = elapsed,
                     elapsedMs = elapsedMs
                 )
@@ -888,6 +907,7 @@ private fun ChatLivingActivityFooterSlot(
 ) {
     val pacingStateMachine = remember(agent.id) { BotActivityPacingStateMachine() }
     var pacingTickMs by remember(agent.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    val activeBgWorkers = ((agent.activeProgress?.runningWorkers ?: 0) + (agent.activeProgress?.runningJobs ?: 0)).coerceAtLeast(0)
     LaunchedEffect(
         agent.id,
         isRunning,
@@ -898,10 +918,11 @@ private fun ChatLivingActivityFooterSlot(
         hasTurnErrorTail,
         activeSubagentSpawning,
         activeToolName,
+        activeBgWorkers,
         agent.activeProgress
     ) {
         pacingTickMs = System.currentTimeMillis()
-        while (isActive && (isRunning || agent.isComposingMessage || hasStreamingEntry || activeSubagentSpawning || activeToolName != null)) {
+        while (isActive && (isRunning || agent.isComposingMessage || hasStreamingEntry || activeSubagentSpawning || activeBgWorkers > 0 || activeToolName != null)) {
             delay(250L)
             pacingTickMs = System.currentTimeMillis()
         }
@@ -916,6 +937,7 @@ private fun ChatLivingActivityFooterSlot(
         hasTurnErrorTail,
         activeSubagentSpawning,
         activeToolName,
+        activeBgWorkers,
         agent.activeProgress
     ) {
         pacingStateMachine.step(
@@ -930,7 +952,8 @@ private fun ChatLivingActivityFooterSlot(
                 activeSubagentSpawning = activeSubagentSpawning,
                 activeToolName = activeToolName,
                 activeProgressStep = agent.activeProgress?.currentStep,
-                activeProgressPhase = agent.activeProgress?.phase
+                activeProgressPhase = agent.activeProgress?.phase,
+                activeBackgroundWorkers = activeBgWorkers
             )
         )
     }
@@ -1084,7 +1107,8 @@ fun ChatScreen(
     initialJumpEntryId: String? = null,
     initialJumpToken: String? = null,
     onConsumeJump: (String) -> Unit = {},
-    initialOpenSearch: Boolean = false
+    initialOpenSearch: Boolean = false,
+    onOpenDiagnostics: () -> Unit = {}
 ) {
     val homeState by repository.homeState.collectAsState()
     val chatState by repository.chatState.collectAsState()
@@ -1103,6 +1127,25 @@ fun ChatScreen(
         runCatching { focusManager.clearFocus(force = true) }
         keyboardController?.hide()
         onBack()
+    }
+
+    LaunchedEffect(repository, isBackSwipePreview) {
+        if (isBackSwipePreview) return@LaunchedEffect
+        repository.reconnectFeedbackEvents.collect { fb ->
+            if (!fb.connected) {
+                RokBotHaptics.reject(hostView)
+                val detail = fb.detail?.takeIf { it.isNotBlank() }
+                val msg = if (detail != null) {
+                    trZh(isZh, "未连接到服务器：$detail", "Could not connect: $detail")
+                } else {
+                    trZh(isZh, "仍未连接到服务器", "Still unable to connect to server")
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            } else {
+                RokBotHaptics.confirm(hostView)
+                Toast.makeText(context, trZh(isZh, "已重新连接到服务器", "Reconnected to server"), Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     remember(agentId, isBackSwipePreview) {
@@ -3029,11 +3072,18 @@ fun ChatScreen(
             }
         )
     }
+    val stableFaviconFallbackFetcher = remember(repository) {
+        val fn: suspend (String) -> String? = { url ->
+            runCatching { repository.api.getLinkPreview(url).preview?.faviconDataUrl }.getOrNull()
+        }
+        fn
+    }
     BotTintScope(agent = agent, enabled = homeState.botColorInChat) {
         CompositionLocalProvider(
             LocalChatFindHighlights provides findHighlights,
             LocalSuppressBubbleLongPress provides suppressBubbleLongPress,
             LocalInAppLinkHandler provides stableInAppLinkHandler,
+            LocalLinkFaviconFallbackFetcher provides stableFaviconFallbackFetcher,
             LocalLightboxActionBridge provides stableLightboxActionBridge
         ) {
             val botTint = LocalBotTint.current
@@ -3304,6 +3354,9 @@ fun ChatScreen(
                                             },
                                             connectionState = homeState.connectionState,
                                             onReconnect = { repository.reconnectNow() },
+                                            isManualReconnecting = homeState.isManualReconnecting,
+                                            reconnectError = homeState.reconnectErrorMessage,
+                                            onOpenDiagnostics = onOpenDiagnostics,
                                             floatingOverlayState = composerFloatingOverlayState,
                                             editingState = editingState,
                                             onCancelEdit = {
