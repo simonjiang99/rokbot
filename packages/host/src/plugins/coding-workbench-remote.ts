@@ -14,7 +14,7 @@ import {
   type AgyTunnelSession,
   type AgyTunnelTaskDoneInfo,
 } from './agy-tunnel.js';
-import type { PluginEngine } from './engine.js';
+import type { RemotePluginHost } from './types.js';
 import type { PluginTriggerEngine } from './triggers.js';
 import { HostLocalWorkbenchProxy } from './coding-workbench/local-http.js';
 import type { AcpMcpInjectionConfig } from './coding-workbench/acp-client.js';
@@ -455,7 +455,7 @@ export async function fetchWorkbenchHealth(
 
 export interface CodingWorkbenchHttpDeps {
   db: HostDatabase;
-  engine: PluginEngine;
+  engine: RemotePluginHost;
   bus: EventBus;
   runtime?: CodingWorkbenchRuntimeContext;
 }
@@ -586,6 +586,7 @@ export async function handleCodingWorkbenchHttp(
     const lower = k.toLowerCase();
     if (
       lower === 'host' ||
+      lower === 'origin' ||
       lower === 'connection' ||
       lower === 'keep-alive' ||
       lower === 'transfer-encoding' ||
@@ -730,7 +731,7 @@ export class CodingWorkbenchEventBridge {
   constructor(
     private readonly db: HostDatabase,
     private readonly bus: EventBus,
-    private readonly engine: PluginEngine,
+    private readonly engine: RemotePluginHost,
     private readonly runtime: CodingWorkbenchRuntimeContext,
     private readonly triggers: PluginTriggerEngine,
   ) {

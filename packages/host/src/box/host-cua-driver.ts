@@ -1,10 +1,14 @@
 import type { CuaActionResult } from '@rokbot/protocol';
+import { raceWithAbort } from '../kernel/engine/tool-timeout-policy.js';
+import { sha256Hex } from '../util/ids.js';
 import type { BoxdExecRequest, BoxdExecResult } from './client.js';
+import { compactUiTreePayload } from './compact-ui-tree.js';
 import {
   assertSafeHotkey,
   createHostOsDriver,
   type HostDisplayInfo,
   type HostOsDriver,
+  type HostScreenshotOutput,
 } from './host-os-drivers.js';
 import { isTryCuaToolBlocked } from './trycua-driver-client.js';
 
@@ -19,8 +23,21 @@ export function computeHostScreenByteDiffRatio(
   if (!prevBase64 && !nextBase64) return 0;
   if (!prevBase64 || !nextBase64) return 1;
   if (prevBase64 === nextBase64) return 0;
-  const prev = Buffer.from(prevBase64, 'base64');
-  const next = Buffer.from(nextBase64, 'base64');
+  return computeHostScreenBufferDiffRatio(
+    Buffer.from(prevBase64, 'base64'),
+    Buffer.from(nextBase64, 'base64'),
+    byteThreshold,
+    samples,
+  );
+}
+
+export function computeHostScreenBufferDiffRatio(
+  prev: Buffer,
+  next: Buffer,
+  byteThreshold = 8,
+  samples = 1024,
+): number {
+  if (prev === next) return 0;
   if (prev.length === 0 && next.length === 0) return 0;
   if (prev.length === 0 || next.length === 0) return 1;
   const sizeDiff = Math.abs(prev.length - next.length) / Math.max(prev.length, next.length);
@@ -51,6 +68,64 @@ export function resolveScrollDeltas(args: Record<string, unknown>): { deltaX: nu
   const deltaX = Number.isFinite(Number(args.deltaX)) ? Math.round(Number(args.deltaX)) : 0;
   const deltaY = Number.isFinite(Number(args.deltaY)) ? Math.round(Number(args.deltaY)) : -240;
   return { deltaX, deltaY };
+}
+
+const DISPLAY_CACHE_TTL_MS = 5_000;
+const MAX_SCREEN_HASHES = 16;
+
+function screenOptions(args: Record<string, unknown>) {
+  return {
+    displayId: typeof args.displayId === 'string' ? args.displayId : undefined,
+    format: args.format === 'png' ? 'png' : 'jpeg',
+    quality: typeof args.quality === 'number' && Number.isFinite(args.quality)
+      ? Math.min(100, Math.max(10, Math.round(args.quality)))
+      : 80,
+    scale: 1,
+  } as const;
+}
+
+function defaultSettleMs(tool: string): number {
+  return tool === 'cua_mouse_move' || tool === 'cua_wait' || tool === 'cua_ax_press' ? 0 : 150;
+}
+
+function waitForCua(durationMs: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Host CUA wait aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, durationMs);
+    timer.unref?.();
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+// Bound the number of expensive OS captures even for long settle budgets.
+// Capture time counts toward the next deadline. An explicit step delay is
+// a minimum, so an early change can never shorten a caller-requested pause.
+async function pollScreenChange(
+  before: HostScreenshotOutput | undefined,
+  capture: () => Promise<HostScreenshotOutput | undefined>,
+  budgetMs: number,
+  minimumMs: number,
+  signal: AbortSignal,
+) {
+  const start = performance.now();
+  let target = before ? Math.min(budgetMs, Math.max(40, minimumMs)) : budgetMs;
+  for (;;) {
+    const remaining = Math.ceil(target - (performance.now() - start));
+    if (remaining > 0) await waitForCua(remaining, signal);
+    signal.throwIfAborted();
+    const shot = await capture();
+    signal.throwIfAborted();
+    const changed = before && shot ? computeHostScreenBufferDiffRatio(before.bytes, shot.bytes) > 0.005 : undefined;
+    if (changed || target === budgetMs || performance.now() - start >= budgetMs) return { shot, changed };
+    target = target < 120 ? Math.min(120, budgetMs) : budgetMs;
+  }
 }
 
 const MAX_TEXT_LENGTH = 10_000;
@@ -146,9 +221,17 @@ export interface HostCuaExecutorOptions {
   execFn?: (req: BoxdExecRequest) => Promise<BoxdExecResult>;
 }
 
+/** In-process only. These options never come from action JSON or go to a paired desktop. */
+export interface HostCuaExecutionOptions {
+  signal?: AbortSignal;
+  onFrame?: (frame: HostScreenshotOutput & { digest: string }) => void;
+}
+
 export class HostCuaExecutor {
   readonly osDriver: HostOsDriver;
   private readonly execFn?: (req: BoxdExecRequest) => Promise<BoxdExecResult>;
+  private displayCache?: { expiresAt: number; displays: Promise<HostDisplayInfo[]> };
+  private readonly screenHashes = new Map<string, string>();
   private emergencyStopped = false;
   private readonly activeControllers = new Set<AbortController>();
 
@@ -177,11 +260,49 @@ export class HostCuaExecutor {
     this.emergencyStopped = false;
   }
 
+  private getDisplays(): Promise<HostDisplayInfo[]> {
+    const now = Date.now();
+    if (this.displayCache && now < this.displayCache.expiresAt) return this.displayCache.displays;
+    // Share in-flight enumeration as well as the short-lived result.
+    const displays = this.osDriver.getDisplays().catch((error) => {
+      if (this.displayCache?.displays === displays) this.displayCache = undefined;
+      throw error;
+    });
+    this.displayCache = { expiresAt: now + DISPLAY_CACHE_TTL_MS, displays };
+    return displays;
+  }
+
+  private screenPayload(shot: HostScreenshotOutput, ifNoneMatchHash: unknown, onFrame?: HostCuaExecutionOptions['onFrame']) {
+    const digest = sha256Hex(shot.bytes);
+    const screenHash = digest.slice(0, 16);
+    const matched = ifNoneMatchHash === screenHash || ifNoneMatchHash === digest;
+    const screenUnchanged = typeof ifNoneMatchHash === 'string'
+      ? matched : this.screenHashes.get(shot.displayId) === screenHash;
+    this.screenHashes.delete(shot.displayId);
+    this.screenHashes.set(shot.displayId, screenHash);
+    if (this.screenHashes.size > MAX_SCREEN_HASHES) {
+      this.screenHashes.delete(this.screenHashes.keys().next().value!);
+    }
+    onFrame?.({ ...shot, digest });
+    return {
+      ...(onFrame || matched ? {} : { screenshotBase64: shot.bytes.toString('base64') }),
+      mimeType: shot.contentType,
+      width: shot.width,
+      height: shot.height,
+      logicalWidth: shot.logicalWidth,
+      logicalHeight: shot.logicalHeight,
+      scaleFactor: shot.scaleFactor,
+      displayId: shot.displayId,
+      screenHash,
+      ...(screenUnchanged ? { screenUnchanged: true } : {}),
+    };
+  }
+
   private async resolveDisplay(
     displayId?: string,
     cachedDisplays?: HostDisplayInfo[],
   ): Promise<HostDisplayInfo | null> {
-    const displays = cachedDisplays ?? (await this.osDriver.getDisplays());
+    const displays = cachedDisplays ?? (await this.getDisplays());
     if (displays.length === 0) return null;
     return (
       (displayId ? displays.find((d) => d.id === displayId || d.name === displayId) : undefined) ??
@@ -202,7 +323,7 @@ export class HostCuaExecutor {
     if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
       throw new Error(`Invalid coordinates (${String(x)}, ${String(y)})`);
     }
-    const displays = cachedDisplays ?? (await this.osDriver.getDisplays());
+    const displays = cachedDisplays ?? (await this.getDisplays());
     if (coordinateSpace === 'normalized') {
       const disp = await this.resolveDisplay(displayId, displays);
       if (disp) {
@@ -233,6 +354,7 @@ export class HostCuaExecutor {
     rawAction: string,
     args: Record<string, unknown> = {},
     timeoutMs = 15_000,
+    options: HostCuaExecutionOptions = {},
   ): Promise<CuaActionResult> {
     const started = Date.now();
     const action = normalizeHostCuaAction(rawAction);
@@ -266,7 +388,9 @@ export class HostCuaExecutor {
     timer.unref?.();
 
     try {
-      const payload = await this.dispatch(action, args, ac.signal);
+      const signal = options.signal ? AbortSignal.any([ac.signal, options.signal]) : ac.signal;
+      const result = await this.dispatch(action, args, signal, undefined, options.onFrame);
+      const payload = action === 'cua_ui_tree' || action === 'cua_observe' ? compactUiTreePayload(result) : result;
       return {
         ok: payload.ok !== false,
         action,
@@ -274,6 +398,7 @@ export class HostCuaExecutor {
         ...payload,
       } as CuaActionResult;
     } catch (err) {
+      this.displayCache = undefined;
       return {
         ok: false,
         action,
@@ -291,12 +416,13 @@ export class HostCuaExecutor {
     args: Record<string, unknown>,
     signal: AbortSignal,
     cachedDisplays?: HostDisplayInfo[],
+    onFrame?: HostCuaExecutionOptions['onFrame'],
   ): Promise<Record<string, unknown>> {
     if (signal.aborted) throw new Error('Host CUA action timed out or aborted');
 
     switch (action) {
       case 'cua_displays': {
-        const displays = await this.osDriver.getDisplays();
+        const displays = await this.getDisplays();
         return { displays };
       }
 
@@ -339,27 +465,11 @@ export class HostCuaExecutor {
       }
 
       case 'cua_screenshot': {
-        const displayId = typeof args.displayId === 'string' ? args.displayId : undefined;
-        const format = args.format === 'jpeg' ? 'jpeg' : 'png';
-        const quality =
-          typeof args.quality === 'number' && Number.isFinite(args.quality)
-            ? Math.min(100, Math.max(10, Math.round(args.quality)))
-            : 85;
         const scale =
           typeof args.scale === 'number' && Number.isFinite(args.scale) && args.scale > 0 && args.scale <= 1
             ? args.scale
             : 1;
-        const shot = await this.osDriver.screenshot({ displayId, format, quality, scale });
-        return {
-          screenshotBase64: shot.bytes.toString('base64'),
-          mimeType: shot.contentType,
-          width: shot.width,
-          height: shot.height,
-          logicalWidth: shot.logicalWidth,
-          logicalHeight: shot.logicalHeight,
-          scaleFactor: shot.scaleFactor,
-          displayId: shot.displayId,
-        };
+        return this.screenPayload(await this.osDriver.screenshot({ ...screenOptions(args), scale }), args.ifNoneMatchHash, onFrame);
       }
 
       case 'cua_ui_tree': {
@@ -375,45 +485,19 @@ export class HostCuaExecutor {
       }
 
       case 'cua_observe': {
-        const displayId = typeof args.displayId === 'string' ? args.displayId : undefined;
-        const format = args.format === 'png' ? 'png' : 'jpeg';
-        const quality =
-          typeof args.quality === 'number' && Number.isFinite(args.quality)
-            ? Math.min(100, Math.max(10, Math.round(args.quality)))
-            : 80;
-        const displays = cachedDisplays ?? (await this.osDriver.getDisplays());
-        const shot = await this.osDriver.screenshot({ displayId, format, quality, scale: 1 });
-        let activeWindow: unknown = null;
-        try {
-          activeWindow = await this.osDriver.getActiveWindow();
-        } catch {
-          activeWindow = null;
-        }
-        let uiTree: unknown;
-        if (args.includeUiTree === true) {
-          const maxDepth =
-            typeof args.maxDepth === 'number' && Number.isFinite(args.maxDepth)
-              ? Math.min(8, Math.max(1, Math.round(args.maxDepth)))
-              : 4;
-          const maxNodes =
-            typeof args.maxNodes === 'number' && Number.isFinite(args.maxNodes)
-              ? Math.min(500, Math.max(10, Math.round(args.maxNodes)))
-              : 120;
-          try {
-            uiTree = await this.osDriver.getUiTree({ maxDepth, maxNodes });
-          } catch {
-            uiTree = { appName: '', windowTitle: '', nodes: [] };
-          }
-        }
+        const [displays, shot, activeWindow, uiTree] = await Promise.all([
+          cachedDisplays ?? this.getDisplays(),
+          this.osDriver.screenshot(screenOptions(args)),
+          this.osDriver.getActiveWindow().catch(() => {
+            this.displayCache = undefined;
+            return null;
+          }),
+          args.includeUiTree === true
+            ? this.dispatch('cua_ui_tree', args, signal).catch(() => ({ appName: '', windowTitle: '', nodes: [] }))
+            : undefined,
+        ]);
         return {
-          screenshotBase64: shot.bytes.toString('base64'),
-          mimeType: shot.contentType,
-          width: shot.width,
-          height: shot.height,
-          logicalWidth: shot.logicalWidth,
-          logicalHeight: shot.logicalHeight,
-          scaleFactor: shot.scaleFactor,
-          displayId: shot.displayId,
+          ...this.screenPayload(shot, args.ifNoneMatchHash, onFrame),
           displays,
           activeWindow,
           coordinateSpaces: ['logical', 'normalized (0-999)'],
@@ -428,7 +512,7 @@ export class HostCuaExecutor {
           typeof args.quality === 'number' && Number.isFinite(args.quality)
             ? Math.min(100, Math.max(10, Math.round(args.quality)))
             : 90;
-        const displays = await this.osDriver.getDisplays();
+        const displays = await this.getDisplays();
         const disp = await this.resolveDisplay(displayId, displays);
         const fullW = disp?.width ?? 1440;
         const fullH = disp?.height ?? 900;
@@ -465,7 +549,7 @@ export class HostCuaExecutor {
             ? Math.min(2560, Math.max(64, Math.round(args.targetWidth)))
             : Math.min(2048, Math.max(cropW, 1024));
 
-        const fullShot = await this.osDriver.screenshot({ displayId, format: 'png', scale: 1 });
+        const fullShot = await this.osDriver.screenshot({ displayId, format, quality, scale: 1 });
         const cropped = this.osDriver.cropAndScaleImage
           ? await this.osDriver.cropAndScaleImage(
               fullShot.bytes,
@@ -482,12 +566,7 @@ export class HostCuaExecutor {
               cropApplied: false,
             };
         return {
-          screenshotBase64: cropped.bytes.toString('base64'),
-          mimeType: cropped.contentType,
-          width: cropped.width,
-          height: cropped.height,
-          logicalWidth: fullShot.logicalWidth,
-          logicalHeight: fullShot.logicalHeight,
+          ...this.screenPayload({ ...fullShot, ...cropped }, args.ifNoneMatchHash, onFrame),
           fullWidth: fullShot.logicalWidth,
           fullHeight: fullShot.logicalHeight,
           cropBounds: {
@@ -498,7 +577,6 @@ export class HostCuaExecutor {
           },
           cropApplied: cropped.cropApplied,
           coordinateSpace: 'logical',
-          displayId: fullShot.displayId,
         };
       }
 
@@ -514,183 +592,176 @@ export class HostCuaExecutor {
           : { ok: false, fallbackRequired: true, detail: 'AXPress unavailable' };
         if (res.ok) return { ...res, method: 'ax-press' };
         if (args.fallbackToClick !== false && typeof args.x === 'number' && typeof args.y === 'number') {
-          const pt = await this.resolveCoordinates(args.x, args.y, args.coordinateSpace, typeof args.displayId === 'string' ? args.displayId : undefined);
+          const pt = await this.resolveCoordinates(
+            args.x, args.y, args.coordinateSpace,
+            typeof args.displayId === 'string' ? args.displayId : undefined,
+            cachedDisplays,
+          );
           await this.osDriver.executeInput({ type: 'mouseClick', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
           return { ok: true, pressed: false, method: 'click-fallback', x: pt.x, y: pt.y, detail: res.detail };
         }
         return { ok: false, fallbackRequired: res.fallbackRequired !== false, detail: res.detail };
       }
 
-      case 'cua_act': {
-        const rawActions = Array.isArray(args.actions)
-          ? (args.actions as Record<string, unknown>[])
-          : args.action
-            ? [args]
-            : [];
-        if (rawActions.length === 0) {
-          throw new Error('computer_act requires either actions[] or a single action field');
+      case 'cua_act':
+      case 'cua_batch': {
+        const native = action === 'cua_act';
+        const rawSteps = native ? (Array.isArray(args.actions) ? args.actions : args.action ? [args] : []) : args.steps;
+        if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+          throw new Error(native
+            ? 'computer_act requires either actions[] or a single action field'
+            : 'cua_batch requires a non-empty steps array');
         }
-        if (rawActions.length > 20) {
-          throw new Error('computer_act supports at most 20 actions per call');
+        if (rawSteps.length > 20) {
+          throw new Error(native
+            ? 'computer_act supports at most 20 actions per call'
+            : 'cua_batch supports at most 20 steps per call');
         }
-        const displayId = typeof args.displayId === 'string' ? args.displayId : undefined;
-        const captureAfter = args.captureAfter !== false;
-        const finalFormat = args.format === 'png' ? 'png' : 'jpeg';
-        const finalQuality =
-          typeof args.quality === 'number' && Number.isFinite(args.quality)
-            ? Math.min(100, Math.max(10, Math.round(args.quality)))
-            : 80;
+
+        const captureAfter = !native || args.captureAfter !== false;
+        const options = screenOptions(args);
         const settleMs =
           typeof args.settleMs === 'number' && Number.isFinite(args.settleMs)
             ? Math.min(3000, Math.max(0, Math.round(args.settleMs)))
-            : 150;
-        const batchDisplays = cachedDisplays ?? (await this.osDriver.getDisplays());
-        const stepResults: Array<{
-          index: number;
-          action: string;
-          intent?: string;
-          ok: boolean;
-          result?: Record<string, unknown>;
-          error?: string;
-          changed?: boolean;
-        }> = [];
+            : undefined;
+        const batchDisplays = cachedDisplays ?? (await this.getDisplays());
+        const stepResults: Array<{ index: number; ok: boolean; [key: string]: unknown }> = [];
         let stoppedReason: 'completed' | 'no_visible_change' | 'step_error' | 'aborted' = 'completed';
         let stoppedAtStep: number | undefined;
-        let lastStepSlept = false;
-        let lastStepAction = '';
+        let after: HostScreenshotOutput | undefined;
+        let lastDisplayId: string | undefined;
 
-        for (let i = 0; i < rawActions.length; i++) {
+        // Change detection is best effort. Use the final encoding throughout so
+        // consecutive checks compare like-for-like and the last capture is usable.
+        const probe = async (displayId?: string) => {
+          try {
+            return await raceWithAbort(this.osDriver.screenshot({ ...options, displayId }), signal, 'CUA change probe');
+          } catch {
+            this.displayCache = undefined;
+            return undefined;
+          }
+        };
+
+        for (let i = 0; i < rawSteps.length; i++) {
           if (signal.aborted) {
             stoppedReason = 'aborted';
             stoppedAtStep = i;
             break;
           }
-          const step = rawActions[i]!;
-          const stepTool = normalizeHostCuaAction(String(step.action ?? step.tool ?? ''));
-          lastStepAction = stepTool;
-          lastStepSlept = false;
-          const intent = typeof step.intent === 'string' && step.intent.trim() ? step.intent.trim() : undefined;
-          const stepArgs: Record<string, unknown> =
-            step.args && typeof step.args === 'object' && !Array.isArray(step.args)
-              ? { ...(step.args as Record<string, unknown>), coordinateSpace: step.coordinateSpace ?? args.coordinateSpace, displayId: step.displayId ?? displayId }
-              : { ...step, coordinateSpace: step.coordinateSpace ?? args.coordinateSpace, displayId: step.displayId ?? displayId };
-          const expectChange = step.expectChange === true;
-          const settleDelayMs =
-            typeof step.delayMs === 'number' && Number.isFinite(step.delayMs)
-              ? Math.min(5000, Math.max(0, Math.round(step.delayMs)))
-              : expectChange
-                ? 150
-                : 0;
-
-          let beforeBase64: string | null = null;
-          if (expectChange) {
-            try {
-              const b = await this.osDriver.screenshot({ displayId, format: 'jpeg', quality: 50, scale: 1 });
-              beforeBase64 = b.bytes.toString('base64');
-            } catch {
-              beforeBase64 = null;
-            }
-          }
-
-          try {
-            const stepOut = await this.dispatch(stepTool, stepArgs, signal, batchDisplays);
-            if (settleDelayMs > 0 && !signal.aborted) {
-              await new Promise<void>((resolve) => {
-                const t = setTimeout(resolve, settleDelayMs);
-                t.unref?.();
-              });
-              lastStepSlept = true;
-            }
-            let changed: boolean | undefined;
-            if (expectChange && beforeBase64) {
-              try {
-                const a = await this.osDriver.screenshot({ displayId, format: 'jpeg', quality: 50, scale: 1 });
-                changed = computeHostScreenByteDiffRatio(beforeBase64, a.bytes.toString('base64')) > 0.005;
-              } catch {
-                changed = undefined;
-              }
-            }
+          const step = rawSteps[i] as Record<string, unknown> | null;
+          if (!step || typeof step !== 'object' || Array.isArray(step)) {
             stepResults.push({
-              index: i,
-              action: stepTool,
-              ...(intent ? { intent } : {}),
-              ok: stepOut.ok !== false,
-              result: stepOut,
-              ...(changed !== undefined ? { changed } : {}),
-            });
-            if (expectChange && changed === false) {
-              stoppedReason = 'no_visible_change';
-              stoppedAtStep = i;
-              break;
-            }
-          } catch (err) {
-            stepResults.push({
-              index: i,
-              action: stepTool,
-              ...(intent ? { intent } : {}),
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
+              index: i, ...(native ? { action: 'invalid' } : { tool: 'invalid' }),
+              ok: false, error: 'Step must be an object',
             });
             stoppedReason = 'step_error';
             stoppedAtStep = i;
             break;
           }
+          const name = normalizeHostCuaAction(String((native ? step.action : undefined) ?? step.tool ?? ''));
+          // Native click shorthands use the same checked click path as legacy steps.
+          const clickAlias = native && (name === 'cua_double_click' || name === 'cua_right_click');
+          const stepTool = clickAlias ? 'cua_click' : name;
+          const intent = typeof step.intent === 'string' ? step.intent.trim() : '';
+          const label = native ? { action: name, ...(intent ? { intent } : {}) } : { tool: name };
+          if (!CUA_BATCH_ALLOWED_TOOLS.has(stepTool)) {
+            stepResults.push({
+              index: i, ...label, ok: false,
+              error: `Tool not allowed in ${native ? 'computer_act' : 'cua_batch'}: ${name}`,
+            });
+            stoppedReason = 'step_error';
+            stoppedAtStep = i;
+            break;
+          }
+
+          const nested = step.args && typeof step.args === 'object' && !Array.isArray(step.args)
+            ? step.args as Record<string, unknown>
+            : undefined;
+          const stepArgs: Record<string, unknown> = native
+            ? {
+                ...(nested ?? step),
+                coordinateSpace: step.coordinateSpace ?? nested?.coordinateSpace ?? args.coordinateSpace,
+                displayId: step.displayId ?? nested?.displayId ?? options.displayId,
+              }
+            : nested ?? {};
+          if (clickAlias) {
+            stepArgs.button = name === 'cua_right_click' ? 'right' : 'left';
+            stepArgs.clickCount = name === 'cua_double_click' ? 2 : 1;
+          }
+          const displayId = typeof stepArgs.displayId === 'string' ? stepArgs.displayId : options.displayId;
+          const expectChange = step.expectChange === true;
+          const needsCapture = expectChange || (captureAfter && i === rawSteps.length - 1);
+          const stepDelay =
+            typeof step.delayMs === 'number' && Number.isFinite(step.delayMs)
+              ? Math.min(5000, Math.max(0, Math.round(step.delayMs)))
+              : undefined;
+          const before = expectChange
+            ? (displayId === lastDisplayId ? after : undefined) ?? await probe(displayId)
+            : undefined;
+          // An unobserved action, display switch, or failed step invalidates reuse.
+          after = undefined;
+          lastDisplayId = displayId;
+          try {
+            const result = await this.dispatch(stepTool, stepArgs, signal, batchDisplays);
+            // One wait covers both the change probe and the final screenshot.
+            // An explicit step delay replaces the default, and overlaps an
+            // explicit settle rather than adding a second timer.
+            const effectiveTool = result.method === 'click-fallback' ? 'cua_click' : stepTool;
+            const settle = needsCapture ? settleMs ?? stepDelay ?? defaultSettleMs(effectiveTool) : 0;
+            const delayMs = Math.max(stepDelay ?? 0, settle);
+            let changed: boolean | undefined;
+            if (expectChange) {
+              const polled = await pollScreenChange(before, () => probe(displayId), delayMs, stepDelay ?? 0, signal);
+              after = polled.shot;
+              changed = polled.changed;
+            } else if (delayMs > 0) {
+              await waitForCua(delayMs, signal);
+            }
+            stepResults.push({
+              index: i,
+              ...label,
+              ok: result.ok !== false,
+              result,
+              ...(changed !== undefined ? { changed } : {}),
+            });
+            if (changed === false) {
+              stoppedReason = 'no_visible_change';
+              stoppedAtStep = i;
+              break;
+            }
+          } catch (err) {
+            this.displayCache = undefined;
+            stepResults.push({
+              index: i,
+              ...label,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            stoppedReason = signal.aborted ? 'aborted' : 'step_error';
+            stoppedAtStep = i;
+            break;
+          }
         }
 
-        if (!captureAfter) {
-          return {
-            ok: stoppedReason === 'completed' || stoppedReason === 'no_visible_change',
-            stoppedReason,
-            ...(stoppedAtStep !== undefined ? { stoppedAtStep } : {}),
-            completedSteps: stepResults.filter((s) => s.ok).length,
-            totalSteps: rawActions.length,
-            steps: stepResults,
-          };
+        if (signal.aborted) {
+          stoppedReason = 'aborted';
+          stoppedAtStep ??= rawSteps.length - 1;
         }
-
-        if (
-          stoppedReason === 'completed' &&
-          settleMs > 0 &&
-          !lastStepSlept &&
-          lastStepAction !== 'cua_wait' &&
-          !signal.aborted
-        ) {
-          await new Promise<void>((resolve) => {
-            const onAbort = () => {
-              clearTimeout(t);
-              resolve();
-            };
-            const t = setTimeout(() => {
-              signal.removeEventListener('abort', onAbort);
-              resolve();
-            }, settleMs);
-            t.unref?.();
-            signal.addEventListener('abort', onAbort, { once: true });
-          });
-        }
-
-        const finalShot = await this.osDriver.screenshot({
-          displayId,
-          format: finalFormat,
-          quality: finalQuality,
-          scale: 1,
-        });
-        return {
+        const summary = {
           ok: stoppedReason === 'completed' || stoppedReason === 'no_visible_change',
           stoppedReason,
           ...(stoppedAtStep !== undefined ? { stoppedAtStep } : {}),
           completedSteps: stepResults.filter((s) => s.ok).length,
-          totalSteps: rawActions.length,
+          totalSteps: rawSteps.length,
           steps: stepResults,
-          screenshotBase64: finalShot.bytes.toString('base64'),
-          mimeType: finalShot.contentType,
-          width: finalShot.width,
-          height: finalShot.height,
-          logicalWidth: finalShot.logicalWidth,
-          logicalHeight: finalShot.logicalHeight,
-          scaleFactor: finalShot.scaleFactor,
-          displayId: finalShot.displayId,
         };
+        if (!captureAfter || signal.aborted) return summary;
+        const displayId = options.displayId ?? lastDisplayId;
+        const finalShot = after && displayId === lastDisplayId
+          ? after
+          : await this.osDriver.screenshot({ ...options, displayId });
+        if (signal.aborted) return { ...summary, ok: false, stoppedReason: 'aborted', stoppedAtStep: rawSteps.length - 1 };
+        return { ...summary, ...this.screenPayload(finalShot, args.ifNoneMatchHash, onFrame) };
       }
 
       case 'cua_mouse_move': {
@@ -746,7 +817,7 @@ export class HostCuaExecutor {
       }
 
       case 'cua_drag': {
-        const displays = cachedDisplays ?? (await this.osDriver.getDisplays());
+        const displays = cachedDisplays ?? (await this.getDisplays());
         const dispId = typeof args.displayId === 'string' ? args.displayId : undefined;
         const from = await this.resolveCoordinates(args.fromX, args.fromY, args.coordinateSpace, dispId, displays);
         const to = await this.resolveCoordinates(args.toX, args.toY, args.coordinateSpace, dispId, displays);
@@ -827,18 +898,7 @@ export class HostCuaExecutor {
 
       case 'cua_wait': {
         const durationMs = Math.min(30_000, Math.max(0, Math.round(Number(args.durationMs ?? 500))));
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => {
-            signal.removeEventListener('abort', onAbort);
-            resolve();
-          }, durationMs);
-          timer.unref?.();
-          const onAbort = () => {
-            clearTimeout(timer);
-            reject(new Error('Host CUA wait aborted'));
-          };
-          signal.addEventListener('abort', onAbort, { once: true });
-        });
+        await waitForCua(durationMs, signal);
         return { waitedMs: durationMs };
       }
 
@@ -865,145 +925,6 @@ export class HostCuaExecutor {
           truncated: res.truncated,
         };
         return { ok: res.exitCode === 0 && !res.timedOut, ...data, data };
-      }
-
-      case 'cua_batch': {
-        const rawSteps = args.steps;
-        if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
-          throw new Error('cua_batch requires a non-empty steps array');
-        }
-        if (rawSteps.length > 20) {
-          throw new Error('cua_batch supports at most 20 steps per call');
-        }
-        const displayId = typeof args.displayId === 'string' ? args.displayId : undefined;
-        const finalFormat = args.format === 'png' ? 'png' : 'jpeg';
-        const finalQuality =
-          typeof args.quality === 'number' && Number.isFinite(args.quality)
-            ? Math.min(100, Math.max(10, Math.round(args.quality)))
-            : 80;
-        const batchDisplays = cachedDisplays ?? (await this.osDriver.getDisplays());
-        const stepResults: Array<{
-          index: number;
-          tool: string;
-          ok: boolean;
-          result?: Record<string, unknown>;
-          error?: string;
-          changed?: boolean;
-        }> = [];
-        let stoppedReason: 'completed' | 'no_visible_change' | 'step_error' | 'aborted' = 'completed';
-        let stoppedAtStep: number | undefined;
-
-        for (let i = 0; i < rawSteps.length; i++) {
-          if (signal.aborted) {
-            stoppedReason = 'aborted';
-            stoppedAtStep = i;
-            break;
-          }
-          const rawStep = rawSteps[i] as Record<string, unknown> | null;
-          if (!rawStep || typeof rawStep !== 'object') {
-            stepResults.push({ index: i, tool: 'invalid', ok: false, error: 'Step must be an object' });
-            stoppedReason = 'step_error';
-            stoppedAtStep = i;
-            break;
-          }
-          const stepTool = normalizeHostCuaAction(String(rawStep.tool ?? ''));
-          if (!CUA_BATCH_ALLOWED_TOOLS.has(stepTool)) {
-            stepResults.push({
-              index: i,
-              tool: stepTool,
-              ok: false,
-              error: `Tool not allowed in cua_batch: ${stepTool}`,
-            });
-            stoppedReason = 'step_error';
-            stoppedAtStep = i;
-            break;
-          }
-          const stepArgs =
-            rawStep.args && typeof rawStep.args === 'object' && !Array.isArray(rawStep.args)
-              ? (rawStep.args as Record<string, unknown>)
-              : {};
-          const expectChange = rawStep.expectChange === true;
-          const settleDelayMs =
-            typeof rawStep.delayMs === 'number' && Number.isFinite(rawStep.delayMs)
-              ? Math.min(5000, Math.max(0, Math.round(rawStep.delayMs)))
-              : expectChange
-                ? 150
-                : 0;
-
-          let beforeBase64: string | null = null;
-          if (expectChange) {
-            try {
-              const beforeShot = await this.osDriver.screenshot({ displayId, format: 'jpeg', quality: 50, scale: 1 });
-              beforeBase64 = beforeShot.bytes.toString('base64');
-            } catch {
-              beforeBase64 = null;
-            }
-          }
-
-          try {
-            const stepOut = await this.dispatch(stepTool, stepArgs, signal, batchDisplays);
-            if (settleDelayMs > 0 && !signal.aborted) {
-              await new Promise<void>((resolve) => {
-                const t = setTimeout(resolve, settleDelayMs);
-                t.unref?.();
-              });
-            }
-            let changed: boolean | undefined;
-            if (expectChange && beforeBase64) {
-              try {
-                const afterShot = await this.osDriver.screenshot({ displayId, format: 'jpeg', quality: 50, scale: 1 });
-                changed = computeHostScreenByteDiffRatio(beforeBase64, afterShot.bytes.toString('base64')) > 0.005;
-              } catch {
-                changed = undefined;
-              }
-            }
-            stepResults.push({
-              index: i,
-              tool: stepTool,
-              ok: true,
-              result: stepOut,
-              ...(changed !== undefined ? { changed } : {}),
-            });
-            if (expectChange && changed === false) {
-              stoppedReason = 'no_visible_change';
-              stoppedAtStep = i;
-              break;
-            }
-          } catch (err) {
-            stepResults.push({
-              index: i,
-              tool: stepTool,
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            });
-            stoppedReason = 'step_error';
-            stoppedAtStep = i;
-            break;
-          }
-        }
-
-        const finalShot = await this.osDriver.screenshot({
-          displayId,
-          format: finalFormat,
-          quality: finalQuality,
-          scale: 1,
-        });
-        return {
-          ok: stoppedReason === 'completed' || stoppedReason === 'no_visible_change',
-          stoppedReason,
-          ...(stoppedAtStep !== undefined ? { stoppedAtStep } : {}),
-          completedSteps: stepResults.filter((s) => s.ok).length,
-          totalSteps: rawSteps.length,
-          steps: stepResults,
-          screenshotBase64: finalShot.bytes.toString('base64'),
-          mimeType: finalShot.contentType,
-          width: finalShot.width,
-          height: finalShot.height,
-          logicalWidth: finalShot.logicalWidth,
-          logicalHeight: finalShot.logicalHeight,
-          scaleFactor: finalShot.scaleFactor,
-          displayId: finalShot.displayId,
-        };
       }
 
       case 'cua_driver_call': {

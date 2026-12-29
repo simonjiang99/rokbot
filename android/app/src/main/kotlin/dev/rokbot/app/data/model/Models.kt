@@ -1,5 +1,6 @@
 package dev.rokbot.app.data.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -134,6 +135,17 @@ data class ActiveProgressLiveStep(
 )
 
 @Serializable
+data class ActiveProgressWorkerPreview(
+    val id: String = "",
+    val title: String? = null,
+    val activity: String? = null,
+    val model: String? = null,
+    val steps: Int? = null,
+    val startedAtMs: Long? = null,
+    val kind: String? = null
+)
+
+@Serializable
 data class ActiveProgress(
     val title: String? = null,
     val summary: String? = null,
@@ -145,6 +157,8 @@ data class ActiveProgress(
     val percent: Int? = null,
     val done: Int? = null,
     val total: Int? = null,
+    val open: Int? = null,
+    val blocked: Int? = null,
     val runningWorkers: Int? = null,
     val runningJobs: Int? = null,
     val pendingApprovals: Int? = null,
@@ -157,9 +171,11 @@ data class ActiveProgress(
     val touchedFilesCount: Int? = null,
     val lastVerificationPassed: Boolean? = null,
     val liveStep: ActiveProgressLiveStep? = null,
-    val currentStep: String? = null
+    val currentStep: String? = null,
+    val workersPreview: List<ActiveProgressWorkerPreview> = emptyList()
 )
 
+@Immutable
 @Serializable
 data class AgentSummary(
     val id: String = "",
@@ -251,6 +267,7 @@ data class EntryAgentRef(
     val name: String? = null
 )
 
+@Immutable
 @Serializable
 data class AttachmentRef(
     val kind: String? = null,
@@ -1034,6 +1051,13 @@ data class RoutineRunRecord(
 }
 
 @Serializable
+data class AgentMemoryPolicy(
+    val learnEnabled: Boolean = false,
+    val sharedMemoryAccess: String = "read_write",
+    val externalProviderEnabled: Boolean = true
+)
+
+@Serializable
 data class BotMemoryResponse(
     val agentId: String = "",
     val content: String = "",
@@ -1042,10 +1066,15 @@ data class BotMemoryResponse(
     val entries: List<BotMemoryEntry> = emptyList(),
     val activeCount: Int = 0,
     val archivedCount: Int = 0,
-    val learnEnabled: Boolean = true,
+    val budgetChars: Int? = null,
+    val usedChars: Int? = null,
+    val usagePct: Int? = null,
+    val learnEnabled: Boolean = false,
+    val policy: AgentMemoryPolicy? = null,
     val lastExtractedAtMs: Long = 0L,
     val lastDreamAtMs: Long = 0L,
     val externalProviderKind: String? = null,
+    val externalProviderLabel: String? = null,
     val updatedAtMs: Long = 0L,
     val readOnly: Boolean = false,
     val source: String? = null
@@ -2197,11 +2226,22 @@ data class PluginMutationResponse(
 )
 
 @Serializable
+data class PluginActionOpenWorkbenchTab(
+    val tabId: String = "",
+    val pluginId: String? = null,
+    val machineId: String? = null,
+    val conversationId: String? = null,
+    val prompt: String? = null,
+    val handoffId: String? = null
+)
+
+@Serializable
 data class PluginActionResult(
     val ok: Boolean = true,
     val toast: PluginI18nText? = null,
     val insertText: String? = null,
     val openPanelUrl: String? = null,
+    val openWorkbenchTab: PluginActionOpenWorkbenchTab? = null,
     val widget: JsonObject? = null,
     val data: JsonElement? = null
 )
@@ -2671,4 +2711,74 @@ data class RemoteUpdateActionResponse(
     val previousVersion: String? = null,
     val message: String? = null,
     val restarting: Boolean = false
+)
+
+@Serializable
+data class SessionProjectionStatus(
+    val isRunning: Boolean = false
+)
+
+@Serializable
+data class SessionProjectionPlan(
+    val status: String? = null,
+    val title: String? = null
+)
+
+@Serializable
+data class SessionProjectionGoal(
+    val status: String? = null,
+    val objective: String? = null,
+    val roundsCompleted: Int? = null,
+    val maxRounds: Int? = null
+)
+
+@Serializable
+data class SessionProjectionVerification(
+    val passed: Boolean = false
+)
+
+@Serializable
+data class SessionProjectionWorkingState(
+    val touchedFiles: List<JsonElement> = emptyList(),
+    val verifications: List<SessionProjectionVerification> = emptyList()
+)
+
+@Serializable
+data class SessionProjectionSubagent(
+    val id: String = "",
+    val prompt: String? = null,
+    val status: String? = null,
+    val model: String? = null,
+    val currentActivity: String? = null,
+    val stepsCompleted: Int? = null,
+    val startedAtMs: Long? = null
+)
+
+@Serializable
+data class SessionProjectionBackgroundJob(
+    val jobId: String = "",
+    val command: String? = null,
+    val status: String? = null,
+    val startedAtMs: Long? = null
+)
+
+@Serializable
+data class SessionProjection(
+    val version: Int = 1,
+    val agentId: String = "",
+    val generatedAtMs: Long? = null,
+    val status: SessionProjectionStatus = SessionProjectionStatus(),
+    val plan: SessionProjectionPlan? = null,
+    val goal: SessionProjectionGoal? = null,
+    val workingState: SessionProjectionWorkingState? = null,
+    val activeSubagents: List<SessionProjectionSubagent> = emptyList(),
+    val backgroundJobs: List<SessionProjectionBackgroundJob> = emptyList(),
+    val pendingApprovalsCount: Int = 0,
+    val fileSnapshotsCount: Int = 0
+)
+
+@Serializable
+data class SessionProjectionEnvelope(
+    val ok: Boolean = false,
+    val projection: SessionProjection? = null
 )

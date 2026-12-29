@@ -1726,13 +1726,27 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                       >
                         {ef === 'default'
                           ? bi('默认', 'Default', lang)
-                          : ef === 'low'
-                            ? bi('低', 'Low', lang)
-                            : ef === 'medium'
-                              ? bi('中', 'Med', lang)
-                              : ef === 'high'
-                                ? bi('高', 'High', lang)
-                                : ef}
+                          : ef === 'auto'
+                            ? bi('自动', 'Auto', lang)
+                            : ef === 'none'
+                              ? bi('关闭', 'Off', lang)
+                              : ef === 'minimal'
+                                ? bi('极简', 'Minimal', lang)
+                                : ef === 'low'
+                                  ? bi('低', 'Low', lang)
+                                  : ef === 'medium'
+                                    ? bi('中', 'Med', lang)
+                                    : ef === 'high'
+                                      ? bi('高', 'High', lang)
+                                      : ef === 'xhigh'
+                                        ? bi('极高', 'XHigh', lang)
+                                        : ef === 'max'
+                                          ? bi('最大', 'Max', lang)
+                                          : ef === 'ultra'
+                                            ? bi('超高', 'Ultra', lang)
+                                            : ef === 'persistent'
+                                              ? bi('持久', 'Persistent', lang)
+                                              : ef}
                       </button>
                     ))}
                   </div>
@@ -1829,10 +1843,49 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                               }}
                               className="h-6 px-2 rounded-[7px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] text-[11px] text-[var(--rok-text-secondary)]"
                             >
-                              <option value="default">{bi('默认强度', 'Default', lang)}</option>
-                              <option value="low">{bi('低', 'Low', lang)}</option>
-                              <option value="medium">{bi('中', 'Med', lang)}</option>
-                              <option value="high">{bi('高', 'High', lang)}</option>
+                              {(() => {
+                                const fbProfile = summaryProfiles.find((p) => p.id === fb.profileId);
+                                const raw =
+                                  fbProfile?.efforts && fbProfile.efforts.length > 0
+                                    ? fbProfile.efforts
+                                    : ['low', 'medium', 'high'];
+                                const choices: EffortLevel[] = ['default'];
+                                for (const item of raw) {
+                                  if (item && !choices.includes(item as EffortLevel)) {
+                                    choices.push(item as EffortLevel);
+                                  }
+                                }
+                                if (fb.effort && !choices.includes(fb.effort as EffortLevel)) {
+                                  choices.push(fb.effort as EffortLevel);
+                                }
+                                return choices.map((ef) => (
+                                  <option key={ef} value={ef}>
+                                    {ef === 'default'
+                                      ? bi('默认强度', 'Default', lang)
+                                      : ef === 'auto'
+                                        ? bi('自动', 'Auto', lang)
+                                        : ef === 'none'
+                                          ? bi('关闭', 'Off', lang)
+                                          : ef === 'minimal'
+                                            ? bi('极简', 'Minimal', lang)
+                                            : ef === 'low'
+                                              ? bi('低', 'Low', lang)
+                                              : ef === 'medium'
+                                                ? bi('中', 'Med', lang)
+                                                : ef === 'high'
+                                                  ? bi('高', 'High', lang)
+                                                  : ef === 'xhigh'
+                                                    ? bi('极高', 'XHigh', lang)
+                                                    : ef === 'max'
+                                                      ? bi('最大', 'Max', lang)
+                                                      : ef === 'ultra'
+                                                        ? bi('超高', 'Ultra', lang)
+                                                        : ef === 'persistent'
+                                                          ? bi('持久', 'Persistent', lang)
+                                                          : ef}
+                                  </option>
+                                ));
+                              })()}
                             </select>
                             <div className="flex items-center gap-0.5 shrink-0">
                               <button
@@ -1881,6 +1934,74 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                   )}
                 </div>
               )}
+            </div>
+            <div
+              data-testid="detail-execution-mode-card"
+              className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2.5"
+            >
+              <div className="min-w-0">
+                <div className="text-[13px] font-semibold text-[var(--rok-text-primary)]">
+                  {bi('执行模式', 'Execution Mode', lang)}
+                </div>
+                <div className="text-[11.5px] text-[var(--rok-text-muted)] mt-0.5 leading-relaxed">
+                  {bi(
+                    '自适应（默认）在常规回合零额外开销，仅在长命令或并发任务时自动分叉并后台推进；单脑为严格串行单循环。',
+                    'Adaptive (default) keeps zero overhead on normal turns and auto-forks or promotes background work when busy; Single runs strictly serially.',
+                    lang,
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1 p-1 rounded-[12px] bg-[var(--rok-bg-surface-2)]">
+                {(
+                  [
+                    { id: 'inherit', zh: '跟随全局', en: 'Inherit' },
+                    { id: 'adaptive', zh: '自适应', en: 'Adaptive' },
+                    { id: 'single', zh: '单脑', en: 'Single' },
+                  ] as const
+                ).map((opt) => {
+                  const rawExecMode = (agent.executionMode as string | undefined) ?? 'inherit';
+                  const curExecMode = rawExecMode === 'frontdesk' ? 'adaptive' : rawExecMode;
+                  const active = curExecMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`detail-execution-mode-${opt.id}`}
+                      onClick={() =>
+                        void api
+                          .updateAgent(agent.id, { executionMode: opt.id })
+                          .then((res) => {
+                            const rawAgent = (res as { agent?: typeof agent } | null)?.agent;
+                            const nextAgent =
+                              rawAgent && typeof rawAgent === 'object' && 'id' in rawAgent
+                                ? rawAgent
+                                : { ...agent, executionMode: opt.id };
+                            upsertAgent(nextAgent);
+                            pushToast(
+                              bi(`已切换执行模式：${opt.zh}`, `Execution mode set to ${opt.en}`, lang),
+                              'success',
+                            );
+                          })
+                          .catch((err) =>
+                            pushToast(
+                              err instanceof Error
+                                ? err.message
+                                : bi('更新执行模式失败', 'Failed to update execution mode', lang),
+                              'danger',
+                            ),
+                          )
+                      }
+                      className={`flex-1 min-w-[64px] h-7 px-2 rounded-[9px] text-[11px] font-semibold cursor-pointer transition ${
+                        active
+                          ? 'bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-xs'
+                          : 'text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)]'
+                      }`}
+                    >
+                      {bi(opt.zh, opt.en, lang)}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
             <p className="px-1 text-[11.5px] text-[var(--rok-text-muted)]">
               {bi('如要更换 Bot 头像或外观样式，请返回上一页点击头像。', 'To change Bot avatar or appearance style, go back and tap the avatar.', lang)}

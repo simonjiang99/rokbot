@@ -66,12 +66,16 @@ export interface ToolSpec {
   description: string;
   /** JSON Schema object for the arguments. */
   parameters: Record<string, unknown>;
+  /** Internal origin tag used for worker domain filtering (stripped before LLM wire serialization). */
+  source?: 'builtin' | 'computer' | 'connector' | 'plugin';
 }
 
 export interface StreamRequest {
   model: string;
   messages: ChatMessage[];
   tools?: ToolSpec[];
+  /** The Host has already ordered the canonical base and the session's discovery tail. */
+  toolOrder?: 'session';
   /** "default" or a provider-specific effort string such as "low" | "medium" | "high". */
   effort?: string;
   maxOutputTokens?: number;
@@ -128,6 +132,7 @@ export interface ProviderConfig {
   baseUrl: string;
   apiKey?: string;
   authMode?: 'api-key' | 'oauth';
+  oauthProviderId?: string;
   /** Extra headers (optional). */
   headers?: Record<string, string>;
 }

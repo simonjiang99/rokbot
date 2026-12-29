@@ -107,7 +107,13 @@ export function extractChatGptPlanFromToken(token?: string | null): string | nul
 export function buildCodexOAuthHeaders(
   accessToken: string,
   chatgptAccountId?: string | null,
-  opts?: { stream?: boolean },
+  opts?: {
+    stream?: boolean;
+    sessionId?: string;
+    turnState?: string;
+    clientRequestId?: string;
+    subagent?: string;
+  },
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${accessToken}`,
@@ -119,6 +125,23 @@ export function buildCodexOAuthHeaders(
   const acctId = chatgptAccountId?.trim() || extractChatGptAccountIdFromToken(accessToken);
   if (acctId) {
     headers['chatgpt-account-id'] = acctId;
+  }
+  const sessionId = opts?.sessionId?.trim();
+  if (sessionId) {
+    headers['session-id'] = sessionId;
+    headers['session_id'] = sessionId;
+  }
+  const clientRequestId = opts?.clientRequestId?.trim();
+  if (clientRequestId) {
+    headers['x-client-request-id'] = clientRequestId;
+  }
+  const turnState = opts?.turnState?.trim();
+  if (turnState) {
+    headers['x-codex-turn-state'] = turnState;
+  }
+  const subagent = opts?.subagent?.trim();
+  if (subagent) {
+    headers['x-openai-subagent'] = subagent;
   }
   return headers;
 }
@@ -416,6 +439,8 @@ export function inferModelDisplayName(id: string, rawDisplayName?: string): stri
   }
   const trimmed = id.trim();
   if (trimmed === 'gpt-image-1') return 'GPT Image';
+  if (trimmed === 'gpt-image-1.5') return 'GPT Image 1.5';
+  if (trimmed === 'gpt-image-2') return 'GPT Image 2';
   if (trimmed === 'codex-transcribe') return 'Dictation';
   return trimmed;
 }
@@ -430,6 +455,7 @@ export function builtinMediaModelsForProvider(provider: {
 
   if (oauthId === 'openai-codex' || base.includes('chatgpt.com/backend-api/codex')) {
     return [
+      { id: 'gpt-image-2', displayName: 'GPT Image 2', modality: 'image', family: 'gpt-image', source: 'builtin' },
       { id: 'gpt-image-1', displayName: 'GPT Image', modality: 'image', family: 'gpt-image', source: 'builtin' },
       { id: 'codex-transcribe', displayName: 'Dictation (ChatGPT STT)', modality: 'stt', family: 'codex-transcribe', source: 'builtin' },
     ];
@@ -499,8 +525,8 @@ export function parseCodexModelsPayload(json: unknown): SyncedModelEntry[] {
           : '';
     if (!slug) continue;
     if (item.visibility === 'hide') continue;
-    if (seen.has(slug)) continue;
-    seen.add(slug);
+    if (seen.has(slug.toLowerCase())) continue;
+    seen.add(slug.toLowerCase());
 
     const inputModalities = Array.isArray(item.input_modalities)
       ? item.input_modalities.filter((x): x is string => typeof x === 'string')
@@ -553,8 +579,8 @@ export function parseCodexModelsPayload(json: unknown): SyncedModelEntry[] {
   }
 
   for (const builtin of builtinMediaModelsForProvider({ oauthProviderId: 'openai-codex' })) {
-    if (!seen.has(builtin.id)) {
-      seen.add(builtin.id);
+    if (!seen.has(builtin.id.toLowerCase())) {
+      seen.add(builtin.id.toLowerCase());
       out.push(builtin);
     }
   }

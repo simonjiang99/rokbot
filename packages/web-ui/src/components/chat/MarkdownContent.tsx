@@ -22,6 +22,7 @@ import {
   WrapText,
 } from 'lucide-react';
 import { parseRokBotInAppUri, type AgentSummary } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import {
   clearLinkFaviconCacheForTesting,
@@ -461,6 +462,42 @@ export function getHighlighter(): Promise<ShikiHighlighter | null> {
   return highlighterPromise;
 }
 
+const MAX_SHIKI_CACHE = 256;
+const shikiHtmlCache = new Map<string, string>();
+
+function shikiCacheKey(
+  code: string,
+  normLang: string,
+  theme: 'github-light' | 'github-dark',
+): string {
+  return `${theme}|${normLang}|${code.length}|${code}`;
+}
+
+export function getCachedHighlightedHtml(
+  code: string,
+  language: string,
+  theme: 'github-light' | 'github-dark',
+): string | null {
+  const normLang = normalizeCodeLanguage(language);
+  if (normLang === 'text' || code.length > 24_000) return null;
+  const key = shikiCacheKey(code, normLang, theme);
+  const hit = shikiHtmlCache.get(key);
+  if (hit !== undefined) {
+    // Refresh LRU order
+    shikiHtmlCache.delete(key);
+    shikiHtmlCache.set(key, hit);
+    return hit;
+  }
+  return null;
+}
+
+function isCoarseTouchDevice(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches)
+  );
+}
+
 export async function highlightCodeToHtml(
   code: string,
   language: string,
@@ -468,6 +505,8 @@ export async function highlightCodeToHtml(
 ): Promise<string | null> {
   const normLang = normalizeCodeLanguage(language);
   if (normLang === 'text') return null;
+  const cached = getCachedHighlightedHtml(code, normLang, theme);
+  if (cached !== null) return cached;
   const hl = await getHighlighter();
   if (!hl) return null;
   try {
@@ -475,7 +514,17 @@ export async function highlightCodeToHtml(
       await hl.loadLanguage(normLang).catch(() => undefined);
     }
     const loaded = hl.getLoadedLanguages().includes(normLang) ? normLang : 'text';
-    return hl.codeToHtml(code, { lang: loaded, theme });
+    const html = hl.codeToHtml(code, { lang: loaded, theme });
+    if (code.length <= 24_000) {
+      const key = shikiCacheKey(code, normLang, theme);
+      shikiHtmlCache.set(key, html);
+      while (shikiHtmlCache.size > MAX_SHIKI_CACHE) {
+        const oldest = shikiHtmlCache.keys().next().value;
+        if (oldest === undefined) break;
+        shikiHtmlCache.delete(oldest);
+      }
+    }
+    return html;
   } catch {
     return null;
   }
@@ -840,19 +889,26 @@ const CodeBlock: React.FC<{
   const appearance = useSessionStore((s) => s.appearance);
   const lang = useSessionStore((s) => s.lang);
   const theme = resolveEffectiveTheme(appearance) === 'dark' ? 'github-dark' : 'github-light';
-  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
+  const meta = parseCodeFenceMeta(language);
+  const normLang = meta.lang;
+  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(() =>
+    normLang === 'text' || streaming ? null : getCachedHighlightedHtml(code, normLang, theme),
+  );
   const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(false);
   const [showLineNumbers, setShowLineNumbers] = useState(false);
 
-  const meta = parseCodeFenceMeta(language);
-  const normLang = meta.lang;
   const lines = useMemo(() => code.split('\n'), [code]);
 
   useEffect(() => {
     let cancelled = false;
     if (normLang === 'text' || streaming) {
       if (normLang === 'text') setHighlightedHtml(null);
+      return;
+    }
+    const cached = getCachedHighlightedHtml(code, normLang, theme);
+    if (cached !== null) {
+      setHighlightedHtml(cached);
       return;
     }
     void highlightCodeToHtml(code, normLang, theme).then((html) => {
@@ -865,11 +921,11 @@ const CodeBlock: React.FC<{
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard?.writeText(code);
+      await copyTextToClipboard(code);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
-      // ignore
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 
@@ -1244,8 +1300,9 @@ const MarkdownLinkContextMenu: React.FC<{
   const top = typeof window !== 'undefined' ? Math.max(8, Math.min(menu.y, window.innerHeight - height - 8)) : menu.y;
 
   const copyValue = (text: string, okMsg: string) => {
-    void navigator.clipboard?.writeText(text).catch(() => {});
-    pushToast(okMsg, 'success');
+    void copyTextToClipboard(text)
+      .then(() => pushToast(okMsg, 'success'))
+      .catch(() => pushToast(bi('复制失败', 'Copy failed', lang), 'danger'));
     onClose();
   };
 
@@ -1552,11 +1609,11 @@ const MarkdownTableCard: React.FC<{ children: React.ReactNode }> = ({ children }
     const out = fmt === 'csv' ? serializeMatrixCsv(matrix) : serializeMatrixMarkdown(matrix);
     if (!out) return;
     try {
-      await navigator.clipboard?.writeText(out);
+      await copyTextToClipboard(out);
       setCopiedFmt(fmt);
       setTimeout(() => setCopiedFmt((cur) => (cur === fmt ? null : cur)), 1400);
     } catch {
-      // ignore
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 
@@ -1826,11 +1883,12 @@ const WebLinkWithHoverCard: React.FC<{
   const directMediaVideo = safeCanPreview && isDirectVideoUrl(href) ? href : '';
   const rawHeroImage = preview?.imageDataUrl || preview?.imageUrl || directMediaImage || '';
   const heroImage = !heroBroken ? rawHeroImage : '';
+  const isTouch = isCoarseTouchDevice();
   const origin = safeCanPreview ? getSafeOrigin(href) : '';
   const { src: siteIcon, reportError: handleFaviconError } = useVerifiedFavicon(
     origin,
     preview?.faviconDataUrl,
-    { enabled: safeCanPreview, probe: safeCanPreview && !streaming },
+    { enabled: safeCanPreview, probe: safeCanPreview && !streaming && !isTouch },
   );
 
   const clearTimers = () => {
@@ -1862,7 +1920,7 @@ const WebLinkWithHoverCard: React.FC<{
       return;
     }
     setPreview(null);
-    if (streaming) return;
+    if (streaming || isTouch) return;
     if (origin && hasAttemptedOriginAutoPreview(origin)) return;
     if (origin) markOriginAutoPreviewAttempted(origin);
     let cancelled = false;
@@ -1877,7 +1935,7 @@ const WebLinkWithHoverCard: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [href, safeCanPreview, origin, streaming]);
+  }, [href, safeCanPreview, origin, streaming, isTouch]);
 
   const recalcPosition = useCallback(() => {
     const rect = anchorRef.current?.getBoundingClientRect();
@@ -2140,12 +2198,98 @@ const MdInput: React.FC<React.InputHTMLAttributes<HTMLInputElement>> = ({
 const MdTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => (
   <MarkdownTableCard>{children}</MarkdownTableCard>
 );
+export function formatFriendlyPluginLinkLabel(
+  rule: ActivePluginDeepLinkRule,
+  rawUrl: string,
+  lang: string,
+): string {
+  const isZh = lang === 'zh' || lang.startsWith('zh');
+  const titleObj = rule.title;
+  const fromRule = titleObj
+    ? (isZh ? titleObj.zh || titleObj.en : titleObj.en || titleObj.zh)
+    : '';
+  const base =
+    fromRule?.trim() ||
+    (rule.pluginId === 'agy-remote'
+      ? isZh ? '反重力远程' : 'Antigravity Remote'
+      : rule.pluginId === 'coding-workbench'
+        ? isZh ? '编码工作台' : 'Coding Workbench'
+        : rule.pluginId);
+  const convMatch = /\/c\/([A-Za-z0-9_-]{6,})/.exec(rawUrl);
+  return convMatch?.[1] ? `${base} · ${convMatch[1].slice(0, 8)}` : base;
+}
+
+const BARE_PLUGIN_PATH_RE =
+  /(^|[\s(:;，。；：、（）「」『』【】"'])(\/(?:plugins|plugin-ui)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?|\/local\/plugins\/[A-Za-z0-9._-]+\/ui(?:\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?)/g;
+
+/**
+ * Rewrites bare relative plugin routes (outside fenced code blocks, inline code, and markdown links)
+ * into friendly markdown links when matched against currently active plugin rules.
+ */
+export function linkifyBarePluginPaths(
+  markdown: string,
+  rules: ActivePluginDeepLinkRule[],
+  lang: string,
+): string {
+  if (!markdown || rules.length === 0) return markdown;
+  if (
+    !markdown.includes('/plugins/') &&
+    !markdown.includes('/plugin-ui/') &&
+    !markdown.includes('/local/plugins/')
+  ) {
+    return markdown;
+  }
+  const lines = markdown.split('\n');
+  let inFence = false;
+  let fenceMarker = '';
+  const out = lines.map((line) => {
+    const trimmed = line.trimStart();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]![0]!;
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = marker;
+      } else if (marker === fenceMarker) {
+        inFence = false;
+        fenceMarker = '';
+      }
+      return line;
+    }
+    if (inFence) return line;
+    // Skip markdown reference link definitions `[label]: /plugins/...`
+    if (/^\s*\[[^\]]+\]:\s/.test(line)) return line;
+    // Split by inline code spans (supporting multi-backtick spans) and markdown links so labels/code are untouched
+    const parts = line.split(/((`+)[^`]*\2|\[[^\]]*\]\([^)]*\))/g);
+    return parts
+      .map((part, idx) => {
+        if (!part || idx % 3 !== 0) return part; // inline code span, backtick capture, or markdown link
+        return part.replace(BARE_PLUGIN_PATH_RE, (full, prefix: string, rawPath: string, offset: number) => {
+          // Skip markdown link destination `](`, query param `=/plugins/...`, or URL inside `://`
+          if (prefix === '(' && offset > 0 && part[offset - 1] === ']') return full;
+          if (prefix === '=' || prefix.endsWith('=')) return full;
+          if (offset > 0 && part[offset - 1] === '=') return full;
+          const clean = rawPath.replace(/[.,;:)。，；：）]+$/, '');
+          const trailing = rawPath.slice(clean.length);
+          const matched = matchActivePluginDeepLink(clean, rules);
+          if (!matched) return full;
+          const label = formatFriendlyPluginLinkLabel(matched.rule, clean, lang);
+          return `${prefix}[${label}](${clean})${trailing}`;
+        });
+      })
+      .join('');
+  });
+  return out.join('\n');
+}
+
 const MdCode: React.FC<React.HTMLAttributes<HTMLElement>> = ({
   className,
   children,
   ...props
 }) => {
-  const { streaming, onReplyCode } = useContext(MarkdownRenderContext);
+  const { streaming, onReplyCode, activePluginRules, buildLinkMenuHandlers } =
+    useContext(MarkdownRenderContext);
+  const lang = useSessionStore((s) => s.lang);
   const match = /language-([\w+#.:-]+)/.exec(className || '');
   const text = String(children).replace(/\n$/, '');
   const rawLang = match?.[1] ?? '';
@@ -2162,6 +2306,28 @@ const MdCode: React.FC<React.HTMLAttributes<HTMLElement>> = ({
         onReplyCode={onReplyCode}
       />
     );
+  }
+  const trimmedCode = text.trim();
+  if (isPluginScopedLink(trimmedCode) && activePluginRules.length > 0) {
+    const matchedPlugin = matchActivePluginDeepLink(trimmedCode, activePluginRules);
+    if (matchedPlugin) {
+      const label = formatFriendlyPluginLinkLabel(matchedPlugin.rule, trimmedCode, lang);
+      return (
+        <a
+          href={trimmedCode}
+          data-testid="inapp-deep-link"
+          data-plugin-id={matchedPlugin.rule.pluginId}
+          onClick={(e) => {
+            e.preventDefault();
+            openPluginDeepLink(matchedPlugin.parsed, matchedPlugin.rule);
+          }}
+          {...buildLinkMenuHandlers(trimmedCode, label, 'inapp')}
+          className="underline decoration-current/45 underline-offset-[3px] hover:decoration-current active:opacity-60 cursor-pointer"
+        >
+          {label}
+        </a>
+      );
+    }
   }
   return (
     <code className={className} {...props}>
@@ -2567,10 +2733,13 @@ const MarkdownContentInner: React.FC<{
     () => extractThinkingBlocks(content, streaming),
     [content, streaming],
   );
-  const normalized = useMemo(
-    () => escapeNonUrlLinkReferenceDefinitions(normalizeStreamingMarkdown(body, streaming)),
-    [body, streaming],
-  );
+  const lang = useSessionStore((s) => s.lang);
+  const normalized = useMemo(() => {
+    const base = escapeNonUrlLinkReferenceDefinitions(normalizeStreamingMarkdown(body, streaming));
+    return hasPluginScopedLink && activePluginRules.length > 0
+      ? linkifyBarePluginPaths(base, activePluginRules, lang)
+      : base;
+  }, [body, streaming, hasPluginScopedLink, activePluginRules, lang]);
   const splitBlocks = useMemo(
     () => (streaming && normalized ? splitStreamingMarkdownBlocks(normalized) : null),
     [streaming, normalized],

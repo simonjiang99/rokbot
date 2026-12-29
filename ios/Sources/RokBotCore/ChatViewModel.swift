@@ -176,6 +176,7 @@ public final class ChatViewModel {
         }
     }
     private var cachedVisibleEntries: [TranscriptEntry] = []
+    public private(set) var entriesRevision: Int = 0
     private var entriesById: [String: TranscriptEntry] = [:]
     private var cachedIsStreamingAssistantText: Bool = false
     public var streamingRepliesEnabled: Bool = false {
@@ -300,7 +301,7 @@ public final class ChatViewModel {
 
     // Outbox & link preview & voice replay state
     public private(set) var failedOutboxItems: [OutboxItem] = []
-    public private(set) var linkPreviewsByUrl: [String: LinkPreviewData] = [:]
+    @ObservationIgnored public private(set) var linkPreviewsByUrl: [String: LinkPreviewData] = [:]
     public private(set) var replayingTurnId: String?
 
     // Tool outputs keyed by toolCallId
@@ -344,7 +345,7 @@ public final class ChatViewModel {
     private var suggestionRequestSeq: Int = 0
     private var inFlightSuggestionKey: String?
     private var dismissedSuggestionKey: String?
-    private var streamFlushPacer = StreamFlushPacer(minIntervalMs: 50, maxIntervalMs: 500, maxDutyCycle: 0.5, relaxWeight: 0.25)
+    private var streamFlushPacer = StreamFlushPacer(minIntervalMs: 66, maxIntervalMs: 500, maxDutyCycle: 0.5, relaxWeight: 0.25)
     private var pendingReasoningDeltas: [String: String] = [:]
     private var pendingReasoningOrder: [String] = []
     private var pendingStreamingEntries: [String: TranscriptEntry] = [:]
@@ -576,6 +577,7 @@ public final class ChatViewModel {
         cachedTailUserMessageFailed = tailUserFailed
         cachedQueuedDividerEntryId = queuedDividerId
         pendingApprovalsCount = pendingApprovals
+        entriesRevision &+= 1
     }
 
     private func recomputeQueuedDividerCache() {
@@ -691,8 +693,10 @@ public final class ChatViewModel {
         let (remoteDraft, _, _) = await (remoteDraftTask, pluginRuntimeTask, prefetchSugTask)
 
         if let remote = remoteDraft,
-           !remote.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           (!remote.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(remote.replyTo ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
+           composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           quote == nil,
+           attachments.isEmpty {
             isHydratingRemoteDraft = true
             composerText = remote.text
             if let replyId = remote.replyTo, !replyId.isEmpty {
@@ -761,6 +765,14 @@ public final class ChatViewModel {
             windowReachesBoundary = page.windowReachesBoundary
             applyTranscriptList(page.entries, replace: true)
             computeFirstNewDivider()
+            let prewarmTexts = page.entries.compactMap { e in
+                (!e.isStreaming && e.role != "user") ? e.content : nil
+            }
+            if !prewarmTexts.isEmpty {
+                Task.detached(priority: .utility) {
+                    MarkdownBlockParser.prewarmBlocks(for: prewarmTexts)
+                }
+            }
             let cleanTail = entries.filter { $0.localSendStatus == nil }
             session.updateTranscriptTailCache(agentId: agentId, entries: cleanTail)
             let readWatermarkMs = max(Date().timeIntervalSince1970 * 1000, cleanTail.last?.timestampMs ?? 0)
@@ -839,6 +851,14 @@ public final class ChatViewModel {
             nextBeforeSeq = page.nextBeforeSeq
             windowReachesBoundary = page.windowReachesBoundary
             prependOlder(page.entries)
+            let prewarmTexts = page.entries.compactMap { e in
+                (!e.isStreaming && e.role != "user") ? e.content : nil
+            }
+            if !prewarmTexts.isEmpty {
+                Task.detached(priority: .utility) {
+                    MarkdownBlockParser.prewarmBlocks(for: prewarmTexts)
+                }
+            }
         } catch {
             // Ignore transient load error.
         }
@@ -852,7 +872,9 @@ public final class ChatViewModel {
         var finalPrompt = rawText
         if let quote {
             let quotedLines = quote.excerpt.split(separator: "\n").map { "> \($0)" }.joined(separator: "\n")
-            finalPrompt = rawText.isEmpty ? quotedLines : "\(quotedLines)\n\n\(rawText)"
+            if !quotedLines.isEmpty {
+                finalPrompt = rawText.isEmpty ? quotedLines : "\(quotedLines)\n\n\(rawText)"
+            }
         }
 
         let nonce = UUID().uuidString.lowercased()
@@ -879,6 +901,9 @@ public final class ChatViewModel {
             attachments: attRefs,
             localSendStatus: .sending
         )
+        if !finalPrompt.isEmpty {
+            session.recordUserTaskHint(agentId: agentId, rawUserText: finalPrompt)
+        }
         entries.append(optimistic)
         explicitManualUnreadEntryId = nil
         lastViewedAtOnOpen = 0
@@ -2114,9 +2139,10 @@ public final class ChatViewModel {
 
         case "task-progress":
             guard event.payload["agentId"]?.text == agentId else { return }
-            let snap = event.payload["snapshot"] ?? event.payload["activeProgress"]
-            activeProgress = snap.flatMap(AgentActiveProgress.init(json:))
-            taskProgressText = snap?["summary"]?.text ?? snap?["title"]?.text ?? snap?["currentStep"]?.text ?? activeProgress?.headline
+            let rawSnap = event.payload["snapshot"]
+            let progressJSON = rawSnap?["activeProgress"] ?? rawSnap ?? event.payload["activeProgress"]
+            activeProgress = progressJSON.flatMap { $0.isNull ? nil : AgentActiveProgress(json: $0) }
+            taskProgressText = progressJSON?["summary"]?.text ?? progressJSON?["title"]?.text ?? progressJSON?["currentStep"]?.text ?? activeProgress?.headline
             recomputeBackgroundTasks()
 
         default:
@@ -2257,6 +2283,14 @@ public final class ChatViewModel {
         if entry.kind == "reasoning" || entry.kind == "thinking" {
             return
         }
+        // Fast path for consecutive streaming deltas of an existing assistant message:
+        // avoid full outbox/call scans and recomputeBackgroundTasks on every token flush.
+        if entry.isStreaming && entry.role != "user",
+           let idx = entries.firstIndex(where: { $0.id == entry.id }),
+           entries[idx].isStreaming {
+            entries[idx] = entry
+            return
+        }
         if entry.kind == "tool-result", let callId = entry.toolCallId {
             toolResultsByCallId[callId] = entry
             activeToolName = nil
@@ -2362,12 +2396,22 @@ public final class ChatViewModel {
         }
     }
 
+    public func syncActiveProgressFromAgent(_ progress: AgentActiveProgress?) {
+        if activeProgress == progress { return }
+        activeProgress = progress
+        taskProgressText = progress?.currentStep ?? progress?.title ?? progress?.summary ?? progress?.headline
+        recomputeBackgroundTasks()
+    }
+
     private func recomputeBackgroundTasks() {
         let runningSubagents = entries.filter {
             $0.kind == "subagent" && ($0.subagentStatus == "running" || $0.subagentStatus == "pending")
         }.count
         if let prog = activeProgress {
-            let bgCount = max(0, prog.runningWorkers) + max(0, prog.runningJobs)
+            let explicitBg = max(0, prog.runningWorkers) + max(0, prog.runningJobs)
+            let isWorkerLane = prog.phase?.lowercased() == "working" &&
+                (prog.lane?.lowercased() == "worker" || prog.kind?.lowercased() == "workers")
+            let bgCount = max(explicitBg, prog.workersPreview.count, isWorkerLane ? 1 : 0)
             let needsAttention = prog.pendingApprovals > 0 || prog.planStatus == "awaiting_approval" || prog.goalStatus == "blocked"
             let hasActiveGoal = prog.goalStatus == "active"
             let hasLiveStep = isRunning && prog.liveStepIndex != nil

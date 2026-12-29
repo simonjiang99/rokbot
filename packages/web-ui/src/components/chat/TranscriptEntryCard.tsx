@@ -44,6 +44,7 @@ import {
   type ToolResultTranscriptEntry,
 } from '@rokbot/protocol';
 import { resolveAvatarColorHex } from '@/lib/avatar-shapes';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, formatExactClock } from '@/lib/i18n';
 import {
   clearLinkFaviconCacheForTesting,
@@ -98,6 +99,7 @@ import {
 } from './InteractiveFormCard';
 import { MarkdownContent, splitMarkdownTableSegments } from './MarkdownContent';
 import { CanvasFeedbackCard, parseCanvasFeedbackPrompt } from './CanvasFeedbackCard';
+import { InboundWebhookCard, parseInboundWebhookPayload } from './InboundWebhookCard';
 import {
   extractEntryAttachments,
   resolveLegacyAttachmentFallbackText,
@@ -965,9 +967,12 @@ const AttachmentImageInner: React.FC<{
       (!path && src),
   );
   const [retryTick, setRetryTick] = useState(0);
+  const isTouchDevice =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches);
   const inViewport = useViewportMediaVisible(containerRef, hasImmediateSrc || retryTick > 0, {
-    rootMargin: '500px 0px',
-    settleMs: 30,
+    rootMargin: isTouchDevice ? '250px 0px' : '500px 0px',
+    settleMs: isTouchDevice ? 140 : 30,
   });
   const initialDataUrl =
     directDataOrBlob ||
@@ -2425,10 +2430,10 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     const textToCopy = selected || textContent;
     setSelectionToolbar(null);
     try {
-      await navigator.clipboard?.writeText(textToCopy);
+      await copyTextToClipboard(textToCopy);
       pushToast(bi('已复制', 'Copied', lang), 'success');
     } catch {
-      // ignore
+      pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 
@@ -2694,7 +2699,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   // Group 2: Read aloud / Open full screen
   // Group 3: Mark as unread / Select / Retry
   // Group 4: Delete
-  const menuActions: MessagePopoverAction[] = (() => {
+  const menuActions: MessagePopoverAction[] = contextMenu === null ? [] : (() => {
     const activeSelectedText = contextMenu?.selectedText;
     const group1: MessagePopoverAction[] = [
       ...(deletable
@@ -2856,19 +2861,32 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
                 })
                 .then(async (res) => {
                   const textToCopy = res.handoff.mcpPrompt || res.handoff.prompt;
+                  let copiedOk = false;
                   try {
-                    await navigator.clipboard.writeText(textToCopy);
+                    await copyTextToClipboard(textToCopy);
+                    copiedOk = true;
                   } catch {
-                    // ignore clipboard fallback
+                    copiedOk = false;
                   }
-                  pushToast(
-                    bi(
-                      `已复制交接指令 (${res.handoff.id})，可粘贴到 Antigravity / Cursor / Claude Code / Codex`,
-                      `Copied MCP handoff (${res.handoff.id}) for Antigravity / Cursor / Claude Code / Codex`,
-                      lang,
-                    ),
-                    'success',
-                  );
+                  if (copiedOk) {
+                    pushToast(
+                      bi(
+                        `已复制交接指令 (${res.handoff.id})，可粘贴到 Antigravity / Cursor / Claude Code / Codex`,
+                        `Copied MCP handoff (${res.handoff.id}) for Antigravity / Cursor / Claude Code / Codex`,
+                        lang,
+                      ),
+                      'success',
+                    );
+                  } else {
+                    pushToast(
+                      bi(
+                        `已生成交接指令 (${res.handoff.id})，但复制失败，请手动复制`,
+                        `MCP handoff (${res.handoff.id}) created, but copy failed`,
+                        lang,
+                      ),
+                      'warning',
+                    );
+                  }
                 })
                 .catch((err) => {
                   pushToast(err instanceof Error ? err.message : bi('生成交接单失败', 'Failed to create handoff', lang), 'danger');
@@ -2907,6 +2925,13 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   const parsedCanvasFeedback = useMemo(
     () => (isUser && !editing && textContent ? parseCanvasFeedbackPrompt(textContent) : null),
     [isUser, editing, textContent],
+  );
+  const parsedInboundWebhook = useMemo(
+    () =>
+      isUser && !editing && !parsedCanvasFeedback && textContent
+        ? parseInboundWebhookPayload(textContent)
+        : null,
+    [isUser, editing, parsedCanvasFeedback, textContent],
   );
 
   const rawInterBot = entry as { fromAgent?: unknown; toAgent?: unknown };
@@ -3497,6 +3522,27 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
                       </div>
                     )}
                   </div>
+                ) : parsedInboundWebhook ? (
+                  <div
+                    data-context-selected={isContextActive ? 'true' : undefined}
+                    onContextMenu={(e) => {
+                      if (multiSelectMode) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openContextMenu(pointAnchor(e.clientX, e.clientY), 'end');
+                    }}
+                    className={`max-w-full min-w-0 ${userContextBgClass}`}
+                  >
+                    <InboundWebhookCard
+                      webhook={parsedInboundWebhook}
+                      highlightQuery={highlightQuery}
+                    />
+                    {isEdited && (
+                      <div className="mt-1 text-[10.5px] opacity-65 text-right">
+                        {bi('已编辑', 'edited', lang)}
+                      </div>
+                    )}
+                  </div>
                 ) : (
                 <div
                   data-context-selected={isContextActive ? 'true' : undefined}
@@ -3911,19 +3957,21 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
       )}
 
       {/* Voice Memo Transcript Modal */}
-      <VoiceMemoTranscriptModal
-        open={transcriptModal.open}
-        onClose={() => setTranscriptModal((prev) => ({ ...prev, open: false }))}
-        state={transcriptModal.state}
-        transcript={transcriptModal.transcript}
-        error={transcriptModal.error}
-        onRetry={
-          transcriptModal.att
-            ? () => void loadVoiceMemoTranscript(transcriptModal.att!)
-            : undefined
-        }
-        lang={lang}
-      />
+      {transcriptModal.open && (
+        <VoiceMemoTranscriptModal
+          open={transcriptModal.open}
+          onClose={() => setTranscriptModal((prev) => ({ ...prev, open: false }))}
+          state={transcriptModal.state}
+          transcript={transcriptModal.transcript}
+          error={transcriptModal.error}
+          onRetry={
+            transcriptModal.att
+              ? () => void loadVoiceMemoTranscript(transcriptModal.att!)
+              : undefined
+          }
+          lang={lang}
+        />
+      )}
 
       {/* Single-message Delete confirmation */}
       {confirmDeleteOpen && entry.id && (
@@ -3970,6 +4018,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
           </div>
         </div>
       )}
+      {mediaMenu !== null && (
       <MediaContextMenu
         open={mediaMenu !== null}
         x={mediaMenu?.x ?? 0}
@@ -4023,6 +4072,15 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
                                   new ClipboardItem({ 'image/png': blob }),
                                 ]);
                                 pushToast(bi('已复制图片', 'Image copied', lang), 'success');
+                              } else {
+                                pushToast(
+                                  bi(
+                                    '当前环境不支持复制图片，请使用 HTTPS 或 localhost 访问',
+                                    'Image copy requires HTTPS or localhost',
+                                    lang,
+                                  ),
+                                  'warning',
+                                );
                               }
                             } catch {
                               pushToast(bi('复制图片失败', 'Copy image failed', lang), 'warning');
@@ -4073,6 +4131,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
             : []) as MediaContextMenuItem[]
         }
       />
+      )}
     </div>
   );
 };

@@ -30,10 +30,12 @@ import {
   X,
 } from 'lucide-react';
 import type { ToolCallTranscriptEntry, ToolResultTranscriptEntry } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { requestComposerFocus } from '@/lib/desktop-focus';
 import { extractEntryAttachments } from '@/lib/entry-attachments';
 import { applyChatFindHighlights, clearChatFindHighlights } from '@/lib/css-highlight';
+import { extractDroppedFiles, hasDraggedFiles, isFileDropHandled } from '@/lib/file-drop';
 import { useTtsStore } from '@/lib/tts-player';
 import { generateNonce, useChatStore } from '@/stores/chat-store';
 import { useOutboxStore } from '@/stores/outbox-store';
@@ -117,6 +119,7 @@ export function computeActiveBackgroundTaskCount(agent: {
 export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
   const lang = useSessionStore((s) => s.lang);
   const connectionState = useSessionStore((s) => s.connectionState);
+  const isInitialConnecting = useSessionStore((s) => s.isInitialConnecting);
   const refreshHostContext = useSessionStore((s) => s.refreshHostContext);
   const voiceCallNudge = useSessionStore((s) => s.voiceCallNudge);
   const dismissVoiceCallNudge = useSessionStore((s) => s.dismissVoiceCallNudge);
@@ -170,6 +173,10 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   const capsuleContainerRef = useRef<HTMLDivElement>(null);
   const [dragDropActive, setDragDropActive] = useState(false);
   const dragDepthRef = useRef(0);
+  const resetDragDrop = useCallback(() => {
+    dragDepthRef.current = 0;
+    setDragDropActive(false);
+  }, []);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [confirmFreshOpen, setConfirmFreshOpen] = useState(false);
   const [forwardModalOpen, setForwardModalOpen] = useState(false);
@@ -203,6 +210,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   );
   const lruOrderRef = useRef<string[]>(selectedAgentId ? [selectedAgentId] : []);
 
+  const maxKeepAlive = isCompact ? 2 : MAX_KEEP_ALIVE_CHATS;
   // Stable insertion-ordered keep-alive list so DOM nodes never move (moving resets scrollTop).
   useEffect(() => {
     if (!agent) return;
@@ -216,7 +224,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
       if (!next.includes(agent.id)) {
         next.push(agent.id);
       }
-      while (next.length > MAX_KEEP_ALIVE_CHATS) {
+      while (next.length > maxKeepAlive) {
         let evictIdx = -1;
         let oldestRank = -1;
         for (let i = 0; i < next.length; i += 1) {
@@ -237,7 +245,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
       }
       return next;
     });
-  }, [agent, agents]);
+  }, [agent, agents, maxKeepAlive]);
 
   const mountedChatIds = useMemo(() => {
     const validSet = new Set(agents.map((a) => a.id));
@@ -509,7 +517,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
     const text = buildSelectedPlainText();
     if (!text) return;
     try {
-      await navigator.clipboard?.writeText(text);
+      await copyTextToClipboard(text);
       pushToast(
         bi(`已复制 ${selectedEntryIds.length} 条消息`, `Copied ${selectedEntryIds.length} messages`, lang),
         'success',
@@ -551,7 +559,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
     if (retryingConnection) return;
     setRetryingConnection(true);
     try {
-      startRealtimeSync();
+      startRealtimeSync({ isReconnect: true });
       await Promise.all([
         refreshHostContext().catch(() => undefined),
         loadAgents().catch(() => undefined),
@@ -565,7 +573,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
 
   const showConnectionBanner =
     !isOnline ||
-    connectionState === 'connecting' ||
+    (connectionState === 'connecting' && !isInitialConnecting) ||
     (isRealtimeSyncActive() && connectionState === 'closed');
 
   const chatImages = useMemo(() => {
@@ -593,15 +601,32 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
     [],
   );
 
+  const quickActionHandlersRef = useRef<Map<string, (text: string) => void>>(new Map());
+  const getQuickActionHandler = useCallback((targetAgentId: string) => {
+    let fn = quickActionHandlersRef.current.get(targetAgentId);
+    if (!fn) {
+      fn = (text: string) => {
+        void api.sendPrompt({
+          agentId: targetAgentId,
+          clientNonce: generateNonce(),
+          prompt: text,
+        });
+      };
+      quickActionHandlersRef.current.set(targetAgentId, fn);
+    }
+    return fn;
+  }, []);
+
   const handleOpenDetailOrComputerTab = useCallback(
     (tab: RightPanelTab) => {
-      if (tab === 'computer' && agent) {
-        openComputerModal(agent.id, { initialInteractive: true });
+      const currentId = useRosterStore.getState().selectedAgentId;
+      if (tab === 'computer' && currentId) {
+        openComputerModal(currentId, { initialInteractive: true });
       } else {
         openDetailTab(tab);
       }
     },
-    [agent, openComputerModal, openDetailTab],
+    [openComputerModal, openDetailTab],
   );
 
   const activeBackgroundTasks = agent ? computeActiveBackgroundTaskCount(agent) : 0;
@@ -616,6 +641,48 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
       setCapsuleOpen(false);
     }
   }, [activeBackgroundTasks, capsuleOpen]);
+
+  useEffect(() => {
+    resetDragDrop();
+  }, [agent?.id, multiSelectMode, resetDragDrop]);
+
+  useEffect(() => {
+    if (!dragDropActive) return;
+    const onWindowDrop = () => resetDragDrop();
+    const onWindowDragEnd = () => resetDragDrop();
+    const onWindowBlur = () => resetDragDrop();
+    const onWindowKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') resetDragDrop();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) resetDragDrop();
+    };
+    const onDocumentDragLeave = (ev: DragEvent) => {
+      if (ev.relatedTarget !== null) return;
+      if (
+        ev.clientX <= 0 ||
+        ev.clientY <= 0 ||
+        ev.clientX >= window.innerWidth ||
+        ev.clientY >= window.innerHeight
+      ) {
+        resetDragDrop();
+      }
+    };
+    window.addEventListener('drop', onWindowDrop, true);
+    window.addEventListener('dragend', onWindowDragEnd, true);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('keydown', onWindowKeyDown);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('dragleave', onDocumentDragLeave);
+    return () => {
+      window.removeEventListener('drop', onWindowDrop, true);
+      window.removeEventListener('dragend', onWindowDragEnd, true);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('keydown', onWindowKeyDown);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('dragleave', onDocumentDragLeave);
+    };
+  }, [dragDropActive, resetDragDrop]);
 
   if (!agent) {
     return (
@@ -648,29 +715,52 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
       ref={chatPaneRootRef}
       data-testid="chat-pane"
       onDragEnter={(e) => {
-        if (e.dataTransfer?.types?.includes('Files')) {
+        if (!multiSelectMode && hasDraggedFiles(e.dataTransfer)) {
           e.preventDefault();
           dragDepthRef.current += 1;
           setDragDropActive(true);
         }
       }}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes('Files')) {
+        if (!multiSelectMode && hasDraggedFiles(e.dataTransfer)) {
           e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+          if (!dragDropActive) setDragDropActive(true);
         }
       }}
-      onDragLeave={() => {
+      onDragLeave={(e) => {
+        if (!dragDropActive && dragDepthRef.current === 0) return;
+        const related = e.relatedTarget as Node | null;
+        if (related && !e.currentTarget.contains(related)) {
+          resetDragDrop();
+          return;
+        }
+        if (related === null) {
+          const rect = e.currentTarget.getBoundingClientRect();
+          if (
+            rect.width > 0 &&
+            rect.height > 0 &&
+            (e.clientX <= rect.left ||
+              e.clientX >= rect.right ||
+              e.clientY <= rect.top ||
+              e.clientY >= rect.bottom)
+          ) {
+            resetDragDrop();
+            return;
+          }
+        }
         dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
         if (dragDepthRef.current === 0) setDragDropActive(false);
       }}
       onDrop={(e) => {
-        dragDepthRef.current = 0;
-        setDragDropActive(false);
-        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        resetDragDrop();
+        if (multiSelectMode || isFileDropHandled(e.nativeEvent)) return;
+        const files = extractDroppedFiles(e.dataTransfer);
+        if (files.length > 0) {
           e.preventDefault();
           window.dispatchEvent(
             new CustomEvent('rokbot:composer-drop-files', {
-              detail: { agentId: agent.id, files: e.dataTransfer.files },
+              detail: { agentId: agent.id, files },
             }),
           );
         }
@@ -858,6 +948,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
                 memberAgents={members}
                 showRunningDot={isRunning}
                 thinking={isRunning}
+                idleAnimated={false}
                 size={24}
               />
               <span className="text-[14px] font-semibold truncate text-[var(--rok-text-primary)]">
@@ -875,6 +966,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
             {/* Unified Task Progress Capsule & Control Center */}
             {activeBackgroundTasks > 0 && (
               <TaskCapsule
+                key={agent.id}
                 agent={agent}
                 lang={lang}
                 capsuleOpen={capsuleOpen}
@@ -903,82 +995,87 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
           <div
             ref={menuContainerRef}
             data-testid="chat-header-actions"
-            className="rok-titlebar-no-drag justify-self-end flex items-center justify-end gap-1 shrink-0 relative pointer-events-auto"
+            className="rok-titlebar-no-drag justify-self-end flex items-center justify-end gap-1.5 shrink-0 relative pointer-events-auto"
           >
             {voiceCallAgentId && voiceCallAgentId !== agent.id && (
-              <HiddenCallButton className="mr-1" />
+              <HiddenCallButton className="mr-0.5" />
             )}
-            <PluginSlotRenderer slot="chat.header.actions" agentId={agent.id} compact />
-            <button
-              type="button"
-              data-testid="chat-search-btn"
-              onClick={() => (findOpen ? closeFindBar() : openFindBar())}
-              aria-pressed={findOpen}
-              aria-label={bi('搜索对话', 'Search', lang)}
-              title={bi('搜索对话 (⌘F)', 'Search in chat (⌘F)', lang)}
-              className={`rok-titlebar-no-drag w-7 h-7 rounded-full hidden sm:inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition cursor-pointer ${
-                findOpen
-                  ? 'bg-black/5 dark:bg-white/10 text-[var(--rok-text-primary)]'
-                  : 'text-[#9A9AA0] opacity-75 hover:opacity-100'
-              }`}
+            <div
+              data-testid="chat-header-actions-pill"
+              className="rok-header-pill h-9 px-1 rounded-full flex items-center gap-0.5 shrink-0"
             >
-              <Search className="w-3.5 h-3.5" />
-            </button>
-
-            <button
-              type="button"
-              data-testid="chat-more-btn"
-              onClick={() => setMenuOpen((o) => !o)}
-              aria-label={bi('更多操作', 'More', lang)}
-              className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition cursor-pointer ${
-                menuOpen
-                  ? 'bg-black/5 dark:bg-white/10 text-[var(--rok-text-primary)]'
-                  : 'text-[#9A9AA0] opacity-75 hover:opacity-100'
-              }`}
-            >
-              <MoreHorizontal className="w-4 h-4" />
-            </button>
-
-            {!agent.isGroup && (
+              <PluginSlotRenderer slot="chat.header.actions" agentId={agent.id} compact />
               <button
                 type="button"
-                data-testid="chat-header-phone-btn"
-                onClick={() => {
-                  setVoiceCallAgentId(agent.id);
-                  setVoiceCallMeta({ voiceCallMinimized: false });
-                  window.dispatchEvent(
-                    new CustomEvent('rokbot:voice-call-expand', { detail: { agentId: agent.id } }),
-                  );
-                }}
-                aria-label={bi('语音通话', 'Voice call', lang)}
-                title={bi('语音通话', 'Voice call', lang)}
-                aria-pressed={hasActiveVoiceCall}
-                className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center transition cursor-pointer shrink-0 ${
-                  hasActiveVoiceCall
-                    ? 'bg-[var(--rok-success)]/15 text-[var(--rok-success)] ring-1 ring-[var(--rok-success)]/35'
-                    : 'text-[#9A9AA0] opacity-75 hover:opacity-100 hover:text-[var(--rok-text-primary)] hover:bg-black/5 dark:hover:bg-white/10'
+                data-testid="chat-search-btn"
+                onClick={() => (findOpen ? closeFindBar() : openFindBar())}
+                aria-pressed={findOpen}
+                aria-label={bi('搜索对话', 'Search', lang)}
+                title={bi('搜索对话 (⌘F)', 'Search in chat (⌘F)', lang)}
+                className={`rok-titlebar-no-drag w-7 h-7 rounded-full hidden sm:inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/6 dark:hover:bg-white/10 transition cursor-pointer ${
+                  findOpen
+                    ? 'bg-black/6 dark:bg-white/10 text-[var(--rok-text-primary)]'
+                    : 'text-[var(--rok-text-secondary)]'
                 }`}
               >
-                <Phone className="w-3.5 h-3.5" />
+                <Search className="w-3.5 h-3.5" />
               </button>
-            )}
 
-            {!isCompact && (
               <button
                 type="button"
-                data-testid="chat-detail-toggle-btn"
-                onClick={toggleRightPanel}
-                aria-label={bi('切换详情抽屉', 'Toggle detail drawer', lang)}
-                title={bi('Bot 详情', 'Bot details', lang)}
-                className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition cursor-pointer ${
-                  rightPanelOpen
-                    ? 'text-[var(--rok-text-primary)]'
-                    : 'text-[#9A9AA0] opacity-75 hover:opacity-100'
+                data-testid="chat-more-btn"
+                onClick={() => setMenuOpen((o) => !o)}
+                aria-label={bi('更多操作', 'More', lang)}
+                className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/6 dark:hover:bg-white/10 transition cursor-pointer ${
+                  menuOpen
+                    ? 'bg-black/6 dark:bg-white/10 text-[var(--rok-text-primary)]'
+                    : 'text-[var(--rok-text-secondary)]'
                 }`}
               >
-                {rightPanelOpen ? <PanelRightClose className="w-3.5 h-3.5" /> : <PanelRight className="w-3.5 h-3.5" />}
+                <MoreHorizontal className="w-4 h-4" />
               </button>
-            )}
+
+              {!agent.isGroup && (
+                <button
+                  type="button"
+                  data-testid="chat-header-phone-btn"
+                  onClick={() => {
+                    setVoiceCallAgentId(agent.id);
+                    setVoiceCallMeta({ voiceCallMinimized: false });
+                    window.dispatchEvent(
+                      new CustomEvent('rokbot:voice-call-expand', { detail: { agentId: agent.id } }),
+                    );
+                  }}
+                  aria-label={bi('语音通话', 'Voice call', lang)}
+                  title={bi('语音通话', 'Voice call', lang)}
+                  aria-pressed={hasActiveVoiceCall}
+                  className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center transition cursor-pointer shrink-0 ${
+                    hasActiveVoiceCall
+                      ? 'bg-[var(--rok-success)]/15 text-[var(--rok-success)] ring-1 ring-[var(--rok-success)]/35'
+                      : 'text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] hover:bg-black/6 dark:hover:bg-white/10'
+                  }`}
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              {!isCompact && (
+                <button
+                  type="button"
+                  data-testid="chat-detail-toggle-btn"
+                  onClick={toggleRightPanel}
+                  aria-label={bi('切换详情抽屉', 'Toggle detail drawer', lang)}
+                  title={bi('Bot 详情', 'Bot details', lang)}
+                  className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/6 dark:hover:bg-white/10 transition cursor-pointer ${
+                    rightPanelOpen
+                      ? 'text-[var(--rok-text-primary)] bg-black/6 dark:bg-white/10'
+                      : 'text-[var(--rok-text-secondary)]'
+                  }`}
+                >
+                  {rightPanelOpen ? <PanelRightClose className="w-3.5 h-3.5" /> : <PanelRight className="w-3.5 h-3.5" />}
+                </button>
+              )}
+            </div>
 
             {menuOpen && (
               <div
@@ -1317,6 +1414,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
               aria-hidden={!isActivePane}
               data-keepalive-agent={chatId}
               data-keepalive-active={isActivePane ? 'true' : 'false'}
+              style={isActivePane ? undefined : { contentVisibility: 'hidden' }}
               className={`absolute inset-0 flex flex-col min-h-0 ${
                 isActivePane
                   ? 'visible pointer-events-auto z-[1]'
@@ -1339,17 +1437,12 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
                 activeProgress={paneAgent.activeProgress}
                 isGroup={paneAgent.isGroup}
                 isActive={isActivePane}
+                isMobileViewport={isCompact}
                 highlightQuery={isActivePane && findOpen ? findQuery.trim() : ''}
                 onOpenToolDrawer={handleOpenToolDrawer}
                 onToolStepsChange={isActivePane ? setToolSteps : undefined}
                 onOpenDetailTab={handleOpenDetailOrComputerTab}
-                onQuickAction={(text) => {
-                  void api.sendPrompt({
-                    agentId: paneAgent.id,
-                    clientNonce: generateNonce(),
-                    prompt: text,
-                  });
-                }}
+                onQuickAction={getQuickActionHandler(paneAgent.id)}
               />
             </div>
           );

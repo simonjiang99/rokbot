@@ -72,6 +72,16 @@ internal fun buildUpdateMemoryItemPayload(
     if (pinned != null) put("pinned", pinned)
 }
 
+internal fun buildUpdateAgentMemoryPolicyPayload(
+    learnEnabled: Boolean? = null,
+    sharedMemoryAccess: String? = null,
+    externalProviderEnabled: Boolean? = null
+): JsonObject = buildJsonObject {
+    if (learnEnabled != null) put("learnEnabled", learnEnabled)
+    if (!sharedMemoryAccess.isNullOrBlank()) put("sharedMemoryAccess", sharedMemoryAccess)
+    if (externalProviderEnabled != null) put("externalProviderEnabled", externalProviderEnabled)
+}
+
 internal fun buildUpdateVaultSecretPayload(
     name: String? = null,
     value: String? = null,
@@ -518,6 +528,47 @@ class HostApiService(
         HostEventDecoder.decodeAgentSummaryLenient(elem)
             ?: throw HostHttpException(502, "Invalid agent response for $id")
     }
+
+    suspend fun getSessionProjection(agentId: String): SessionProjection? = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = rpcRaw("getSessionProjection", buildJsonObject { put("agentId", agentId) })
+            val elem = json.parseToJsonElement(raw)
+            val env = runCatching { json.decodeFromJsonElement<SessionProjectionEnvelope>(elem) }.getOrNull()
+            if (env?.projection != null) return@runCatching env.projection
+            val obj = elem as? JsonObject ?: return@runCatching null
+            val projElem = obj["projection"] ?: obj
+            runCatching { json.decodeFromJsonElement<SessionProjection>(projElem) }.getOrNull()
+        }.getOrNull()
+    }
+
+    suspend fun resolvePlanMode(agentId: String, decision: String, feedback: String = ""): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                rpcRaw(
+                    "resolvePlanMode",
+                    buildJsonObject {
+                        put("agentId", agentId)
+                        put("decision", decision)
+                        if (feedback.isNotBlank()) put("feedback", feedback)
+                    }
+                )
+                true
+            }.getOrDefault(false)
+        }
+
+    suspend fun controlAgentGoal(agentId: String, action: String): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                rpcRaw(
+                    "controlAgentGoal",
+                    buildJsonObject {
+                        put("agentId", agentId)
+                        put("action", action)
+                    }
+                )
+                true
+            }.getOrDefault(false)
+        }
 
     suspend fun createAgent(
         name: String,
@@ -2059,10 +2110,34 @@ class HostApiService(
     }
 
     suspend fun setAgentMemoryLearnEnabled(agentId: String, enabled: Boolean): Boolean {
-        val body = buildJsonObject { put("learnEnabled", enabled) }
+        return updateAgentMemoryPolicy(agentId, learnEnabled = enabled).learnEnabled
+    }
+
+    suspend fun updateAgentMemoryPolicy(
+        agentId: String,
+        learnEnabled: Boolean? = null,
+        sharedMemoryAccess: String? = null,
+        externalProviderEnabled: Boolean? = null
+    ): dev.rokbot.app.data.model.AgentMemoryPolicy {
+        val body = buildUpdateAgentMemoryPolicyPayload(learnEnabled, sharedMemoryAccess, externalProviderEnabled)
         val raw = requestRaw("PATCH", "/local/agents/${encodeSegment(agentId)}/memory/settings", body.toString(), 20L)
         val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
-        return obj?.get("learnEnabled")?.jsonPrimitive?.booleanOrNull ?: enabled
+        val polObj = obj?.get("policy") as? JsonObject
+        if (polObj != null) {
+            return runCatching { json.decodeFromJsonElement<dev.rokbot.app.data.model.AgentMemoryPolicy>(polObj) }
+                .getOrElse {
+                    dev.rokbot.app.data.model.AgentMemoryPolicy(
+                        learnEnabled = obj["learnEnabled"]?.jsonPrimitive?.booleanOrNull ?: learnEnabled ?: false,
+                        sharedMemoryAccess = sharedMemoryAccess ?: "read_write",
+                        externalProviderEnabled = externalProviderEnabled ?: true
+                    )
+                }
+        }
+        return dev.rokbot.app.data.model.AgentMemoryPolicy(
+            learnEnabled = obj?.get("learnEnabled")?.jsonPrimitive?.booleanOrNull ?: learnEnabled ?: false,
+            sharedMemoryAccess = sharedMemoryAccess ?: "read_write",
+            externalProviderEnabled = externalProviderEnabled ?: true
+        )
     }
 
     suspend fun runMemoryDream(agentId: String? = null): MemoryDreamResponse {

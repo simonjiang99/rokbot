@@ -32,7 +32,7 @@ export class TurnVerificationTracker {
       }
       return;
     }
-    if (toolName === 'box_apply_patch' && Array.isArray(args.edits)) {
+    if ((toolName === 'box_apply_patch' || toolName === 'box_apply_edits') && Array.isArray(args.edits)) {
       for (const edit of args.edits) {
         const p =
           edit && typeof edit === 'object' && typeof (edit as { path?: unknown }).path === 'string'
@@ -78,8 +78,9 @@ export class TurnVerificationTracker {
 export class RepeatToolReminderTracker {
   private readonly counts = new Map<string, number>();
   private readonly remindedAt = new Set<string>();
+  private lastFailure?: { key: string; exitCode: number; stdout: string; stderr: string; streak: number };
 
-  observe(toolName: string, args: Record<string, unknown>): {
+  observe(toolName: string, args: Record<string, unknown>, failedCommand?: Record<string, unknown>): {
     count: number;
     reminder: string | null;
     shouldBreak: boolean;
@@ -87,6 +88,22 @@ export class RepeatToolReminderTracker {
     const key = `${toolName}:${canonicalJsonStringify(args)}`;
     const count = (this.counts.get(key) ?? 0) + 1;
     this.counts.set(key, count);
+
+    // Ignore wall time, but never treat changed diagnostics, polling, timeouts
+    // or a successful/interleaved action as the same failed command.
+    const previous = this.lastFailure;
+    this.lastFailure = undefined;
+    if (failedCommand && (toolName === 'box_exec' || toolName === 'await_shell')) {
+      const { exitCode, stdout, stderr, killed, timedOut } = failedCommand;
+      if (typeof exitCode === 'number' && exitCode > 0 && !killed && !timedOut &&
+          typeof stdout === 'string' && typeof stderr === 'string') {
+        const same = previous?.key === key && previous.exitCode === exitCode &&
+          previous.stdout === stdout && previous.stderr === stderr;
+        const streak = same ? previous.streak + 1 : 1;
+        this.lastFailure = { key, exitCode, stdout, stderr, streak };
+        if (streak >= 4) return { count, reminder: null, shouldBreak: true };
+      }
+    }
 
     if (count >= 8) {
       return {
@@ -115,6 +132,7 @@ export class RepeatToolReminderTracker {
   reset(): void {
     this.counts.clear();
     this.remindedAt.clear();
+    this.lastFailure = undefined;
   }
 }
 
@@ -122,6 +140,7 @@ const EXPLORATORY_TOOLS: ReadonlySet<string> = new Set([
   'box_exec',
   'await_shell',
   'box_read_file',
+  'box_read_files',
   'box_glob',
   'box_grep',
   'box_list_files',
@@ -141,6 +160,7 @@ const DELIVERABLE_PROGRESS_TOOLS: ReadonlySet<string> = new Set([
   'box_write_file',
   'box_edit_file',
   'box_apply_patch',
+  'box_apply_edits',
   'GenerateImage',
   'GenerateVideo',
   'render_pdf',

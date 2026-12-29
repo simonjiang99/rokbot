@@ -69,18 +69,12 @@ export async function handlePluginRoutes(
       throw unauthorized('valid plugin UI ticket or authentication required');
     }
     if (pluginId === AGY_REMOTE_PLUGIN_ID) {
-      const target = ticket
-        ? `${AGY_REMOTE_MOUNT_PREFIX}/?ticket=${encodeURIComponent(ticket)}`
-        : `${AGY_REMOTE_MOUNT_PREFIX}/`;
-      res.writeHead(302, { Location: target, 'Cache-Control': 'no-store' });
+      res.writeHead(302, { Location: `${AGY_REMOTE_MOUNT_PREFIX}/${url.search}`, 'Cache-Control': 'no-store' });
       res.end();
       return true;
     }
     if (pluginId === CODING_WORKBENCH_PLUGIN_ID) {
-      const target = ticket
-        ? `${CODING_WORKBENCH_MOUNT_PREFIX}/?ticket=${encodeURIComponent(ticket)}`
-        : `${CODING_WORKBENCH_MOUNT_PREFIX}/`;
-      res.writeHead(302, { Location: target, 'Cache-Control': 'no-store' });
+      res.writeHead(302, { Location: `${CODING_WORKBENCH_MOUNT_PREFIX}/${url.search}`, 'Cache-Control': 'no-store' });
       res.end();
       return true;
     }
@@ -125,11 +119,21 @@ export async function handlePluginRoutes(
       res.end(JSON.stringify({ error: 'Asset not found' }));
       return true;
     }
-    res.writeHead(200, {
+    const assetHeaders: Record<string, string> = {
       'Content-Type': asset.contentType,
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
-    });
+    };
+    const lowerCt = asset.contentType.toLowerCase();
+    if (lowerCt.includes('html') || lowerCt.includes('xhtml')) {
+      assetHeaders['Content-Security-Policy'] =
+        "sandbox allow-scripts allow-forms allow-popups; frame-ancestors 'self'";
+    } else if (lowerCt.includes('svg')) {
+      assetHeaders['Content-Security-Policy'] = "sandbox; default-src 'none'";
+    } else if (lowerCt.includes('xml')) {
+      assetHeaders['Content-Security-Policy'] = "sandbox; default-src 'none'";
+    }
+    res.writeHead(200, assetHeaders);
     res.end(asset.data);
     return true;
   }

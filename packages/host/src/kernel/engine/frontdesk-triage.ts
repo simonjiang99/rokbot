@@ -14,6 +14,7 @@ import type { ProactiveArchetype } from '../proactive.js';
 import type { DecisionProvider } from '../providers/decision.js';
 import type { ToolSpec } from '../providers/types.js';
 import {
+  formatLiveStatusReply,
   isCancelOrRedirectToolMessage,
   isStatusCheckMessage,
   type ActiveTurnSnapshot,
@@ -51,7 +52,7 @@ export interface TriageClassification<T extends string> {
   value: T;
 }
 
-const DEFAULT_TRIAGE_TIMEOUT_MS = 450;
+const DEFAULT_TRIAGE_TIMEOUT_MS = 1200;
 
 const UNRELATED_CHAT_ZH_RE =
   /^(?:晚安|早安|午安|早上好|晚上好|下午好|在吗|在不在|睡了吗|吃饭了吗|吃了没|今晚吃啥|晚上吃啥|今天吃啥|明天吃啥|中午吃啥|今天天气|明天天气|周末天气|周末去哪|无聊|抱抱|亲亲|谢谢|辛苦了|哈哈+|呵呵+|嘿嘿+|好的谢谢|好呀谢谢|你觉得呢|聊聊天|陪我聊聊|讲个笑话)[？?！!。.~～\s]*$/i;
@@ -69,7 +70,7 @@ const CONTINUE_WORKER_EN_RE =
   /\b(?:continue|keep going|also fix|also add|follow up|that task|the previous|same branch|same file|commit it|push it|merge it|re-?run|retry)\b/i;
 
 const WORKER_EXEC_HINT_RE =
-  /(?:写代码|改代码|重构|修复|排查|调试|运行测试|跑测试|编译|构建|部署|打包|安装|卸载|执行命令|终端|脚本|创建文件|编辑文件|修改文件|打开应用|点击|截屏|操作桌面|操作电脑|控制电脑|浏览器自动化|登录网站|填写表单|拉取|提交|推送|开\s*pr|仓库|代码库|版本|发布说明|更新内容|更新日志|提交记录|帖子|论坛|主页|账号|反重力|\bagy\b|会话记录|在做什么任务|在跑什么|登录态|ego-browser|小红书|linux\.?do|squash|merge|refactor|debug|implement|patch|edit file|write file|run tests?|build|deploy|compile|ssh|docker|curl|git\s+|changelog|release notes|commits?|tags?|click|screenshot|desktop|browser automation|multi-step|benchmark|延迟测试|测一下|测下)/i;
+  /(?:写代码|改代码|重构|修复|排查|调试|运行测试|跑测试|编译|构建|部署|打包|安装|卸载|执行命令|终端|脚本|创建文件|编辑文件|修改文件|打开应用|点击|截屏|操作桌面|操作电脑|控制电脑|浏览器自动化|登录网站|填写表单|拉取|提交|推送|开\s*pr|仓库|代码库|版本|发布说明|更新内容|更新日志|提交记录|帖子|论坛|主页|账号|反重力|\bagy\b|会话记录|在做什么任务|在跑什么|登录态|ego-browser|小红书|linux\.?do|飞书|钉钉|企业微信|发邮件|发个邮件|查邮件|发消息到|日历|github\s*issue|jira|notion|slack|linear|mcp|连接器|connector|coding.?workbench|工作流|workflow|squash|merge|refactor|debug|implement|patch|edit file|write file|run tests?|build|deploy|compile|ssh|docker|curl|git\s+|changelog|release notes|commits?|tags?|click|screenshot|desktop|browser automation|multi-step|benchmark|延迟测试|测一下|测下)/i;
 
 const FAST_READ_HINT_RE =
   /(?:查一下|搜一下|搜索|看看天气|最新新闻|查文档|读一下|总结一下网页|打开链接|回忆|记忆里|笔记里|待办|日程|任务列表|有哪些|是什么时候|多少|what is|search for|look up|check my notes|recall|list tasks|weather|latest news|read this url|summarize this link)/i;
@@ -103,12 +104,16 @@ const CODE_WORKSPACE_DOMAIN_RE =
   /(?:代码|文件|目录|仓库|分支|提交|重构|调试|报错|测试|编译|构建|脚本|函数|类|接口|数据库|sql|git|pr|typescript|python|swift|kotlin|rust|node|pnpm|npm|vitest|pytest|jest|code|repo|branch|commit|refactor|debug|error|stack|test|build|grep|glob|edit)/i;
 
 const ADMIN_MCP_DOMAIN_RE =
-  /(?:mcp|连接器|connector|oauth|插件|plugin|日历|calendar|邮件|email|gmail|notion|linear|slack|github\s*issue|jira|飞书|钉钉|企业微信|自动化|routine|webhook|权限|审批|secret|vault)/i;
+  /(?:mcp|连接器|connector|oauth|插件|plugin|反重力|\bagy\b|coding.?workbench|日历|calendar|邮件|email|gmail|outlook|gdrive|google\s*(?:drive|docs|sheets|calendar)|notion|linear|slack|github|jira|confluence|asana|airtable|sqlite|飞书|钉钉|企业微信|telegram|discord|自动化|routine|webhook|权限|审批|secret|vault)/i;
 
 export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
+  // Core communication, voice, media & interactive UI
   'SendToUser',
   'ReactToMessage',
   'SendVoiceNote',
+  'CallUser',
+  'TransferVoiceCall',
+  'TranscribeAudio',
   'GenerateImage',
   'GenerateVideo',
   'render_pdf',
@@ -117,9 +122,28 @@ export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
   'render_card',
   'emit_widget',
   'emit_user_form',
+  // Bot-to-bot & group chat coordination
   'ListAgents',
+  'message_agent',
+  'CreateGroupChat',
+  'ListGroupBots',
+  'ReadGroupChat',
+  'PostToGroupChat',
+  // Bot self profile
+  'UpdateProfile',
+  'UpdateAvatar',
+  // Skills (load always-on; editing/deleting on demand)
+  'load_skill',
+  // Everyday routines & proactive scheduling
+  'ListRoutines',
+  'CreateRoutine',
+  'UpdateRoutine',
+  'SetRoutineEnabled',
+  'proactive_schedule_hint',
+  // Memory, notes, documents & tracked tasks
   'RecallMemory',
   'UpdateMemory',
+  'ManageMemory',
   'ListTrackedTasks',
   'CreateTrackedTasks',
   'UpdateTrackedTasks',
@@ -127,14 +151,58 @@ export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
   'ReadNote',
   'WriteNote',
   'SearchNotes',
+  'DeleteNote',
+  'ListAttachments',
+  'doc_extract_text',
+  'search_transcripts',
+  'ReadSpilledOutput',
+  // Canvas (primary read/write always-on; list/delete on demand)
+  'canvas_create',
+  'canvas_update',
+  'canvas_read',
+  // On-demand schema loader
+  'ToolSearch',
+  // Quick web lookup
   'WebSearch',
   'WebFetch',
-  'ListAttachments',
-  'ReadSpilledOutput',
+  // Dual-brain worker orchestration
   'DispatchWorkerTask',
   'CheckWorkerStatus',
   'MessageWorker',
   'CancelWorker',
+]);
+
+/**
+ * Heavy orchestration and low-frequency admin tools that stay deferred by default on
+ * Dual-Brain Frontdesk, discoverable via ToolSearch or surfaced automatically when active.
+ */
+export const FRONTDESK_ON_DEMAND_TOOLS: ReadonlySet<string> = new Set([
+  // Heavy orchestration
+  'ManagePlan',
+  'ManageGoal',
+  'RunRalphLoop',
+  'TeamTasks',
+  'RunWorkflow',
+  'ListBackgroundJobs',
+  'ReadBackgroundJob',
+  'StopBackgroundJob',
+  // Low-frequency admin / destructive tools (keeps casual frontdesk schema lean)
+  'CreateAgent',
+  'UpdateAgent',
+  'DeleteAgent',
+  'ManageGroupMembers',
+  'UpdateSkill',
+  'DeleteSkill',
+  'ProposeSkillUpdate',
+  'DeleteRoutine',
+  'InspectRoutineSchedule',
+  'canvas_list',
+  'canvas_delete',
+  'ListPlugins',
+  'ManagePlugin',
+  'HostSystemInfo',
+  'request_connector_auth',
+  'EndVoiceCall',
 ]);
 
 const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
@@ -144,14 +212,49 @@ const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
   'ReadSpilledOutput',
   'ToolSearch',
   'ListAttachments',
+  'doc_extract_text',
+  'search_transcripts',
+  'TranscribeAudio',
+  'CopyToBox',
+  'CopyFromBox',
+  'load_skill',
   'RecallMemory',
   'UpdateMemory',
+  'ManageMemory',
   'ListTrackedTasks',
   'CreateTrackedTasks',
   'UpdateTrackedTasks',
   'ListNotes',
   'ReadNote',
+  'WriteNote',
   'SearchNotes',
+  'DeleteNote',
+  // Bot-to-bot & group chat coordination
+  'message_agent',
+  'ListAgents',
+  'ListGroupBots',
+  'ReadGroupChat',
+  'PostToGroupChat',
+  'CreateGroupChat',
+  'ManageGroupMembers',
+  // Canvas & profile/team management
+  'canvas_create',
+  'canvas_update',
+  'canvas_read',
+  'canvas_list',
+  'canvas_delete',
+  'UpdateProfile',
+  'UpdateAvatar',
+  'CreateAgent',
+  'UpdateAgent',
+  'DeleteAgent',
+  'CallUser',
+  // Active orchestration & background shell job control
+  'ManagePlan',
+  'ManageGoal',
+  'ListBackgroundJobs',
+  'ReadBackgroundJob',
+  'StopBackgroundJob',
 ]);
 
 const DOMAIN_TOOL_PREDICATES: Record<Exclude<WorkerToolDomain, 'GENERAL'>, (name: string) => boolean> = {
@@ -165,9 +268,12 @@ const DOMAIN_TOOL_PREDICATES: Record<Exclude<WorkerToolDomain, 'GENERAL'>, (name
     /^(?:WebSearch|WebFetch|browser_|oasis_|box_browser_|doc_extract|search_transcripts)/i.test(n) ||
     /(?:search|fetch|browse|web|url|link)/i.test(n),
   ADMIN_MCP: (n) =>
-    /^(?:mcp_|connector_|vault_|ListRoutines|InspectRoutine|CreateRoutine|UpdateRoutine|DeleteRoutine|ListPlugins|ListAgents|ListGroupBots|ReadGroupChat|HostSystemInfo)/i.test(
+    /^(?:mcp_|connector_|vault_|ListRoutines|InspectRoutine|CreateRoutine|UpdateRoutine|DeleteRoutine|SetRoutineEnabled|ListPlugins|ManagePlugin|request_connector_auth|proactive_schedule_hint|ListAgents|ListGroupBots|ReadGroupChat|HostSystemInfo)/i.test(
       n,
-    ) || /(?:routine|webhook|plugin|mcp|connector|calendar|mail|notion|slack|linear)/i.test(n),
+    ) ||
+    /(?:routine|webhook|plugin|mcp|connector|calendar|mail|gmail|gcal|gdrive|gdocs|gsheets|outlook|notion|slack|linear|feishu|dingtalk|wecom|telegram|discord|github|jira|confluence|asana|airtable|sqlite)/i.test(
+      n,
+    ),
 };
 
 function isUsableDecisionProvider(provider: DecisionProvider | null | undefined): provider is DecisionProvider {
@@ -215,6 +321,9 @@ export async function classifyRunningTurnInterjection(params: {
   }
   if (isUnrelatedChatMessage(text)) {
     return { kind: 'UNRELATED_CHAT', source: 'heuristic' };
+  }
+  if (isIndependentNewTaskHeuristic(text)) {
+    return { kind: 'NEW_TASK', source: 'heuristic' };
   }
 
   if (!isUsableDecisionProvider(params.decisionProvider)) {
@@ -496,16 +605,23 @@ export async function classifyWorkerToolDomain(params: {
 export function filterToolsForWorkerDomain(tools: ToolSpec[], domain: WorkerToolDomain): ToolSpec[] {
   if (domain === 'GENERAL') return tools;
   const matcher = DOMAIN_TOOL_PREDICATES[domain];
-  const filtered = tools.filter((t) => WORKER_CORE_KEEP_TOOLS.has(t.name) || matcher(t.name));
+  const filtered = tools.filter(
+    (t) =>
+      WORKER_CORE_KEEP_TOOLS.has(t.name) ||
+      t.source === 'connector' ||
+      t.source === 'plugin' ||
+      matcher(t.name),
+  );
   // Safety guard: if narrowing removed every domain tool (e.g. custom MCP naming), return original list.
   const hasDomainTool = filtered.some((t) => !WORKER_CORE_KEEP_TOOLS.has(t.name));
   return hasDomainTool ? filtered : tools;
 }
 
 export interface RunningWorkerStatusSummary {
-  id: string;
-  title: string;
   elapsedMs: number;
+  // Older callers may supply diagnostics. The public formatter ignores them.
+  id?: string;
+  title?: string;
   lastActivity?: string;
 }
 
@@ -535,41 +651,21 @@ export function formatPersonaStatusReply(params: {
   }
 
   const lines: string[] = [];
-  if (snap) {
-    const step = Math.max(1, snap.stepIndex);
-    const turnSec = Math.max(1, Math.round(snap.turnElapsedMs / 1000));
-    if (snap.activeTool) {
-      const toolSec = Math.max(1, Math.round(snap.activeTool.elapsedMs / 1000));
-      const detail = snap.activeTool.detail ? `（\`${snap.activeTool.detail}\`）` : '';
-      const detailEn = snap.activeTool.detail ? ` (\`${snap.activeTool.detail}\`)` : '';
-      lines.push(
-        isZh
-          ? `主线第 ${step} 步：正在运行 \`${snap.activeTool.toolName}\`${detail}，已耗时 ${toolSec}s（本轮 ${turnSec}s）。`
-          : `Main step ${step}: running \`${snap.activeTool.toolName}\`${detailEn} (${toolSec}s on step, ${turnSec}s total).`,
-      );
-    } else {
-      lines.push(
-        isZh
-          ? `主线第 ${step} 步（已 ${turnSec}s）：正在等模型生成下一步。`
-          : `Main step ${step} (${turnSec}s elapsed): waiting for the next model response.`,
-      );
-    }
-  }
-
+  if (snap) lines.push(formatLiveStatusReply(snap, params.incomingText));
   if (workers.length > 0) {
-    for (const w of workers.slice(0, 3)) {
-      const sec = Math.max(1, Math.round(w.elapsedMs / 1000));
-      const title = w.title.replace(/\s+/g, ' ').trim().slice(0, 48);
-      const act = w.lastActivity ? ` · ${w.lastActivity}` : '';
-      lines.push(
-        isZh
-          ? `正在处理（${w.id.slice(-6)}）：${title}${act}（已 ${sec}s）`
-          : `Working (${w.id.slice(-6)}): ${title}${act} (${sec}s)`,
-      );
-    }
+    // Titles and last activities can include full prompts, commands or private IDs.
+    const longest = workers.reduce((ms, worker) => Math.max(ms, worker.elapsedMs), 0);
+    const sec = Math.max(1, Math.round(longest / 1000));
+    const count = workers.length;
+    lines.push(
+      isZh
+        ? `正在后台处理 ${count} 项任务，${count > 1 ? '最长' : ''}已用 ${sec} 秒。`
+        : count === 1
+          ? `One task is running in the background (${sec}s elapsed).`
+          : `${count} tasks are running in the background (longest running ${sec}s).`,
+    );
   }
-
-  const detail = lines.join(isZh ? '\n' : '\n');
+  const detail = lines.join('\n');
   if (isZh) {
     switch (archetype) {
       case 'companion':
@@ -638,4 +734,44 @@ export class WorkerResourceLock {
   getHolder(resourceKey: string): string | undefined {
     return this.holders.get(resourceKey);
   }
+}
+
+const NEW_TASK_ZH_RE =
+  /^(?:另外|顺便|顺带|同时|与此同时|对了|顺手|别忘了)[，,、\s]*(?:帮我|请|去|再|查|看|搜|统计|写|跑|检查|问|测|查一下|看一下|搜一下|找一下|拉一下|查查|看看|算一下)/;
+const NEW_TASK_EN_RE =
+  /^(?:also|by the way|btw|meanwhile|separately|in parallel)[,\s]+(?:can you |could you |please )?(?:check|look up|search|inspect|find|run|count|fetch|summarize|investigate|test|query|list)\b/i;
+const MODIFY_ACTIVE_TASK_RE =
+  /(?:改成|换成|修改成|改一下刚才|不对|不是这个|漏了|少了个|加上这个|别用|不要用|取消刚才|先停|停一下|\b(?:instead|change that|modify that|wrong one|not that|add this to it)\b)/i;
+
+/**
+ * Conservative 0ms heuristic for obvious independent new tasks sent while the main turn
+ * is busy, used when no `decisionGate` model is configured.
+ */
+export function isIndependentNewTaskHeuristic(incomingText: string): boolean {
+  const s = String(incomingText ?? '').trim();
+  if (s.length < 6 || s.length > 500) return false;
+  if (isStatusCheckMessage(s) || isCancelOrRedirectToolMessage(s) || isUnrelatedChatMessage(s)) {
+    return false;
+  }
+  if (MODIFY_ACTIVE_TASK_RE.test(s)) return false;
+  return NEW_TASK_ZH_RE.test(s) || NEW_TASK_EN_RE.test(s);
+}
+
+const PHANTOM_DISPATCH_ZH_RE =
+  /(?:我先去|我现在去|我去|这就去|马上去|马上帮你|我来帮你|正在帮你|已派出|已经派出|已转交|重新派一次|先去统计|先去查|先去排查|先去看看).{0,80}(?:再告诉你|稍后|完成后|结果发给你|回复你|查一下|统计|看看|处理|(?<!安)排查|汇报|告诉你|同步给你)/;
+const PHANTOM_DISPATCH_EN_RE =
+  /\b(?:i(?:'ll| will) (?:go |start )?(?:check|investigate|run|count|look into|dispatch|inspect)|dispatched|re-?dispatched|starting that now)\b.{0,80}\b(?:get back to you|let you know|shortly|once done|when it finishes|report back|in a moment)\b/i;
+
+/**
+ * Detect short replies that promise background/deferred execution without delivering a
+ * concrete result, so the kernel guardrail can prevent phantom dispatches when zero tools
+ * and zero background workers were actually started.
+ */
+export function detectPhantomDispatchText(text: string): boolean {
+  const s = String(text ?? '').trim();
+  if (!s || s.length > 260) return false;
+  if (s.includes('```') || /\n\s*[-*]\s+/.test(s) || /\|\s*[^|]+\s*\|/.test(s)) return false;
+  // Exclude questions asking the user for clarification/confirmation
+  if (/[？?]\s*$/.test(s)) return false;
+  return PHANTOM_DISPATCH_ZH_RE.test(s) || PHANTOM_DISPATCH_EN_RE.test(s);
 }

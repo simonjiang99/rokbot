@@ -10,7 +10,7 @@ import { sha256Hex, uuid } from '../util/ids.js';
 import { extractTarFileToDir } from '../util/tar.js';
 import { parseZipBuffer } from '../util/zip.js';
 import { normalizeTaskStatus } from '../storage/db.js';
-import type { AdminDeps } from './admin-routes.js';
+import type { AdminDeps } from './route-deps.js';
 import { mimeForFilename, validateFilename } from './attachments.js';
 import { clearExternalServiceConfigCache } from './external-services.js';
 
@@ -1990,9 +1990,12 @@ export function buildLegacyMigrationPreview(previewId: string, bundle: LegacyHos
   };
 }
 
-function parseAvatarStyle(v: unknown): 'orb' | 'chassis' | 'antenna' | 'visor' | 'pixel' | undefined {
-  if (v === 'orb' || v === 'chassis' || v === 'antenna' || v === 'visor' || v === 'pixel') return v;
-  if (v === 'official') return 'orb';
+function parseAvatarStyle(
+  v: unknown,
+): 'orb' | 'chassis' | 'antenna' | 'visor' | 'pixel' | 'official' | undefined {
+  if (v === 'orb' || v === 'chassis' || v === 'antenna' || v === 'visor' || v === 'pixel' || v === 'official') {
+    return v;
+  }
   return undefined;
 }
 

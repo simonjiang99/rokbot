@@ -1,0 +1,411 @@
+import { HOST_LOCAL_COMPUTER_ID } from '../../box/host-cua-driver.js';
+import { detectHostSecretScanCommand } from '../../box/os-sandbox.js';
+import { getPluginEngine } from '../../plugins/engine.js';
+import { resolveLocalToolPermission } from '../../storage/db.js';
+import { uuid } from '../../util/ids.js';
+import { hasSafetyConfirmationRequest } from '../computer-tools.js';
+import { READ_ONLY_CONCURRENT_TOOLS } from '../engine/tool-framework.js';
+import { ALWAYS_ALLOW_TTL_MS, BOX_MUTATING_TOOLS, BOX_READ_ONLY_TOOLS, BOX_POLICY_EXTRA_TOOLS } from './policy.js';
+import { type ApprovalCheck, buildActionSignature, type ToolRunnerAccess } from './types.js';
+
+export { getToolsForAgent } from './tool-lookup.js';
+
+export function isReadOnlyTool(runner: ToolRunnerAccess, agentId: string, toolName: string, args?: Record<string, unknown>, opts?: { userId?: string }): boolean {
+  if (toolName === 'box_apply_edits') return false;
+  if (READ_ONLY_CONCURRENT_TOOLS.has(toolName)) return true;
+  if (
+    toolName === 'box_gui_action' &&
+    !Array.isArray(args?.actions) &&
+    ['screen', 'windows', 'active_window', 'ui_tree'].includes(String(args?.action ?? ''))
+  ) {
+    return true;
+  }
+  if (runner.connectors) {
+    const targetUserId = opts?.userId ?? runner.db.getAgentRecord(agentId)?.ownerUserId;
+    const targetRole: 'admin' | 'member' =
+      targetUserId && runner.db.getUserById(targetUserId)?.role === 'admin' ? 'admin' : 'member';
+    const connList = targetUserId
+      ? runner.connectors.listEnabledConnectorTools({ userId: targetUserId, role: targetRole })
+      : runner.connectors.listEnabledConnectorTools();
+    for (const { tool, qualifiedName } of connList) {
+      if (toolName === tool.name || toolName === qualifiedName) {
+        return tool.readOnlyHint === true;
+      }
+    }
+  }
+  const pluginEngine = getPluginEngine(runner.db);
+  for (const { tool } of pluginEngine.listEnabledTools()) {
+    if (toolName === tool.name) {
+      return tool.readOnlyHint === true;
+    }
+  }
+  return false;
+}
+
+function hasGrant(runner: ToolRunnerAccess, agentId: string, sig: string, legacySig = sig) {
+  return runner.db.db.prepare(
+    `SELECT id FROM approvals
+     WHERE agent_id = ? AND action_signature IN (?, ?) AND status = 'always-allowed' AND always_allow_until_ms > ?
+     LIMIT 1`,
+  ).get(agentId, sig, legacySig, Date.now());
+}
+
+export function checkAutoReview(runner: ToolRunnerAccess, agentId: string, userId: string, toolName: string, args: Record<string, unknown>, requestId?: string, conversationAgentId?: string): ApprovalCheck {
+  const isBatch = toolName === 'box_read_files' || toolName === 'box_apply_edits';
+  const batch = checkAction(runner, agentId, userId, toolName, args, requestId, conversationAgentId, isBatch);
+  if (batch.blocked || !isBatch) return batch;
+  // Check current policy on every item before considering an exact batch grant.
+  const reading = toolName === 'box_read_files';
+  const items = reading ? args.paths : args.edits;
+  if (!Array.isArray(items) || items.length > 10) return batch; // rejected by the executor
+  let review = batch;
+  for (const item of items) {
+    const entry: Record<string, unknown> = reading ? { path: item } : item;
+    if (!entry || typeof entry !== 'object') continue;
+    const single = reading ? 'box_read_file' : 'content' in entry ? 'box_write_file' : 'box_edit_file';
+    const check = checkAction(runner, agentId, userId, single, entry, requestId, conversationAgentId, true);
+    if (check.blocked) return { ...check, actionSignature: batch.actionSignature };
+    if (check.required) review = { ...check, actionSignature: batch.actionSignature };
+  }
+  if (review.required && hasGrant(runner, agentId, batch.actionSignature)) {
+    runner.connectors?.recordAudit({
+      agentId, requestId, toolName, command: batch.actionSignature, decision: 'allow', reason: '24h always-allow grant',
+    });
+    return { ...batch, required: false };
+  }
+  return review;
+}
+
+function checkAction(runner: ToolRunnerAccess, agentId: string, userId: string, toolName: string, args: Record<string, unknown>, requestId?: string, conversationAgentId?: string, inBatch = false): ApprovalCheck {
+  const settings = runner.db.getHostSettings(userId);
+  const sig = buildActionSignature(toolName, args);
+
+  if (runner.getHooks().planMode?.isToolBlockedByPlanMode(conversationAgentId ?? agentId, toolName, args)) {
+    return {
+      required: false,
+      blocked: true,
+      approvalType: 'auto-review-approval',
+      actionSignature: sig,
+      reason:
+        'Plan mode is active (read-only). Submit your plan with ManagePlan({ action: "submit" }) or exit plan mode before making mutating changes.',
+    };
+  }
+
+  // Assigning/clearing a bot workspace folder via CreateAgent/UpdateAgent must
+  // be confirmed by a human every time, so a prompt-injected bot cannot silently
+  // re-bind workspaces (issue #455). Placed ABOVE the 24h always-allow short-circuit
+  // so an earlier "Always Allow" can never cover a later workspaceDir change, and
+  // an explicit per-tool deny still blocks the call.
+  if (
+    (toolName === 'CreateAgent' || toolName === 'UpdateAgent') &&
+    Object.prototype.hasOwnProperty.call(args, 'workspaceDir') &&
+    args.workspaceDir !== undefined
+  ) {
+    const wsPerms = runner.connectors?.getBotToolPermissions(agentId);
+    if (wsPerms?.tools[toolName] === 'deny') {
+      return {
+        required: false,
+        blocked: true,
+        approvalType: 'auto-review-approval',
+        actionSignature: sig,
+        reason: `Tool "${toolName}" is denied for agent "${agentId}"`,
+      };
+    }
+    return {
+      required: true,
+      approvalType: 'local-tool-permission',
+      actionSignature: sig,
+      reason: 'Changing a bot workspace folder (workspaceDir) requires human approval',
+    };
+  }
+
+  // Check 24h always-allow grant on this Bot (matches reusable signature or legacy exact signature)
+  if (!inBatch && hasGrant(runner, agentId, sig, `${toolName}:${JSON.stringify(args)}`)) {
+    runner.connectors?.recordAudit({
+      agentId,
+      requestId,
+      toolName,
+      command: JSON.stringify(args),
+      decision: 'allow',
+      reason: '24h always-allow grant',
+    });
+    return { required: false, approvalType: 'auto-review-approval', actionSignature: sig };
+  }
+
+  if (toolName === 'request_approval') {
+    const approvalType =
+      args.approvalType === 'local-tool-permission' ? 'local-tool-permission' : 'auto-review-approval';
+    return {
+      required: true,
+      approvalType,
+      actionSignature: sig,
+      reason: typeof args.reason === 'string' ? args.reason : undefined,
+    };
+  }
+
+  if (runner.isCuaToolName(toolName)) {
+    if (hasSafetyConfirmationRequest(args)) {
+      return {
+        required: true,
+        approvalType: 'local-tool-permission',
+        actionSignature: sig,
+        reason: 'Action requires explicit user confirmation (safetyDecision: require_confirmation)',
+      };
+    }
+    if (runner.connectors) {
+      const rawComputerId = typeof args.computerId === 'string' ? args.computerId.trim() : '';
+      const isImplicitDefault = !rawComputerId || rawComputerId === 'local' || rawComputerId === 'local-virtual';
+      let resolvedComputerId = isImplicitDefault ? undefined : rawComputerId;
+      if (!resolvedComputerId && runner.cuaRelay) {
+        const callerRole: 'admin' | 'member' = runner.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
+        const onlineCua = runner.cuaRelay.listComputers(userId, callerRole).filter((c) => c.online && c.cuaEnabled);
+        if (onlineCua.length <= 1) {
+          resolvedComputerId = runner.cuaRelay.resolveTargetComputer(undefined, userId, callerRole)?.id;
+        }
+        if (!resolvedComputerId && onlineCua.length === 0 && callerRole === 'admin' && runner.cuaRelay.isHostCuaAvailable()) {
+          resolvedComputerId = HOST_LOCAL_COMPUTER_ID;
+        }
+      }
+      const res = runner.connectors.resolveToolPermission({
+        agentId,
+        userId,
+        toolName,
+        connectorId: 'computer',
+        computerId: resolvedComputerId,
+        args,
+        requestId,
+      });
+      if (res.decision === 'deny') {
+        return {
+          required: false,
+          blocked: true,
+          approvalType: 'local-tool-permission',
+          actionSignature: sig,
+          reason: res.reason,
+        };
+      }
+      if (res.decision === 'ask') {
+        return {
+          required: true,
+          approvalType: 'local-tool-permission',
+          actionSignature: sig,
+          reason: res.reason,
+        };
+      }
+      return { required: false, approvalType: 'local-tool-permission', actionSignature: sig };
+    }
+    return { required: true, approvalType: 'local-tool-permission', actionSignature: sig, reason: 'CUA requires approval' };
+  }
+
+  if (runner.connectors) {
+    const callerRole: 'admin' | 'member' = runner.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
+    const owner = runner.connectors.findToolOwner(toolName, { userId, role: callerRole });
+    if (owner) {
+      const res = runner.connectors.resolveToolPermission({
+        agentId,
+        userId,
+        toolName: owner.tool.name,
+        connectorId: owner.connector.id,
+        args,
+        requestId,
+      });
+      if (res.decision === 'deny') {
+        return {
+          required: false,
+          blocked: true,
+          approvalType: 'connector-grant',
+          actionSignature: sig,
+          reason: res.reason,
+        };
+      }
+      if (res.decision === 'ask') {
+        return {
+          required: true,
+          approvalType: 'connector-grant',
+          actionSignature: sig,
+          reason: res.reason,
+        };
+      }
+      return { required: false, approvalType: 'connector-grant', actionSignature: sig };
+    }
+  }
+
+  const isBoxGui = toolName === 'box_gui_action';
+  const guiAction = isBoxGui ? String(args.action ?? '') : '';
+  const isReadOnlyBoxGui = isBoxGui && (guiAction === 'screen' || guiAction === 'windows');
+
+  if (
+    BOX_MUTATING_TOOLS.has(toolName) ||
+    BOX_READ_ONLY_TOOLS.has(toolName) ||
+    BOX_POLICY_EXTRA_TOOLS.has(toolName) ||
+    isBoxGui
+  ) {
+    const isReadOnly =
+      BOX_READ_ONLY_TOOLS.has(toolName) || BOX_POLICY_EXTRA_TOOLS.has(toolName) || isReadOnlyBoxGui;
+    const boxComputerId =
+      runner.boxManager.getMode() === 'host'
+        ? HOST_LOCAL_COMPUTER_ID
+        : runner.boxManager.getDefaultEndpoint()
+          ? 'boxd-primary'
+          : 'local-virtual';
+    if (runner.connectors) {
+      const res = runner.connectors.resolveToolPermission({
+        agentId,
+        userId,
+        toolName,
+        connectorId: 'box',
+        computerId: boxComputerId,
+        args,
+        requestId,
+      });
+      if (res.decision === 'deny') {
+        return {
+          required: false,
+          blocked: true,
+          approvalType: 'local-tool-permission',
+          actionSignature: sig,
+          reason: res.reason,
+        };
+      }
+      if (res.decision === 'allow') {
+        return { required: false, approvalType: 'local-tool-permission', actionSignature: sig };
+      }
+      const botPerms = runner.connectors.getBotToolPermissions(agentId);
+      const explicitAsk = (botPerms.tools[toolName] ?? botPerms.tools[`box__${toolName}`] ??
+        botPerms.tools[`conn_box__${toolName}`]) === 'ask' || res.ruleId !== null;
+      if (!isReadOnly || explicitAsk) {
+        return {
+          required: true,
+          approvalType: 'local-tool-permission',
+          actionSignature: sig,
+          reason: res.reason || 'Local tool execution requires approval',
+        };
+      }
+      return { required: false, approvalType: 'local-tool-permission', actionSignature: sig };
+    }
+
+    const perm = resolveLocalToolPermission(settings, boxComputerId);
+    if (perm === 'never') {
+      return {
+        required: false,
+        blocked: true,
+        approvalType: 'local-tool-permission',
+        actionSignature: sig,
+        reason: 'localToolPermission is set to never',
+      };
+    }
+    const auto = settings.autoReviewInstructions;
+    const cmdStr =
+      toolName === 'box_exec' || toolName === 'await_shell'
+        ? String(args.command ?? '')
+        : `${toolName} ${JSON.stringify(args)}`;
+    if (toolName === 'box_exec' || toolName === 'await_shell') {
+      const secretCheck = detectHostSecretScanCommand(cmdStr);
+      if (secretCheck.blocked) {
+        return {
+          required: false,
+          blocked: true,
+          approvalType: 'local-tool-permission',
+          actionSignature: sig,
+          reason: secretCheck.reason ?? 'Blocked credential-scanning command',
+        };
+      }
+    }
+    if (auto?.isEnabled) {
+      const blockList = Array.isArray(auto.blockInstructions) ? auto.blockInstructions : [];
+      const allowList = Array.isArray(auto.allowInstructions) ? auto.allowInstructions : [];
+      if (blockList.some((b) => cmdStr.toLowerCase().includes(b.toLowerCase()))) {
+        return {
+          required: false,
+          blocked: true,
+          approvalType: 'auto-review-approval',
+          actionSignature: sig,
+          reason: 'Blocked by autoReviewInstructions',
+        };
+      }
+      if (allowList.some((a) => cmdStr.toLowerCase().includes(a.toLowerCase()))) {
+        return { required: false, approvalType: 'auto-review-approval', actionSignature: sig };
+      }
+    }
+    if (!isReadOnly && perm === 'ask') {
+      return {
+        required: true,
+        approvalType: 'local-tool-permission',
+        actionSignature: sig,
+        reason: 'Local tool execution requires approval',
+      };
+    }
+    return { required: false, approvalType: 'local-tool-permission', actionSignature: sig };
+  }
+
+  const pluginMatch = getPluginEngine(runner.db).findEnabledTool(toolName);
+  if (pluginMatch) {
+    const botPerms = runner.connectors?.getBotToolPermissions(agentId);
+    if (botPerms?.tools[toolName] === 'deny') {
+      return {
+        required: false,
+        blocked: true,
+        approvalType: 'auto-review-approval',
+        actionSignature: sig,
+        reason: `Tool "${toolName}" is denied for agent "${agentId}"`,
+      };
+    }
+    const auto = settings.autoReviewInstructions;
+    const cmdStr = `${toolName} ${JSON.stringify(args)}`;
+    const blockList = Array.isArray(auto?.blockInstructions) ? auto.blockInstructions : [];
+    if (auto?.isEnabled && blockList.some((b) => cmdStr.toLowerCase().includes(b.toLowerCase()))) {
+      return {
+        required: false,
+        blocked: true,
+        approvalType: 'auto-review-approval',
+        actionSignature: sig,
+        reason: 'Blocked by autoReviewInstructions',
+      };
+    }
+    return { required: false, approvalType: 'auto-review-approval', actionSignature: sig };
+  }
+
+  const botPerms = runner.connectors?.getBotToolPermissions(agentId);
+  if (botPerms?.tools[toolName] === 'deny') {
+    return {
+      required: false,
+      blocked: true,
+      approvalType: 'auto-review-approval',
+      actionSignature: sig,
+      reason: `Tool "${toolName}" is denied for agent "${agentId}"`,
+    };
+  }
+  if (botPerms?.tools[toolName] === 'ask') {
+    return {
+      required: true,
+      approvalType: 'auto-review-approval',
+      actionSignature: sig,
+      reason: `Tool "${toolName}" requires approval for agent "${agentId}"`,
+    };
+  }
+
+  return { required: false, approvalType: 'auto-review-approval', actionSignature: sig };
+}
+
+export function recordAlwaysAllow(runner: ToolRunnerAccess, agentId: string, entryId: string, approvalType: string, actionSignature: string): void {
+  const now = Date.now();
+  runner.db.db
+    .prepare(
+      `UPDATE approvals
+       SET status = 'always-allowed', decision = 'always', resolved_at_ms = ?, always_allow_until_ms = ?
+       WHERE agent_id = ? AND entry_id = ?`,
+    )
+    .run(now, now + ALWAYS_ALLOW_TTL_MS, agentId, entryId);
+  // Also insert a lookup row if none existed
+  const row = runner.db.db
+    .prepare('SELECT id FROM approvals WHERE agent_id = ? AND entry_id = ?')
+    .get(agentId, entryId);
+  if (!row) {
+    runner.db.db
+      .prepare(
+        `INSERT INTO approvals (id, agent_id, entry_id, approval_type, action_signature, status, decision, resolved_at_ms, always_allow_until_ms, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, 'always-allowed', 'always', ?, ?, ?)`,
+      )
+      .run(uuid(), agentId, entryId, approvalType, actionSignature, now, now + ALWAYS_ALLOW_TTL_MS, now);
+  }
+}

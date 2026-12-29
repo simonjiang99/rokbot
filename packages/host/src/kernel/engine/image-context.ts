@@ -7,6 +7,7 @@
 
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { MAX_PNG_REFILTER_BYTES, refilterSmallPng } from '../../util/png.js';
 import type { ChatMessage } from '../providers/types.js';
 import { getToolHints } from './tool-hints.js';
 
@@ -14,6 +15,97 @@ export const OMITTED_IMAGE_NOTE =
   '[Earlier image omitted from context to reduce request size; ask or re-read the file if needed.]';
 
 export const TOOL_SCREENSHOT_OBSERVATION_PREFIX = '[Visual observation from tool screenshot]';
+
+export const MAX_CONTEXT_IMAGES = 8;
+const CONTEXT_IMAGE_BATCH = 4;
+
+type ImagePart = { mimeType: string; base64: string };
+export interface ContextImageReference {
+  path: string;
+  mimeType: string;
+  sizeBytes: number;
+  mtimeMs?: number;
+  ctimeMs?: number;
+}
+
+// Keep loaders and attachment metadata off provider payloads and out of saved
+// sent-state snapshots. The raw history owns them only until planning finishes.
+const deferredImages = new WeakMap<ChatMessage, {
+  refs: readonly ContextImageReference[];
+  read: (ref: ContextImageReference) => ImagePart | null;
+}>();
+
+export function deferContextImages(
+  content: string,
+  refs: readonly ContextImageReference[],
+  read: (ref: ContextImageReference) => ImagePart | null,
+): ChatMessage {
+  const source: ChatMessage = { role: 'user', content };
+  deferredImages.set(source, { refs, read });
+  return source;
+}
+
+/** A source key can be computed without rereading an unchanged attachment. */
+export function imageSourceIdentity(message: ChatMessage): string | undefined {
+  const pending = deferredImages.get(message);
+  if (!pending) return undefined;
+  return createHash('sha256').update(JSON.stringify([message.role, message.content, pending.refs])).digest('hex');
+}
+
+function withImageOmissions(content: string, images: ImagePart[], omitted: number): ChatMessage {
+  if (omitted) {
+    const notes = new Array<string>(omitted).fill(OMITTED_IMAGE_NOTE).join('\n');
+    content = content ? `${content}\n${notes}` : notes;
+  }
+  return images.length ? { role: 'user', content, images } : { role: 'user', content };
+}
+
+/**
+ * Apply the shared upload/screenshot budget to the reused wire prefix and new
+ * suffix. Simulate each incoming group so a cold rebuild picks the same batches
+ * as incremental planning, even when a single user message contains eight images.
+ * Read pixels only after selection and never rehydrate a previous omission.
+ */
+export function planContextImages(
+  messages: ChatMessage[],
+  options: { maxImages?: number; onEvict?: () => void } = {},
+): ChatMessage[] {
+  const cap = Math.min(MAX_CONTEXT_IMAGES, Math.max(1, Math.floor(options.maxImages ?? MAX_CONTEXT_IMAGES)));
+  const batchSize = Math.min(CONTEXT_IMAGE_BATCH, Math.ceil(cap / 2));
+  let kept = 0;
+  let toOmit = 0;
+  let needsRead = false;
+  for (const message of messages) {
+    if (message.role !== 'user') continue;
+    const pending = deferredImages.get(message);
+    const incoming = pending?.refs.length ?? message.images?.length ?? 0;
+    if (!incoming) continue;
+    if (pending) needsRead = true;
+    kept += incoming;
+    if (kept > cap) {
+      const batch = Math.ceil((kept - cap) / batchSize) * batchSize;
+      // Prefer every image in the newest group up to the absolute cap.
+      const drop = Math.min(batch, kept - Math.min(incoming, cap));
+      kept -= drop;
+      toOmit += drop;
+    }
+  }
+  if (!toOmit && !needsRead) return messages;
+  if (toOmit) options.onEvict?.();
+
+  return messages.map((message) => {
+    if (message.role !== 'user') return message;
+    const pending = deferredImages.get(message);
+    const count = pending?.refs.length ?? message.images?.length ?? 0;
+    if (!count || (!pending && !toOmit)) return message;
+    const skip = Math.min(count, toOmit);
+    toOmit -= skip;
+    const images = pending
+      ? pending.refs.slice(skip).map(pending.read).filter((img): img is ImagePart => img !== null)
+      : message.images!.slice(skip);
+    return withImageOmissions(message.content, images, count - images.length);
+  });
+}
 
 const DEFAULT_KEEP_MIN = 2;
 const DEFAULT_PRUNE_BATCH = 2;
@@ -294,12 +386,7 @@ export function pruneHistoricalImages(
     const removeSet = byMsg.get(idx);
     if (!removeSet || m.role !== 'user' || !m.images) return m;
     const keptImages = m.images.filter((_, imgIdx) => !removeSet.has(imgIdx));
-    const noteLines = new Array<string>(removeSet.size).fill(OMITTED_IMAGE_NOTE).join('\n');
-    const nextContent = m.content ? `${m.content}\n${noteLines}` : noteLines;
-    if (keptImages.length === 0) {
-      return { role: 'user', content: nextContent };
-    }
-    return { role: 'user', content: nextContent, images: keptImages };
+    return withImageOmissions(m.content, keptImages, removeSet.size);
   });
 }
 
@@ -315,6 +402,9 @@ const DEFAULT_CUA_JPEG_QUALITY = 90;
 const DEFAULT_CUA_MIN_COMPRESS_BYTES = 512 * 1024;
 const DEFAULT_CUA_MAX_IMAGE_BYTES = 512 * 1024;
 const MAX_CACHE_ENTRIES = 256;
+// A current-turn result may be several MiB, even after compression. Bound
+// resident base64 payloads separately from the count of metadata/negative hits.
+const MAX_CACHE_BASE64_BYTES = 32 * 1024 * 1024;
 
 export interface CompressedImageResult {
   bytes: Buffer | Uint8Array;
@@ -380,6 +470,7 @@ interface OptionalCanvasModule {
 
 const requireOptional = createRequire(import.meta.url);
 const imageCache = new Map<string, CachedImageEntry | null>();
+let cachedBase64Bytes = 0;
 let cachedCanvasModule: OptionalCanvasModule | null | undefined;
 
 function envValue(suffix: string): string | undefined {
@@ -424,18 +515,25 @@ function cacheGet(key: string): CachedImageEntry | null | undefined {
 }
 
 function cacheSet(key: string, value: CachedImageEntry | null): void {
-  if (imageCache.has(key)) {
-    imageCache.delete(key);
-  } else if (imageCache.size >= MAX_CACHE_ENTRIES) {
+  const bytes = value?.base64.length ?? 0;
+  if (bytes > MAX_CACHE_BASE64_BYTES) return;
+  // A concurrent encode of the same source may have populated this key.
+  cachedBase64Bytes -= imageCache.get(key)?.base64.length ?? 0;
+  imageCache.delete(key);
+  while (imageCache.size >= MAX_CACHE_ENTRIES || cachedBase64Bytes + bytes > MAX_CACHE_BASE64_BYTES) {
     const oldest = imageCache.keys().next().value;
-    if (oldest !== undefined) imageCache.delete(oldest);
+    if (oldest === undefined) break;
+    cachedBase64Bytes -= imageCache.get(oldest)?.base64.length ?? 0;
+    imageCache.delete(oldest);
   }
   imageCache.set(key, value);
+  cachedBase64Bytes += bytes;
 }
 
 /** Clear the SHA-256 LRU image compression cache (useful in tests and memory pressure handling). */
 export function resetImageCache(): void {
   imageCache.clear();
+  cachedBase64Bytes = 0;
 }
 
 async function encodeJpegWithOptionalCanvas(
@@ -540,23 +638,33 @@ async function compressCached(
   bytes: Buffer,
   mimeType: string,
   tier: TierCompressOptions,
+  isToolScreenshot: boolean,
 ): Promise<CachedImageEntry | null> {
   const dims = readImageDimensions(bytes);
   const needsResize = dims !== null && Math.max(dims.width, dims.height) > tier.maxDimension;
-  if (bytes.length <= tier.minCompressBytes && !needsResize) return null;
+  // Never resize or transcode an in-budget upload. PNG row filtering can
+  // still shrink its wire payload on every future turn. Keep tool screenshot
+  // bytes intact for exact comparison with subsequent screenUnchanged frames.
+  const filterOnly = bytes.length <= tier.minCompressBytes && !needsResize;
+  if (filterOnly && (isToolScreenshot || mimeType !== 'image/png' || !dims ||
+      bytes.length < 2048 || bytes.length > MAX_PNG_REFILTER_BYTES ||
+      tier.compressImage !== encodeJpegWithOptionalCanvas)) return null;
   const digest = createHash('sha256').update(bytes).digest('hex');
-  const key = `${digest}:${mimeType}:${tier.maxDimension}:${tier.jpegQuality}:${tier.maxImageBytes}:${tier.preferLosslessPng ? 'png' : 'auto'}`;
+  const key = filterOnly ? `${digest}:png-filter`
+    : `${digest}:${mimeType}:${tier.maxDimension}:${tier.jpegQuality}:${tier.maxImageBytes}:${tier.preferLosslessPng ? 'png' : 'auto'}`;
   const cached = cacheGet(key);
   if (cached !== undefined) return cached;
 
   try {
-    const result = await tier.compressImage(bytes, {
-      mimeType,
-      maxDimension: tier.maxDimension,
-      jpegQuality: tier.jpegQuality,
-      maxImageBytes: tier.maxImageBytes,
-      ...(tier.preferLosslessPng !== undefined ? { preferLosslessPng: tier.preferLosslessPng } : {}),
-    });
+    const result: CompressedImageResult | null = filterOnly
+      ? { bytes: refilterSmallPng(bytes) ?? bytes, mimeType }
+      : await tier.compressImage(bytes, {
+          mimeType,
+          maxDimension: tier.maxDimension,
+          jpegQuality: tier.jpegQuality,
+          maxImageBytes: tier.maxImageBytes,
+          ...(tier.preferLosslessPng !== undefined ? { preferLosslessPng: tier.preferLosslessPng } : {}),
+        });
     const outBytes = result?.bytes
       ? Buffer.isBuffer(result.bytes)
         ? result.bytes
@@ -748,7 +856,7 @@ export async function optimizeMessageImages(
       const mimeType = (img.mimeType || 'image/png').toLowerCase() === 'image/jpg'
         ? 'image/jpeg'
         : (img.mimeType || 'image/png').toLowerCase();
-      const compressed = await compressCached(rawBytes, mimeType, activeTier);
+      const compressed = await compressCached(rawBytes, mimeType, activeTier, isToolScreenshot);
       if (compressed) {
         nextImages[j] = { mimeType: compressed.mimeType, base64: compressed.base64 };
         imagesChanged = true;

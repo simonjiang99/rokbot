@@ -6,8 +6,16 @@ import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
 import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
-import { detectHostGuiCapabilities, HostLocalBoxClient, type BoxClientLike } from './host-local-box.js';
-import type { HostSandboxMode } from './os-sandbox.js';
+import {
+  assertNotProtectedHostPath,
+  detectHostGuiCapabilities,
+  HostLocalBoxClient,
+  isSubPathOrSame,
+  resolveLongestExistingRealPath,
+  type BoxClientLike,
+  type HostIsolatedParentGuard,
+} from './host-local-box.js';
+import { BoxdError, type BoxdExecRequest, type BoxdExecResult, type BoxdFork } from './boxd-types.js';
 import { createCooperativeToolSignal } from '../kernel/engine/tool-timeout-policy.js';
 import {
   BOX_QUOTA_PRESETS,
@@ -34,7 +42,8 @@ import {
   type UserBoxConfig,
 } from './registry.js';
 
-export type { BoxMode, BoxClientLike };
+export type { BoxMode, BoxClientLike, BoxdExecRequest, BoxdExecResult, BoxdFork };
+export { BoxdError };
 export type {
   PublicRegisteredBoxRecord,
   RegisteredBoxKind,
@@ -76,6 +85,18 @@ export function resolveStoredOrEnvBoxUrl(
   return stored ?? opt ?? env ?? '';
 }
 
+export type HostWorkspaceIsolationMode = 'shared' | 'isolated';
+
+export interface ResolvedHostWorkspace {
+  isolationMode: HostWorkspaceIsolationMode;
+  scoped: boolean;
+  workspaceRoot: string;
+  allowedRoots: string[];
+  agentHomeDir: string;
+  explicitOverride: string | null;
+  sharedRoot: string;
+}
+
 export interface BoxRuntimeConfig {
   mode: BoxMode;
   remoteExecUrl: string;
@@ -84,6 +105,7 @@ export interface BoxRuntimeConfig {
   remoteDesktopVncUrl: string;
   remoteToken: string;
   hostWorkspaceDir: string;
+  hostWorkspaceIsolation: HostWorkspaceIsolationMode;
   hostAllowedRoots: string[];
   hostFullFs: boolean;
   hostGuiEnabled: boolean;
@@ -122,44 +144,6 @@ export interface BoxdEndpoint {
   desktopVncBaseUrl?: string;
   token: string;
   edgeCookie?: string;
-}
-
-export interface BoxdExecRequest {
-  cmd: string | string[];
-  cwd?: string;
-  env?: Record<string, string>;
-  stdin?: string;
-  timeoutMs?: number;
-  maxOutputBytes?: number;
-  id?: string;
-  interactive?: boolean;
-  /** Optional OS-level confinement mode for host-local execution. */
-  sandbox?: HostSandboxMode;
-}
-
-export interface BoxdExecResult {
-  id: string;
-  stdout: string;
-  stderr: string;
-  stdoutBase64: boolean;
-  stderrBase64: boolean;
-  exitCode: number;
-  signal: string | null;
-  timedOut: boolean;
-  cancelled: boolean;
-  truncated: boolean;
-  durationMs: number;
-}
-
-export interface BoxdFork {
-  id: number;
-  name?: string;
-  port: number;
-  display: string | null;
-  vncToken: string | null;
-  cwd: string;
-  gui: boolean;
-  createdAtMs: number;
 }
 
 export interface ForeverBoxStatus {
@@ -206,17 +190,6 @@ export interface VncTargetResult {
   reason?: string;
   vncUsername?: string;
   vncPassword?: string;
-}
-
-export class BoxdError extends Error {
-  constructor(
-    public readonly status: number,
-    public readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'BoxdError';
-  }
 }
 
 export class BoxdClient implements BoxClientLike {
@@ -510,6 +483,8 @@ export class BoxdClient implements BoxClientLike {
   }
 }
 
+const MAX_HOST_CLIENTS = 16;
+const HOST_CLIENT_IDLE_MS = 10 * 60_000;
 const VNC_TICKET_TTL_MS = 30 * 60 * 1000; // Fixed 30m absolute expiry (no infinite sliding extension)
 
 interface VncTicketEntry {
@@ -561,6 +536,7 @@ export class BoxManager {
   private readonly screenSeats = new Map<string, ScreenSeatMode>();
   private readonly bootstrappedForks = new Set<number>();
   private readonly hostClients = new Map<string, HostLocalBoxClient>();
+  private readonly hostClientLastUse = new WeakMap<HostLocalBoxClient, number>();
   private readonly ensuringBoxes = new Map<string, Promise<ForeverBoxStatus>>();
   private readonly verifiedForks = new Map<string, { execUrl: string; verifiedAtMs: number }>();
 
@@ -617,6 +593,7 @@ export class BoxManager {
       defaultDesktopVncUrl?: string;
       defaultBoxToken?: string;
       hostWorkspaceDir?: string;
+      hostWorkspaceIsolation?: HostWorkspaceIsolationMode;
       hostAllowedRoots?: string[];
       hostFullFs?: boolean;
       hostGuiEnabled?: boolean;
@@ -642,6 +619,26 @@ export class BoxManager {
     return null;
   }
 
+  private static normalizeWorkspaceIsolation(raw: unknown): HostWorkspaceIsolationMode | null {
+    if (typeof raw !== 'string') return null;
+    const v = raw.trim().toLowerCase();
+    if (v === 'isolated' || v === 'per-agent' || v === 'per_agent' || v === '1' || v === 'true' || v === 'on') {
+      return 'isolated';
+    }
+    if (v === 'shared' || v === '0' || v === 'false' || v === 'off') {
+      return 'shared';
+    }
+    return null;
+  }
+
+  private static assertSafeAgentSegment(agentId: string): string {
+    const trimmed = String(agentId ?? '').trim();
+    if (!trimmed || trimmed === '.' || trimmed === '..' || trimmed.includes('..') || /[/\\\0]/.test(trimmed)) {
+      throw new HttpError(400, 'Invalid agent ID');
+    }
+    return trimmed;
+  }
+
   getConfig(): BoxRuntimeConfig {
     const stored = this.db.getJsonScope<Partial<BoxRuntimeConfig> | null>('box_config', null) ?? {};
     const envMode = BoxManager.normalizeMode(process.env.ROKBOT_BOX_MODE);
@@ -659,6 +656,10 @@ export class BoxManager {
         : this.opts.hostAllowedRoots ?? envRoots;
 
     const envFullFs = process.env.ROKBOT_HOST_BOX_FULL_FS === '1' || process.env.ROKBOT_HOST_BOX_FULL_FS === 'true';
+    const envIsolation = BoxManager.normalizeWorkspaceIsolation(process.env.ROKBOT_HOST_PER_AGENT_WORKSPACE);
+    const storedIsolation = BoxManager.normalizeWorkspaceIsolation(stored.hostWorkspaceIsolation);
+    const optIsolation = BoxManager.normalizeWorkspaceIsolation(this.opts.hostWorkspaceIsolation);
+    const hostWorkspaceIsolation: HostWorkspaceIsolationMode = storedIsolation ?? optIsolation ?? envIsolation ?? 'shared';
     const envGuiRaw = (process.env.ROKBOT_HOST_BOX_GUI ?? '').trim().toLowerCase();
     const envGuiEnabled = envGuiRaw ? envGuiRaw !== '0' && envGuiRaw !== 'false' && envGuiRaw !== 'off' : true;
 
@@ -692,6 +693,7 @@ export class BoxManager {
       hostWorkspaceDir: (typeof stored.hostWorkspaceDir === 'string' && stored.hostWorkspaceDir.trim())
         ? stored.hostWorkspaceDir.trim()
         : (this.opts.hostWorkspaceDir || process.env.ROKBOT_HOST_BOX_WORKSPACE || path.join(this.db.dataDir, 'host-workspace')),
+      hostWorkspaceIsolation,
       hostAllowedRoots,
       hostFullFs: typeof stored.hostFullFs === 'boolean'
         ? stored.hostFullFs
@@ -746,6 +748,15 @@ export class BoxManager {
         ? patch.hostVncPassword
         : current.hostVncPassword;
 
+    let nextWorkspaceIsolation = current.hostWorkspaceIsolation;
+    if (patch.hostWorkspaceIsolation !== undefined) {
+      const normalizedIsolation = BoxManager.normalizeWorkspaceIsolation(patch.hostWorkspaceIsolation);
+      if (!normalizedIsolation) {
+        throw new HttpError(400, 'Invalid hostWorkspaceIsolation (expected shared or isolated)');
+      }
+      nextWorkspaceIsolation = normalizedIsolation;
+    }
+
     const next: BoxRuntimeConfig = {
       mode: nextMode,
       remoteExecUrl: typeof patch.remoteExecUrl === 'string' ? patch.remoteExecUrl.trim() : current.remoteExecUrl,
@@ -758,6 +769,7 @@ export class BoxManager {
         typeof patch.hostWorkspaceDir === 'string' && patch.hostWorkspaceDir.trim()
           ? patch.hostWorkspaceDir.trim()
           : current.hostWorkspaceDir,
+      hostWorkspaceIsolation: nextWorkspaceIsolation,
       hostAllowedRoots: Array.isArray(patch.hostAllowedRoots)
         ? patch.hostAllowedRoots.map((s) => String(s).trim()).filter(Boolean)
         : current.hostAllowedRoots,
@@ -770,7 +782,7 @@ export class BoxManager {
     };
 
     this.db.setJsonScope('box_config', next);
-    this.hostClients.clear();
+    this.releaseAllHostClients();
     this.verifiedForks.clear();
     try {
       this.db.db.prepare('DELETE FROM boxes').run();
@@ -1248,21 +1260,105 @@ export class BoxManager {
     return this.readRegistryState().botBindings[botId] ?? null;
   }
 
-  setBotBinding(botId: string, executionBoxId: unknown): { botId: string; executionBoxId: string | null } {
-    const safeBotId = validateBotId(botId);
+  listBotWorkspaceDirs(): Record<string, string> {
+    return { ...this.readRegistryState().botWorkspaceDirs };
+  }
+
+  getBotWorkspaceDir(botId: string): string | null {
+    return this.readRegistryState().botWorkspaceDirs[botId] ?? null;
+  }
+
+  private collectKnownOtherBotIds(excludeBotId: string, state: BoxRegistryState): Set<string> {
+    const ids = new Set<string>();
+    try {
+      const rows = this.db.db.prepare('SELECT id FROM agents').all() as Array<{ id: string }>;
+      for (const r of rows) {
+        if (r.id && r.id !== excludeBotId) ids.add(r.id);
+      }
+    } catch {
+      // ignore if agents table is unavailable
+    }
+    for (const k of Object.keys(state.botBindings)) {
+      if (k && k !== excludeBotId) ids.add(k);
+    }
+    for (const k of Object.keys(state.botWorkspaceDirs)) {
+      if (k && k !== excludeBotId) ids.add(k);
+    }
+    for (const k of this.hostClients.keys()) {
+      if (k && k !== excludeBotId) ids.add(k);
+    }
+    return ids;
+  }
+
+  private validateBotWorkspaceDir(safeBotId: string, rawWorkspaceDir: unknown, state: BoxRegistryState): string | null {
+    if (rawWorkspaceDir === null) return null;
+    if (typeof rawWorkspaceDir !== 'string') {
+      throw new HttpError(400, 'workspaceDir must be a string or null');
+    }
+    if (rawWorkspaceDir.includes('\0')) {
+      throw new HttpError(400, 'workspaceDir must not contain null bytes');
+    }
+    const trimmed = rawWorkspaceDir.trim();
+    if (!trimmed) return null;
+    if (!path.isAbsolute(trimmed)) {
+      throw new HttpError(400, 'workspaceDir must be an absolute path');
+    }
+    const segments = trimmed.replace(/\\/g, '/').split('/');
+    if (segments.includes('..')) {
+      throw new HttpError(400, 'workspaceDir must not contain ".." path traversal segments');
+    }
+
+    const absTarget = path.resolve(trimmed);
+    const realTarget = resolveLongestExistingRealPath(absTarget);
+    try {
+      assertNotProtectedHostPath(absTarget);
+      assertNotProtectedHostPath(realTarget);
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : 'workspaceDir points to a protected host path');
+    }
+
+    const cfg = this.getConfig();
+    const realSharedRoot = resolveLongestExistingRealPath(path.resolve(cfg.hostWorkspaceDir));
+    const realAllowedRoots = cfg.hostAllowedRoots.map((r) => resolveLongestExistingRealPath(path.resolve(r)));
+    const permittedBaseRoots = [realSharedRoot, ...realAllowedRoots];
+    if (!permittedBaseRoots.some((root) => isSubPathOrSame(realTarget, root))) {
+      throw new HttpError(400, 'workspaceDir must be inside hostWorkspaceDir or hostAllowedRoots');
+    }
+    if (realTarget === realSharedRoot) {
+      throw new HttpError(400, 'workspaceDir cannot be the shared hostWorkspaceDir root itself (clear workspaceDir instead)');
+    }
+
+    const realAgentsDir = resolveLongestExistingRealPath(this.db.agentsDir);
+    if (isSubPathOrSame(realTarget, realAgentsDir)) {
+      throw new HttpError(400, 'workspaceDir cannot be inside host agents directory');
+    }
+
+    for (const otherId of this.collectKnownOtherBotIds(safeBotId, state)) {
+      const otherDefaultDir = resolveLongestExistingRealPath(path.join(realSharedRoot, otherId));
+      if (isSubPathOrSame(realTarget, otherDefaultDir) || isSubPathOrSame(otherDefaultDir, realTarget)) {
+        throw new HttpError(
+          400,
+          `workspaceDir cannot point to another bot's isolated workspace directory (${otherId})`,
+        );
+      }
+    }
+
+    return absTarget;
+  }
+
+  private applyExecutionBoxIdBinding(
+    state: BoxRegistryState,
+    safeBotId: string,
+    executionBoxId: unknown,
+  ): string | null {
     const raw = String(executionBoxId ?? '').trim();
-    const state = this.readRegistryState();
     if (!raw || raw.toLowerCase() === 'default') {
       delete state.botBindings[safeBotId];
-      this.writeRegistryState(state);
-      this.invalidateAgentBoxRow(safeBotId);
-      return { botId: safeBotId, executionBoxId: null };
+      return null;
     }
     if (raw.toLowerCase() === 'none' || raw.toLowerCase() === 'host') {
       state.botBindings[safeBotId] = raw.toLowerCase();
-      this.writeRegistryState(state);
-      this.invalidateAgentBoxRow(safeBotId);
-      return { botId: safeBotId, executionBoxId: raw.toLowerCase() };
+      return raw.toLowerCase();
     }
     const safeBoxId = validateBoxId(raw);
     const eff = this.getEffectiveRegistryState();
@@ -1270,18 +1366,71 @@ export class BoxManager {
       throw new HttpError(404, `Box "${safeBoxId}" not found`);
     }
     state.botBindings[safeBotId] = safeBoxId;
-    this.writeRegistryState(state);
-    this.invalidateAgentBoxRow(safeBotId);
-    return { botId: safeBotId, executionBoxId: safeBoxId };
+    return safeBoxId;
   }
 
-  clearBotBinding(botId: string): { botId: string; executionBoxId: null } {
+  setBotBinding(botId: string, executionBoxId: unknown): { botId: string; executionBoxId: string | null } {
+    const safeBotId = validateBotId(botId);
+    const state = this.readRegistryState();
+    const nextBoxId = this.applyExecutionBoxIdBinding(state, safeBotId, executionBoxId);
+    this.writeRegistryState(state);
+    this.releaseHostClient(safeBotId);
+    this.invalidateAgentBoxRow(safeBotId);
+    return { botId: safeBotId, executionBoxId: nextBoxId };
+  }
+
+  /**
+   * Validate a per-bot `workspaceDir` override without persisting it.
+   * Used by callers that must fail before creating an agent record (atomicity):
+   * `CreateAgent` / `UpdateAgent` accept an optional `workspaceDir`.
+   */
+  validateBotWorkspaceDirForBot(botId: string, workspaceDir: unknown): string | null {
+    const safeBotId = validateBotId(botId);
+    const state = this.readRegistryState();
+    return this.validateBotWorkspaceDir(safeBotId, workspaceDir, state);
+  }
+
+  setBotWorkspaceDir(botId: string, workspaceDir: unknown): { botId: string; workspaceDir: string | null } {
+    const updated = this.updateBotBoxConfig(botId, { workspaceDir });
+    return { botId: updated.botId, workspaceDir: updated.workspaceDir };
+  }
+
+  updateBotBoxConfig(
+    botId: string,
+    patch: { executionBoxId?: unknown; workspaceDir?: unknown },
+  ): { botId: string; executionBoxId: string | null; workspaceDir: string | null } {
+    const safeBotId = validateBotId(botId);
+    const state = this.readRegistryState();
+    if (Object.prototype.hasOwnProperty.call(patch, 'executionBoxId')) {
+      this.applyExecutionBoxIdBinding(state, safeBotId, patch.executionBoxId);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'workspaceDir')) {
+      const nextWs = this.validateBotWorkspaceDir(safeBotId, patch.workspaceDir, state);
+      if (nextWs === null) {
+        delete state.botWorkspaceDirs[safeBotId];
+      } else {
+        state.botWorkspaceDirs[safeBotId] = nextWs;
+      }
+    }
+    this.writeRegistryState(state);
+    this.releaseHostClient(safeBotId);
+    this.invalidateAgentBoxRow(safeBotId);
+    return {
+      botId: safeBotId,
+      executionBoxId: state.botBindings[safeBotId] ?? null,
+      workspaceDir: state.botWorkspaceDirs[safeBotId] ?? null,
+    };
+  }
+
+  clearBotBinding(botId: string): { botId: string; executionBoxId: null; workspaceDir: null } {
     const safeBotId = validateBotId(botId);
     const state = this.readRegistryState();
     delete state.botBindings[safeBotId];
+    delete state.botWorkspaceDirs[safeBotId];
     this.writeRegistryState(state);
+    this.releaseHostClient(safeBotId);
     this.invalidateAgentBoxRow(safeBotId);
-    return { botId: safeBotId, executionBoxId: null };
+    return { botId: safeBotId, executionBoxId: null, workspaceDir: null };
   }
 
   getTenantBoxPolicy(): TenantBoxPolicy {
@@ -1600,6 +1749,7 @@ export class BoxManager {
     }
 
     if (resolved.kind === 'host' || resolved.mode === 'host') {
+      const resolvedWs = this.resolveHostWorkspaceForAgent(agentId);
       return {
         resolved,
         boxMode,
@@ -1610,9 +1760,9 @@ export class BoxManager {
         hasOfficeSuite,
         hasGui,
         hasVnc,
-        workspaceRoot: path.resolve(cfg.hostWorkspaceDir),
+        workspaceRoot: resolvedWs.workspaceRoot,
         hostFullFs: cfg.hostFullFs,
-        hostAllowedRoots: cfg.hostAllowedRoots,
+        hostAllowedRoots: resolvedWs.allowedRoots,
         hostname: os.hostname(),
         platform: process.platform,
         arch: process.arch,
@@ -1649,24 +1799,121 @@ export class BoxManager {
     return this.getMode() === 'host';
   }
 
-  private getOrCreateHostClient(agentId: string): HostLocalBoxClient {
-    const existing = this.hostClients.get(agentId);
-    if (existing) return existing;
+  resolveHostWorkspaceForAgent(agentId: string): ResolvedHostWorkspace {
+    const safeAgentId = BoxManager.assertSafeAgentSegment(agentId);
     const cfg = this.getConfig();
-    const workspaceRoot = path.resolve(cfg.hostWorkspaceDir);
-    const agentHomeDir = path.join(this.db.agentsDir, agentId, 'host-home');
+    const sharedRoot = path.resolve(cfg.hostWorkspaceDir);
+    const agentHomeDir = path.join(this.db.agentsDir, safeAgentId, 'host-home');
+    const rawOverride = this.getBotWorkspaceDir(safeAgentId);
+    const isolationMode = cfg.hostWorkspaceIsolation;
+    const realSharedRoot = resolveLongestExistingRealPath(sharedRoot);
+    const explicitOverride =
+      rawOverride &&
+      isolationMode === 'isolated' &&
+      resolveLongestExistingRealPath(path.resolve(rawOverride)) === realSharedRoot
+        ? null
+        : rawOverride;
+    const scoped = isolationMode === 'isolated' || Boolean(explicitOverride);
+    const workspaceRoot = explicitOverride
+      ? path.resolve(explicitOverride)
+      : isolationMode === 'isolated'
+        ? path.join(sharedRoot, safeAgentId)
+        : sharedRoot;
+    const allowedRoots = scoped ? [] : cfg.hostAllowedRoots;
+    return {
+      isolationMode,
+      scoped,
+      workspaceRoot,
+      allowedRoots,
+      agentHomeDir,
+      explicitOverride,
+      sharedRoot,
+    };
+  }
+
+  releaseHostClient(agentId: string): void {
+    const client = this.hostClients.get(agentId);
+    if (!client) return;
+    this.hostClients.delete(agentId);
+    this.hostClientLastUse.delete(client);
+    client.disposeWhenIdle();
+  }
+
+  releaseAllHostClients(): void {
+    for (const id of this.hostClients.keys()) this.releaseHostClient(id);
+  }
+
+  /** A running exec must remain reachable for cancelExec. If every candidate
+   * is busy, allow temporary overflow and retry when an operation finishes. */
+  private trimHostClients(now: number, incoming = 0): void {
+    for (const [id, client] of this.hostClients) {
+      const lastUse = this.hostClientLastUse.get(client) ?? now;
+      if (this.hostClients.size + incoming <= MAX_HOST_CLIENTS && now - lastUse < HOST_CLIENT_IDLE_MS) break;
+      if (!client.busy) this.releaseHostClient(id);
+    }
+  }
+
+  private getOrCreateHostClient(agentId: string): HostLocalBoxClient {
+    const now = Date.now();
+    this.trimHostClients(now);
+    const existing = this.hostClients.get(agentId);
+    if (existing) {
+      this.hostClients.delete(agentId);
+      this.hostClients.set(agentId, existing);
+      this.hostClientLastUse.set(existing, now);
+      return existing;
+    }
+    const cfg = this.getConfig();
+    const resolvedWs = this.resolveHostWorkspaceForAgent(agentId);
+    const safeAgentId = BoxManager.assertSafeAgentSegment(agentId);
+    const isolatedParentGuards: HostIsolatedParentGuard[] = [];
+    if (!cfg.hostFullFs) {
+      // Pin the bot's grants before creating any directories. A default bot
+      // directory must not itself be a link to a sibling or a different home.
+      const agentsDir = resolveLongestExistingRealPath(this.db.agentsDir);
+      if (resolveLongestExistingRealPath(resolvedWs.agentHomeDir) !== path.join(agentsDir, safeAgentId, 'host-home')) {
+        throw new HttpError(403, 'Access denied to redirected bot home');
+      }
+      if (resolvedWs.explicitOverride) {
+        this.validateBotWorkspaceDir(safeAgentId, resolvedWs.workspaceRoot, this.readRegistryState());
+      } else if (resolvedWs.scoped && resolveLongestExistingRealPath(resolvedWs.workspaceRoot) !==
+          path.join(resolveLongestExistingRealPath(resolvedWs.sharedRoot), safeAgentId)) {
+        throw new HttpError(403, 'Access denied to redirected bot workspace');
+      }
+    }
+    if (resolvedWs.scoped) {
+      isolatedParentGuards.push({
+        parentRoot: resolvedWs.sharedRoot,
+        exceptSubtree: resolvedWs.workspaceRoot,
+        alsoAllowSubtree: resolvedWs.agentHomeDir,
+      });
+      isolatedParentGuards.push({
+        parentRoot: this.db.agentsDir,
+        exceptSubtree: path.join(this.db.agentsDir, safeAgentId),
+      });
+      for (const r of cfg.hostAllowedRoots) {
+        isolatedParentGuards.push({
+          parentRoot: path.resolve(r),
+          exceptSubtree: resolvedWs.workspaceRoot,
+          alsoAllowSubtree: resolvedWs.agentHomeDir,
+        });
+      }
+    }
     const client = new HostLocalBoxClient({
       agentId,
-      workspaceRoot,
-      agentHomeDir,
-      allowedRoots: cfg.hostAllowedRoots,
+      workspaceRoot: resolvedWs.workspaceRoot,
+      agentHomeDir: resolvedWs.agentHomeDir,
+      allowedRoots: resolvedWs.allowedRoots,
       fullFs: cfg.hostFullFs,
       guiEnabled: cfg.hostGuiEnabled,
       vncAvailable: Boolean(cfg.hostVncUrl),
       blockedPaths: [],
       hostDataDir: this.db.dataDir,
-    });
+      isolatedParentGuards,
+    }, () => this.trimHostClients(Date.now()));
+    this.trimHostClients(now, 1);
     this.hostClients.set(agentId, client);
+    this.hostClientLastUse.set(client, now);
     return client;
   }
 
@@ -1984,6 +2231,18 @@ export class BoxManager {
       hostUpdateAvailable: false,
       handoff: row?.handoff_json ? (JSON.parse(String(row.handoff_json)) as Record<string, unknown>) : null,
     };
+  }
+
+  /** The LRU can turn over between resolving ensureClientForAgent and its
+   * caller resuming. Reacquire synchronously before starting any operation.
+   * Never recreate a deleted agent or move an operation to a different box. */
+  currentClientForOperation(
+    client: BoxClientLike | null, agentId: string, userId?: string,
+  ): BoxClientLike | null {
+    if (!(client instanceof HostLocalBoxClient) || !client.released) return client;
+    if (!this.db.getAgentRecord(agentId)) return null;
+    const current = this.getClientForAgent(agentId, userId);
+    return current instanceof HostLocalBoxClient ? current : null;
   }
 
   async ensureClientForAgent(agentId: string, userId?: string): Promise<BoxClientLike | null> {

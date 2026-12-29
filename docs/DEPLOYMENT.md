@@ -61,6 +61,13 @@ docker compose up -d --build
 - 始终拦截 `/proc`、`/sys`、`/dev`、`/etc/shadow`、`/etc/gshadow`、`/etc/sudoers`、`/run/boxd`。
 - 完整文件系统访问（`hostFullFs`）与宿主机 GUI 控制（`hostGuiEnabled`）默认关闭，需在管理后台显式开启；noVNC 需自备外部 `hostVncUrl`。
 
+#### 每 Bot 工作目录（`workspaceDir`）与 Shell 沙箱
+
+- 在管理后台的 Execution → Bot Workspace Override 中设置 `workspaceDir`，或调用 `PUT /admin/api/bots/:id/box`。独立工作区内，文件工具和 shell 可读写该 Bot 的工作目录和私有 `host-home`。共享工作区模式还可访问管理员明确指定的 `hostAllowedRoots`。
+- 当 `hostFullFs` 关闭时，前台、后台、自动转入后台及流式执行的本机命令默认启用 `workspace-write`。沙箱只额外开放运行所需的系统程序、库和设备，无法读取相邻工作区。临时文件请写入子进程的 `$TMPDIR`，该变量指向 Bot 的私有目录。
+- macOS 使用 Seatbelt（`/usr/bin/sandbox-exec`），Linux 需安装 Bubblewrap（`/usr/bin/bwrap`）并允许创建命名空间。沙箱不可用或启动失败时，Host 会拒绝执行命令。Linux 下未挂载的宿主机路径可能显示为文件不存在。
+- 设置 `ROKBOT_HOST_SANDBOX=read-only` 可进一步禁止 shell 写入工作区。**只有完全信任命令来源时**才可设置 `ROKBOT_HOST_SANDBOX=0` 或 `off` 关闭默认的 shell 沙箱，文件工具仍受工作区限制。启用 `hostFullFs` 还会放宽文件工具的工作区限制。
+
 #### 宿主机模式开启实时桌面（noVNC + 服务端免弹窗自动鉴权）
 
 1. **仅在本机回环启动 `websockify` + `noVNC`**（切勿绑定 `0.0.0.0`，让所有外部访问都经过 Host 的 `/vnc/desktop/...` 票据鉴权）：

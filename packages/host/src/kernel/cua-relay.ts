@@ -4,7 +4,8 @@ import type {
   CuaPermissionStatus,
   RegisteredDesktopComputer,
 } from '@rokbot/protocol';
-import { HOST_LOCAL_COMPUTER_ID } from '../box/host-cua-driver.js';
+import { compactUiTreePayload } from '../box/compact-ui-tree.js';
+import { HOST_LOCAL_COMPUTER_ID, type HostCuaExecutionOptions } from '../box/host-cua-driver.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
@@ -62,6 +63,8 @@ export interface ExtendedDesktopComputer extends RegisteredDesktopComputer {
 }
 
 const COMPUTER_ONLINE_TTL_MS = 95_000;
+const COMPUTER_TOUCH_INTERVAL_MS = 5_000;
+const MAX_TRACKED_COMPUTERS = 1024;
 export const HOST_CUA_APPROVAL_PREFIX = 'rokbot-host-approval:';
 
 function isValidSemverBasic(v: string | null | undefined): v is string {
@@ -89,7 +92,7 @@ function compareSemverBasic(a: string, b: string): number {
 export interface HostCuaProvider {
   isAvailable(): boolean;
   getComputerDescriptor(): ExtendedDesktopComputer | null;
-  execute(action: string, args: Record<string, unknown>, timeoutMs: number): Promise<CuaActionResult>;
+  execute(action: string, args: Record<string, unknown>, timeoutMs: number, options?: HostCuaExecutionOptions): Promise<CuaActionResult>;
   emergencyStop?(reason?: string): void;
   resetEmergencyStop?(): void;
 }
@@ -98,9 +101,33 @@ export class CuaRelay {
   private readonly pendingByComputer = new Map<string, PendingCuaCommand[]>();
   private readonly inflightByRequestId = new Map<string, InFlightCommand>();
   private readonly waitersByComputer = new Map<string, Set<() => void>>();
+  private readonly heartbeats = new Map<string, { writtenAtMs: number; seenAtMs: number }>();
   private hostCuaProvider: HostCuaProvider | null = null;
 
   constructor(private readonly db: HostDatabase) {}
+
+  private recordHeartbeat(computerId: string, now: number): void {
+    this.heartbeats.delete(computerId);
+    this.heartbeats.set(computerId, { writtenAtMs: now, seenAtMs: now });
+    if (this.heartbeats.size > MAX_TRACKED_COMPUTERS) {
+      this.heartbeats.delete(this.heartbeats.keys().next().value!);
+    }
+  }
+
+  private touchComputer(computerId: string, now: number): void {
+    const last = this.heartbeats.get(computerId);
+    // Throttle against the last write, not the last poll. Busy clients must
+    // still refresh their persisted timestamp even during a continuous burst.
+    if (last && now >= last.writtenAtMs && now - last.writtenAtMs < COMPUTER_TOUCH_INTERVAL_MS) {
+      last.seenAtMs = now;
+      return;
+    }
+    const result = this.db.db
+      .prepare('UPDATE registered_computers SET last_seen_at_ms = ?, connected = 1 WHERE id = ?')
+      .run(now, computerId);
+    if (result.changes) this.recordHeartbeat(computerId, now);
+    else this.heartbeats.delete(computerId);
+  }
 
   private wakeWaiters(computerId: string): void {
     const waiters = this.waitersByComputer.get(computerId);
@@ -388,6 +415,7 @@ export class CuaRelay {
         now,
       );
 
+    this.recordHeartbeat(id, now);
     return this.getComputer(id)!;
   }
 
@@ -444,10 +472,12 @@ export class CuaRelay {
   }
 
   private mapComputer(r: Record<string, unknown>): ExtendedDesktopComputer {
-    const lastSeenAtMs = Number(r.last_seen_at_ms);
+    const id = String(r.id);
     const connected = Boolean(r.connected);
+    if (!connected) this.heartbeats.delete(id);
+    const lastSeenAtMs = Math.max(Number(r.last_seen_at_ms), this.heartbeats.get(id)?.seenAtMs ?? 0);
     return {
-      id: String(r.id),
+      id,
       ...(r.user_id ? { userId: String(r.user_id) } : {}),
       label: String(r.label),
       hostname: r.hostname ? String(r.hostname) : undefined,
@@ -597,6 +627,7 @@ export class CuaRelay {
          WHERE id = ?`,
       )
       .run(nextState, nextProgress, nextAppVer, nextLatest, nextErr, now, now, computerId);
+    this.recordHeartbeat(computerId, now);
 
     if (nextState === 'up_to_date' || nextState === 'installed' || nextState === 'completed') {
       this.markComputerUpdateCommand(computerId, 'completed', null);
@@ -618,6 +649,7 @@ export class CuaRelay {
       userId?: string;
       role?: 'admin' | 'member';
       hostApproved?: boolean;
+      hostOptions?: HostCuaExecutionOptions;
       agentId?: string;
       conversationAgentId?: string;
     },
@@ -639,7 +671,7 @@ export class CuaRelay {
           error: 'Host-local CUA is unavailable (requires boxMode=host with hostGuiEnabled=true and GUI support)',
         };
       }
-      return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout);
+      return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout, caller?.hostOptions);
     }
 
     const isImplicitDefault = !computerId || computerId === 'local' || computerId === 'local-virtual';
@@ -669,7 +701,7 @@ export class CuaRelay {
         if (caller?.userId && caller.role !== 'admin') {
           throw new HttpError(403, 'Access denied: host-local CUA requires admin');
         }
-        return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout);
+        return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout, caller?.hostOptions);
       }
       if (computerId === 'local' || computerId === 'local-virtual') {
         return {
@@ -739,7 +771,7 @@ export class CuaRelay {
 
   pullPending(computerId: string): PendingCuaCommand[] {
     const now = Date.now();
-    this.db.db.prepare('UPDATE registered_computers SET last_seen_at_ms = ?, connected = 1 WHERE id = ?').run(now, computerId);
+    this.touchComputer(computerId, now);
     const queue = this.pendingByComputer.get(computerId) ?? [];
     if (queue.length === 0) return [];
     this.pendingByComputer.set(computerId, []);
@@ -789,9 +821,7 @@ export class CuaRelay {
   }
 
   submitResult(computerId: string, requestId: string, rawResult: Record<string, unknown>): { ok: true; matched: boolean } {
-    this.db.db
-      .prepare('UPDATE registered_computers SET last_seen_at_ms = ?, connected = 1 WHERE id = ?')
-      .run(Date.now(), computerId);
+    this.touchComputer(computerId, Date.now());
 
     const inflight = this.inflightByRequestId.get(requestId);
     if (!inflight || inflight.command.computerId !== computerId) {
@@ -860,7 +890,8 @@ export class CuaRelay {
     }
 
     const result: CuaActionResult = {
-      ...payload,
+      ...(inflight.command.action === 'cua_ui_tree' || inflight.command.action === 'cua_observe'
+        ? compactUiTreePayload(payload) : payload),
       ...normalized,
       ...(metadata ? { metadata } : {}),
     };

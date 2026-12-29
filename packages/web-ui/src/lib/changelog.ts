@@ -19,6 +19,173 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.5',
+    date: '2026-12-29',
+    highlightsZh: [
+      'Host 架构全面加固与 52 项基准 100% 通过（#533、#535、#536）：默认启用 OS 级读写隔离、原子事务 Prompt 入站与 SQLite 工具执行日志（~69× 加速）；重构回合中止状态机杜绝吞后续消息；统一上下文规划器与不可变语音历史（`audio_end_ms` 精确截断）；修复单行 JSON/长日志溢出检索（−53%/−72.5% 延迟）；精简系统提示词与工具 Schema（−22.0% 线缆体积）并消除意外工具变更；新增单调游标 + `retiredAnchors` 修复 SSE 断线重连丢末尾消息，52/52 基准严格门禁 `P0=0 P1=0`（缓存命中率 `96.7%`）。',
+      'CUA 桌面操控效率 Wave 1（#536）：直接 Buffer 字节比对（0.0015 ms p50）、`expectChange` 批量截图复用（截图数 −42.9%）、并行屏幕观察（`screenshot`/`activeWindow`/`uiTree`）、5 秒显示器拓扑缓存、自适应 settle 预算、SHA-256 重复帧去重与 CUA Relay SQLite 心跳节流（写入 −99.2%）。',
+      'Web / Desktop / Admin UI 体验与修复（#529、#531、#534、#535）：首次启动自动跟随系统语言（回退英文）；管理后台与模型选择器适配移动端视口；修复 OAuth 生图配置持久化与超时并补充 GPT Image 2 目录；修复 `WebFetch` Clash/Surge Fake-IP 拦截及自定义 `mcp-http` 鉴权头丢失与 HTTP 401 状态标记。',
+      'Android & iOS 体验升级（#530、#532）：Android 消除富文本聊天冷启动向上滚动掉帧并去重通知渠道；双端上线自然语言任务进度文案与桌面小组件交互式轮换。',
+    ],
+    highlightsEn: [
+      'Host Architecture Hardening & 52/52 Strict Benchmark Pass (#533, #535, #536): Defaults scoped execution to OS confinement, adds atomic prompt admission & SQLite tool execution journal (~69× faster), fences turn aborts cleanly, unifies context planning & immutable voice history with `audio_end_ms` cutoff, adds match-centered spill retrieval (−53%/−72.5% latency), compacts wire budget (−22.0%) with zero unexpected tool promotions, and fixes SSE reconnect replay via monotonic cursors + `retiredAnchors` (`52/52 PASS`, `P0=0 P1=0`, `96.7%` warm append).',
+      'CUA Efficiency Wave 1 (#536): Direct Buffer frame diffing (0.0015 ms p50), `expectChange` screenshot reuse (−42.9% captures), parallel screen observation, 5s display cache, adaptive settle budgeting, SHA-256 unchanged-frame attachment reuse, and throttled CUA Relay SQLite heartbeats (−99.2% writes).',
+      'Web, Desktop & Admin UI Improvements (#529, #531, #534, #535): First-run system locale detection with English fallback; mobile viewport adaptation for Admin UI & model pickers; OAuth imageGen persistence/timeout fixes with GPT Image 2 in Codex catalog; `WebFetch` Clash/Surge Fake-IP domain exemption; custom `mcp-http` auth/header preservation and HTTP 401 `auth-required` status.',
+      'Android & iOS Upgrades (#530, #532): Eliminates Android cold upward scroll jank on rich chat messages, dedupes Android notification channels, and ships natural-language task progress plus interactive widget rotation on both mobile platforms.',
+    ],
+    items: [
+      {
+        zh: 'Host 架构加固（OS 隔离、SQLite 工具日志、中止状态机、SSE 单调游标重放），52/52 基准通过 `P0=0 P1=0`（#533、#535、#536）。',
+        en: 'Host hardening (OS confinement, SQLite tool journal, abort fencing, SSE cursor replay), 52/52 strict benchmark pass `P0=0 P1=0` (#533, #535, #536).',
+        platforms: ['all'],
+      },
+      {
+        zh: 'CUA 效率 Wave 1：Buffer 差分、截图复用（−42.9%）、并行观察与心跳节流（−99.2%）（#536）。',
+        en: 'CUA Efficiency Wave 1: Buffer diffing, screenshot reuse (−42.9%), parallel observe, and heartbeat throttling (−99.2%) (#536).',
+        platforms: ['all'],
+      },
+      {
+        zh: '首次启动跟随系统语言、移动端管理后台适配、`mcp-http` 鉴权头保留与 HTTP 401 状态修复（#529、#534、#535）。',
+        en: 'First-run system locale, mobile Admin UI adaptation, `mcp-http` header preservation, and HTTP 401 state handling (#529, #534, #535).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
+    version: '0.3.4',
+    date: '2026-12-29',
+    highlightsZh: [
+      '统一静默回复契约并修复 `[无回复]` 与零宽空气泡（#526）：后台任务唤醒、定时任务、入站 Webhook 与主动检查统一采用空输出或精确 `NO_REPLY` 静默协议，不再出现多余的 `[无回复]` 或零宽空灰气泡，历史零宽消息读取时自动归一化隐藏。',
+      'Memory v3 透明有界记忆（#517）：支持单 Bot / 全局共享作用域隔离、防投毒 `WriteGuard`、可插拔记忆 Provider、`ManageMemory` 工具以及全端记忆管理界面与实时 SSE 同步。',
+      '精简提示词与工具延迟加载（#514、#516、#520、#521）：新增精简中文基础提示词预设与管理后台编辑器，CUA/GUI/浏览器重型工具按需加载，App UI 与设置链接拆入只读内置技能，并优化 `ToolSearch` 排序与上下文对齐。',
+      '桌面/Web 与移动端体验升级（#509、#515、#518、#519、#522、#523）：支持侧边栏分组拖拽排序与折叠未读呼吸圆点；删除例行任务卡片立即生效；修复 Streamable-HTTP MCP 会话延迟初始化；Android 消除富链接滚动卡顿并新增 Antigravity 工作台持久化缓存；发版流水线升级为混合并行 CI 与动态 `/latest` CDN 路由。',
+    ],
+    highlightsEn: [
+      'Unified Silent Reply Contract & Zero-Width Bubble Fix (#526): Standardizes background wakeups, scheduled routines, inbound webhooks, and proactive check-ins on empty output or exact `NO_REPLY`, eliminating spurious `[无回复]` and zero-width empty bubbles and normalizing legacy invisible-only entries cleanly on read.',
+      'Memory v3 Transparent Bounded Memory (#517): Adds per-Bot/global scope isolation, anti-poisoning `WriteGuard`, pluggable memory providers, `ManageMemory` tooling, and live-synced memory UI across Host, Web, Android, and iOS.',
+      'Prompt Compaction & Deferred Tools (#514, #516, #520, #521): Adds a compact Chinese base prompt preset with Admin UI editor, defers heavy CUA/GUI/browser schemas behind `ToolSearch`, moves App UI/settings links into an on-demand read-only skill, and improves `ToolSearch` ranking and context accounting.',
+      'Web, Desktop & Mobile Polish (#509, #515, #518, #519, #522, #523): Adds drag-and-drop sidebar section reordering and pulsing unread dots on collapsed sections; drops deleted routine cards immediately; adds lazy Streamable-HTTP MCP session init; eliminates Android rich-link scroll jank and adds persistent Antigravity workbench caching; upgrades release CI to hybrid non-Apple builds with dynamic `/latest` CDN routing.',
+    ],
+    items: [
+      {
+        zh: '统一静默回复契约（`NO_REPLY` / 空输出），修复后台唤醒 `[无回复]` 与零宽空气泡（#526）。',
+        en: 'Unified silent reply contract (`NO_REPLY` / empty output), fixing spurious `[无回复]` and zero-width bubbles (#526).',
+        platforms: ['all'],
+      },
+      {
+        zh: 'Memory v3 透明有界记忆、WriteGuard 防投毒与跨端实时同步（#517）。',
+        en: 'Memory v3 transparent bounded memory, WriteGuard, and cross-client live sync (#517).',
+        platforms: ['all'],
+      },
+      {
+        zh: '侧边栏分组拖拽排序、折叠未读呼吸圆点与删除例行任务卡片立即生效（#515、#519、#523）。',
+        en: 'Drag-and-drop sidebar section reordering, pulsing unread dot on collapsed sections, and instant routine deletion (#515, #519, #523).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
+    version: '0.3.3',
+    date: '2026-12-29',
+    highlightsZh: [
+      '自适应懒双脑（Harness v4）与两档执行模式（#493、#494、#495）：默认 `adaptive` 常规回合零额外开销，并发子代理字节一致前缀分叉首步 KV 缓存命中达 ~99.6%，长命令自动转后台并在结束时唤醒，冷窗零 LLM 微压缩回收上下文；下线旧全局 `frontdesk` 并自动无感迁移至 `adaptive`，`BotDetailPanel` 与管理后台精简为跟随全局 / 自适应 / 单脑。',
+      '全端语音通话优雅挂断（`EndVoiceCall`）（#496）：Bot 结束对话后可主动调用 `EndVoiceCall`，经 `voice.ended` 协议在告别语音播放完毕后优雅挂断，不截断尾音也不触发重连循环。',
+      '移动 Web 60fps 滚动优化与交互修复（#479、#480、#487、#488、#497、#502、#508、#510）：新增 Shiki HTML LRU 缓存、`Intl.DateTimeFormat` 复用、触摸端关闭悬停探针与毛玻璃/卫星动画、离屏 pane `content-visibility: hidden`；修复底部输入框拖拽遮罩卡住、窄屏侧边栏拖拽、弹窗留白、分区菜单翻转与编码工作台代理跳转，并支持官方 Grok Bot 头像风格。',
+      'Host 稳定性、权限隔离与通知去噪（#465、#472、#478、#481、#483、#490、#491、#492、#499、#502）：支持 `CreateAgent`/`UpdateAgent` 配置受限 `workspaceDir`；自动化调度器增加并发防重入与超时；静默启动期孤儿告警并合并重复失败通知；隐藏被拒绝的 box 策略工具、修复管理后台用量报表崩溃与上下文窗口 `0` 误压缩、修复多端点 `testProfile()` 误路由。',
+    ],
+    highlightsEn: [
+      'Adaptive Lazy Dual-Brain (Harness v4) & Two-Mode Execution (#493, #494, #495): Defaults to `adaptive` with zero overhead on normal turns, byte-exact prefix-sharing forks (~99.6% step-0 KV cache hit on parallel subagents), auto-background `box_exec` promotion with completion wakeup, and zero-LLM cold-window micro-compaction; retires global `frontdesk` with transparent migration to `adaptive` and trims `BotDetailPanel` / Admin UI selectors to Inherit / Adaptive / Single.',
+      'Graceful Bot-Initiated Voice Call Hangup (`EndVoiceCall`) (#496): Bots can end active voice calls cleanly via the `voice.ended` audio-drain protocol without cutting off farewell TTS audio or triggering reconnect loops.',
+      'Mobile Web 60fps Scroll Performance & UX Fixes (#479, #480, #487, #488, #497, #502, #508, #510): Adds Shiki HTML LRU caching, `Intl.DateTimeFormat` reuse, touch-device trim of hover probes/backdrop-filter/idle-orb animations, and `content-visibility: hidden` for inactive panes; fixes stuck composer file-drop overlay, narrow sidebar resizing, modal padding, menu auto-flip placement, Coding Workbench proxy redirects, and adds the official Grok Bot avatar style.',
+      'Host Reliability, Containment & Notification Cleanup (#465, #472, #478, #481, #483, #490, #491, #492, #499, #502): Supports admin-only symlink-safe `workspaceDir` on `CreateAgent`/`UpdateAgent`; adds in-flight guards & timeouts to `AutomationScheduler`; silences startup routine orphan alerts and coalesces repeated failure notifications; hides denied box-policy tools, fixes Admin Console usage report crash, treats `0` context window as auto, and fixes multi-endpoint `router.testProfile()` misrouting.',
+    ],
+    items: [
+      {
+        zh: '自适应懒双脑（Harness v4）两档模式（`adaptive` / `single`）与字节一致前缀分叉（~99.6% 缓存命中）（#493、#494、#495）。',
+        en: 'Adaptive Lazy Dual-Brain (Harness v4) two-mode execution (`adaptive` / `single`) with byte-exact prefix-sharing forks (~99.6% cache hit) (#493, #494, #495).',
+        platforms: ['all'],
+      },
+      {
+        zh: '`EndVoiceCall` 语音优雅挂断协议与官方 Grok Bot 头像风格（#496、#497）。',
+        en: 'Graceful `EndVoiceCall` voice hangup protocol and official Grok Bot avatar style (#496, #497).',
+        platforms: ['all'],
+      },
+      {
+        zh: '移动 Web 60fps 滚动优化、拖拽遮罩卡住修复、窄屏侧边栏拖拽与弹窗/菜单布局修复（#479、#480、#487、#488、#502、#510）。',
+        en: 'Mobile Web 60fps scroll optimizations, stuck file-drop overlay fix, narrow sidebar resizing, and modal/menu layout fixes (#479, #480, #487, #488, #502, #510).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
+    version: '0.3.2',
+    date: '2026-12-28',
+    highlightsZh: [
+      'Host 跨轮 KV 缓存与执行效率全面优化（#471）：压缩后 `workingState` 改走运行时增量消息；`ReadSpilledOutput` 设为常驻；新增内容寻址幂等 spill 与 Worker 前缀缓存；`syncedAttachments` 移出静态提示词；修复 Anthropic `<system-reminder>` 断点与 OpenRouter `cache_control` 注入；空闲压缩感知长缓存 TTL；并发 Worker 唤醒合并并附带 `changedFiles`；跳过未变更附件上传与已老化历史图片读取；消除 `runBotLoop` 每步 O(N) 重复开销并精简前台工具集。',
+      '双脑同步默认关闭并修复 8 项协作缺陷（#467）：默认关闭 `dualBrainFrontdesk`，修复 Bot 间 `message_agent` 与工具白名单缺失、Connector/MCP 域过滤、Worker 审批死锁与高危命令护栏、唤醒分流、中断切换、图片透传与 KV 缓存一致性。',
+      'OAuth 提示词缓存、扩展推理档位与流式节流（#469）：补齐 GitHub Copilot / Cursor / Qwen / Gemini 的 OAuth 提示词缓存与请求头；全端支持 `ultra` 与 `persistent` 推理强度；Host / iOS 引入流式 SSE 节流与合并渲染并修复 iOS WeatherCard 单位显示。',
+      '按 Bot 工作区隔离与 Web 体验修复（#458、#462、#464、#470）：支持每 Bot 独立工作区及 `workspaceDir` 显式覆盖；聊天顶栏毛玻璃操作胶囊与可折叠 Inbound Webhook 卡片；反向代理 / FRP 下保留可达 `gatewayUrl`；剪贴板复制补充 `execCommand` 回退与失败提示。',
+    ],
+    highlightsEn: [
+      'Host KV Cache, Worker Workflow & Loop Efficiency (#471): Moves post-compaction `workingState` out of `role: system`; makes `ReadSpilledOutput` always-on; adds content-addressed idempotent spills and Worker prefix caching; moves `syncedAttachments` to runtime context; fixes Anthropic `<system-reminder>` breakpoints and adds OpenRouter `cache_control` with 400 fallback; adds TTL-aware idle compaction, parallel worker classifiers, Auto-Review `allow` cache, concurrent worker wakeup coalescing with `changedFiles`, box attachment upload dedupe, O(N) loop hot-path cleanup, aged image skip, and slimmer `FRONTDESK_SLIM_TOOLS`.',
+      'Dual-Brain Default-OFF & 8 Collaboration Fixes (#467): Defaults `dualBrainFrontdesk` back to `false` and fixes inter-bot `message_agent`/tool whitelists, Connector/MCP domain filters, worker approval deadlocks & high-risk command guardrails, wakeup triage, abort-and-pivot, image forwarding, and KV cache parity.',
+      'OAuth Prompt Caching, Extended Reasoning Efforts & Streaming Throttle (#469): Adds OAuth prompt caching & headers for GitHub Copilot, Cursor, Qwen, and Gemini; adds `ultra` and `persistent` reasoning efforts across Host/Web/Android/iOS; adds SSE/DB streaming throttle on Host and 60fps coalescing on iOS plus WeatherCard unit fix.',
+      'Per-Bot Workspace Isolation & Web UX Fixes (#458, #462, #464, #470): Adds per-bot workspace isolation and explicit `workspaceDir` overrides, frosted chat header action pill & collapsible Inbound Webhook card, reachable `gatewayUrl` preservation behind FRP/reverse proxies, and `execCommand` clipboard fallback with error feedback.',
+    ],
+    items: [
+      {
+        zh: '13 项 KV 缓存、Worker 工作流合并与每步循环效率优化（#471）；双脑模式默认关闭并修复 8 项工具与审批问题（#467）。',
+        en: '13 KV-cache, worker workflow coalescing, and per-step loop efficiency optimizations (#471); Dual-Brain defaulted off with 8 tool/approval fixes (#467).',
+        platforms: ['all'],
+      },
+      {
+        zh: 'OAuth 提示词缓存与扩展推理档位（`ultra` / `persistent`），以及流式节流与每 Bot 工作区隔离（#458、#469）。',
+        en: 'OAuth prompt caching, extended reasoning efforts (`ultra` / `persistent`), streaming throttle, and per-bot workspace isolation (#458, #469).',
+        platforms: ['all'],
+      },
+      {
+        zh: 'Web 端顶栏毛玻璃胶囊、可折叠 Webhook 卡片、FRP `gatewayUrl` 保留与剪贴板 `execCommand` 回退（#462、#464、#470）。',
+        en: 'Web UI frosted header action pill, collapsible Webhook card, FRP `gatewayUrl` preservation, and `execCommand` clipboard fallback (#462, #464, #470).',
+        platforms: ['web'],
+      },
+    ],
+  },
+  {
+    version: '0.3.1',
+    date: '2026-12-28',
+    highlightsZh: [
+      '插件富文本链接修复：Web / Android / iOS 现已支持将反引号包裹或裸写的 `/plugins/...`、`/plugin-ui/...`、`/local/plugins/.../ui` 路径自动识别为可点击的友好链接芯片（如 `反重力远程 · 94e2d042`），插件停用时平滑降级为纯文本（#459）。',
+      '移动端任务胶囊与列表分组优化：前台空闲但后台 Worker 运行中的 Bot 正确归入「进行中」并常驻顶部任务胶囊，当 `done == total` 时显示不确定进度转圈而非卡住的 100% 圆环（#459）。',
+      '桌面端对齐的左下角动态 Bot 气泡：Android 与 iOS 接入 `getSessionProjection`（3 秒静默轮询、零加载闪烁、无停止/催促按钮），支持内联计划批准/驳回与长期目标暂停/恢复（#459）。',
+      'Android 编码工作台全面重构与下载支持：消除黑屏闪现与首屏卡顿，支持系统返回键与页内后退、全非端口页在浏览器打开（同步修复 iOS）、文件上传选择器以及 `blob:` / `data:` / 同源鉴权 HTTP 下载保存到系统下载目录（#459）。',
+      '修复 Android 未读消息雪崩提示：修复历史消息向前加载时被误判为数百条新消息的问题（`↓ 635 条新消息` / `未在已加载的记录中找到该消息`）（#459）。',
+    ],
+    highlightsEn: [
+      'Plugin Rich Link Fix: Web, Android, and iOS now turn both backtick-wrapped and bare `/plugins/...`, `/plugin-ui/...`, and `/local/plugins/.../ui` paths into clickable friendly chips (e.g. `Antigravity Remote · 94e2d042`), degrading cleanly when disabled (#459).',
+      'Mobile Task Capsule & Grouping: Bots with idle frontdesk and active background workers now classify into Running and keep the top Task Capsule visible, showing an indeterminate spinner instead of a stuck 100% ring when `done == total` (#459).',
+      'Desktop-Parity Bottom-Left Activity Popover: Android and iOS now poll `getSessionProjection` every 3s without loading spinner flicker or stop/nudge clutter, adding inline Plan Approve/Reject and Goal Pause/Resume (#459).',
+      'Android Coding Workbench Overhaul & Downloads: Eliminates black flash and startup freeze, adds in-page browser Back navigation, enables Open-in-Browser for all non-ports-grid tabs (also fixed on iOS), adds file upload chooser, and saves `blob:`, `data:`, and same-origin authenticated HTTP downloads to MediaStore Downloads (#459).',
+      'Android Unread Arrival Avalanche Fix: Prevents prepended older history and hidden tool rows from triggering false unread arrival counts or jump-to-message errors (#459).',
+    ],
+    items: [
+      {
+        zh: '支持反引号包裹及裸写的 `/plugins/...`、`/plugin-ui/...`、`/local/plugins/.../ui` 路径自动转为可点击友好链接芯片（如 `反重力远程 · 94e2d042`）（#459）。',
+        en: 'Linkifies both backtick-wrapped and bare `/plugins/...`, `/plugin-ui/...`, and `/local/plugins/.../ui` paths into clickable friendly chips (e.g. `Antigravity Remote · 94e2d042`) (#459).',
+        platforms: ['all'],
+      },
+      {
+        zh: '移动端「进行中」分组、顶部任务胶囊、桌面端对齐的左下角动态 Bot 气泡与 `getSessionProjection` 静默轮询（#459）。',
+        en: 'Mobile Running grouping, top Task Capsule visibility, and Desktop-parity bottom-left activity popover backed by silent `getSessionProjection` polling (#459).',
+        platforms: ['all'],
+      },
+      {
+        zh: 'Web 端工作台与插件链接行为对齐（#459）。',
+        en: 'Web UI plugin link rendering parity for backtick and bare routes (#459).',
+        platforms: ['web'],
+      },
+    ],
+  },
+  {
     version: '0.3.0',
     date: '2026-12-28',
     highlightsZh: [

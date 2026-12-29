@@ -260,6 +260,31 @@ public enum RokBotDeepLink: Sendable, Equatable {
         if let connect = parseConnectUri(url) {
             return .connect(connect)
         }
+        // Support relative plugin UI routes (e.g. /plugins/agy-remote/c/<id>, /plugin-ui/<id>, /local/plugins/<id>/ui)
+        if url.scheme == nil {
+            let path = url.path
+            let rawSegs = path.split(separator: "/").map(String.init)
+            var pluginId: String? = nil
+            var subSegs: [String] = []
+            if rawSegs.count >= 2 && (rawSegs[0] == "plugins" || rawSegs[0] == "plugin-ui") {
+                pluginId = rawSegs[1]
+                subSegs = Array(rawSegs.dropFirst(2))
+            } else if rawSegs.count >= 4 && rawSegs[0] == "local" && rawSegs[1] == "plugins" && rawSegs[3] == "ui" {
+                pluginId = rawSegs[2]
+                subSegs = Array(rawSegs.dropFirst(4))
+            }
+            if let pid = pluginId?.trimmingCharacters(in: .whitespacesAndNewlines), !pid.isEmpty {
+                let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                var convId = q?.first(where: { $0.name == "c" || $0.name == "conversationId" })?.value
+                if convId == nil, let cIdx = subSegs.firstIndex(of: "c"), cIdx + 1 < subSegs.count {
+                    convId = subSegs[cIdx + 1]
+                }
+                let machineId = q?.first(where: { $0.name == "machine" })?.value
+                let tabId = q?.first(where: { $0.name == "tab" })?.value
+                return .plugin(pluginId: pid, conversationId: convId, machineId: machineId, tabId: tabId)
+            }
+            return nil
+        }
         guard let scheme = url.scheme?.lowercased(),
               scheme == "rokbot-local" || scheme == "rokbot" else {
             return nil
@@ -418,6 +443,14 @@ public final class AppSessionViewModel {
     }
     public var globalAvatarStyle: BotAvatarStyle = .orb
     public var widgetStyle: WidgetStyleConfig = WidgetDeckSharedStore.loadStyle()
+    public var lastUserTaskHints: [String: String] = [:]
+
+    public func recordUserTaskHint(agentId: String, rawUserText: String) {
+        guard !agentId.isEmpty else { return }
+        if let hint = TaskDescriptionFormatter.summarizeUserPromptForTask(rawUserText, maxLen: 44) {
+            lastUserTaskHints[agentId] = hint
+        }
+    }
     public var botColorInChat: Bool = false
     public var streamingReplies: Bool = false
     public var hapticsEnabled: Bool = true
@@ -1245,6 +1278,22 @@ public final class AppSessionViewModel {
             guard let entryJson = payload["entry"],
                   let entry = TranscriptNormaliser.normalise(entryJson),
                   !entry.id.hasPrefix("local-") else {
+                return
+            }
+            if entry.isStreaming {
+                // Fast path for live streaming deltas: update in-place without O(n log n) sorting or disk SQLite writes.
+                if var list = transcriptTailCache[agentId],
+                   let idx = list.firstIndex(where: { $0.id == entry.id }) {
+                    list[idx] = entry
+                    transcriptTailCache[agentId] = list
+                    return
+                }
+                var list = transcriptTailCache[agentId] ?? []
+                list.append(entry)
+                if list.count > maxEntries {
+                    list = Array(list.suffix(maxEntries))
+                }
+                transcriptTailCache[agentId] = list
                 return
             }
             var list = (transcriptTailCache[agentId] ?? []).filter { !$0.id.hasPrefix("local-") }
@@ -2203,7 +2252,8 @@ public final class AppSessionViewModel {
                         clientNonce: item.clientNonce,
                         prompt: item.prompt,
                         attachmentPaths: committedPaths,
-                        attachmentNames: committedNames
+                        attachmentNames: committedNames,
+                        replyTo: item.replyTo
                     )
                 }
                 // Succeeded — drop from outbox!
@@ -2384,6 +2434,10 @@ public final class AppSessionViewModel {
         isPaired = paired
     }
 
+    func setHostProfileForTesting(_ profile: HostProfile?) {
+        hostProfile = profile
+    }
+
     func handleMainSSE(_ event: HostSSEEvent) async {
         if let id = event.id, let hostId = hostProfile?.hostId {
             scheduleLastEventIdSave(stream: "main", hostId: hostId, id: id)
@@ -2465,7 +2519,16 @@ public final class AppSessionViewModel {
             mergeTranscriptEventIntoCache(event)
             activeTranscriptListener?(event)
 
-        case "reasoning", "task-progress":
+        case "reasoning":
+            activeTranscriptListener?(event)
+
+        case "task-progress":
+            if let agentId = event.payload["agentId"]?.text, !agentId.isEmpty {
+                let rawSnap = event.payload["snapshot"]
+                let progressJSON = rawSnap?["activeProgress"] ?? rawSnap ?? event.payload["activeProgress"]
+                let parsed = progressJSON.flatMap { $0.isNull ? nil : AgentActiveProgress(json: $0) }
+                home.updateAgentActiveProgress(agentId: agentId, progress: parsed)
+            }
             activeTranscriptListener?(event)
 
         case "notifications-read":
@@ -2839,7 +2902,8 @@ public final class AppSessionViewModel {
             agents: home.agents,
             pinnedIds: home.settings.pinnedAgentIds,
             isPaired: true,
-            context: ctx
+            context: ctx,
+            userTaskHints: lastUserTaskHints
         )
         WidgetDeckSharedStore.save(localDeck)
         onWidgetDeckUpdated?()

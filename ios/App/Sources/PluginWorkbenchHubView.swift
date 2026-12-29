@@ -216,7 +216,7 @@ struct PluginWorkbenchHubView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel(L10n.t("刷新", "Reload"))
 
-                            if tab.renderMode == "iframe" {
+                            if tab.renderMode != "ports-grid" {
                                 Button {
                                     Task { await openExternal(tab: tab) }
                                 } label: {
@@ -651,6 +651,10 @@ private struct KeepAliveWorkbenchWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            parent.onLoaded()
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             parent.onLoaded()
         }
 

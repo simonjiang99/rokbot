@@ -98,8 +98,12 @@ enum InlineBotMentionHelper {
 @MainActor
 enum MarkdownInlineAttributedBuilder {
     private final class AttributedBox: NSObject {
+        let source: String
         let value: AttributedString
-        init(_ value: AttributedString) { self.value = value }
+        init(source: String, value: AttributedString) {
+            self.source = source
+            self.value = value
+        }
     }
 
     private static let cache: NSCache<NSString, AttributedBox> = {
@@ -137,14 +141,15 @@ enum MarkdownInlineAttributedBuilder {
         knownBots: [AgentSummary] = [],
         findQuery: String = "",
         isActiveFindEntry: Bool = false,
-        activeFindOccurrence: Int = 0
+        activeFindOccurrence: Int = 0,
+        cacheable: Bool = true
     ) -> AttributedString {
         let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let (sortedBotsList, currentBotsRev) = markdown.contains("@") ? sortedBots(for: knownBots) : ([], 0)
         let cacheKey: NSString?
-        if markdown.count <= 12000 && !isActiveFindEntry {
-            cacheKey = "\(p.isDark ? 1 : 0)|\(Int(fontSize * 10))|\(currentBotsRev)|\(q)|\(markdown)" as NSString
-            if let hit = cache.object(forKey: cacheKey!) {
+        if cacheable && markdown.count <= 12000 && !isActiveFindEntry {
+            cacheKey = "\(p.isDark ? 1 : 0)|\(Int(fontSize * 10))|\(currentBotsRev)|\(q)|\(markdown.count):\(MarkdownBlockParser.fastHash64(markdown))" as NSString
+            if let hit = cache.object(forKey: cacheKey!), hit.source == markdown {
                 return hit.value
             }
         } else {
@@ -161,14 +166,15 @@ enum MarkdownInlineAttributedBuilder {
                 mathAttr.foregroundColor = p.textPrimary
                 combined.append(mathAttr)
             } else {
+                let processed = linkifyPluginPaths(in: seg.text, isChinese: L10n.isChinese)
                 var attr: AttributedString
                 if let parsed = try? AttributedString(
-                    markdown: seg.text,
+                    markdown: processed,
                     options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
                 ) {
                     attr = parsed
                 } else {
-                    attr = AttributedString(seg.text)
+                    attr = AttributedString(processed)
                 }
                 for run in attr.runs {
                     if run.inlinePresentationIntent?.contains(.code) == true {
@@ -201,9 +207,77 @@ enum MarkdownInlineAttributedBuilder {
             )
         }
         if let cacheKey {
-            cache.setObject(AttributedBox(combined), forKey: cacheKey)
+            cache.setObject(AttributedBox(source: markdown, value: combined), forKey: cacheKey)
         }
         return combined
+    }
+
+    private static let pluginPathRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"`(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[^\s`]+)?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[^\s`]+)?)`|(?<![A-Za-z0-9_/\(\[`=])(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*[A-Za-z0-9/_~%-])?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*[A-Za-z0-9/_~%-])?)"#
+    )
+
+    private static let pluginConvRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"/c/([A-Za-z0-9_-]{6,})"#
+    )
+
+    static func formatFriendlyPluginLabel(for rawPath: String, isChinese: Bool) -> String {
+        let segs = rawPath.split(separator: "/").map(String.init)
+        let pluginId: String = {
+            if segs.count >= 2 && (segs[0] == "plugins" || segs[0] == "plugin-ui") { return segs[1] }
+            if segs.count >= 4 && segs[0] == "local" && segs[1] == "plugins" && segs[3] == "ui" { return segs[2] }
+            return "plugin"
+        }()
+        let base: String = {
+            switch pluginId {
+            case "agy-remote": return isChinese ? "反重力远程" : "Antigravity Remote"
+            case "coding-workbench": return isChinese ? "编码工作台" : "Coding Workbench"
+            default: return pluginId
+            }
+        }()
+        if let convRegex = pluginConvRegex,
+           let m = convRegex.firstMatch(in: rawPath, range: NSRange(rawPath.startIndex..., in: rawPath)),
+           let r = Range(m.range(at: 1), in: rawPath) {
+            return "\(base) · \(String(rawPath[r].prefix(8)))"
+        }
+        return base
+    }
+
+    static func linkifyPluginPaths(in text: String, isChinese: Bool) -> String {
+        guard text.contains("/plugins/") || text.contains("/plugin-ui/") || text.contains("/local/plugins/"),
+              let regex = pluginPathRegex else {
+            return text
+        }
+        let nsRange = NSRange(text.startIndex..., in: text)
+        let matches = regex.matches(in: text, range: nsRange)
+        if matches.isEmpty { return text }
+        var out = text
+        for m in matches.reversed() {
+            let pathRange = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
+            guard let fullR = Range(m.range, in: out),
+                  let pathR = Range(pathRange, in: out) else { continue }
+            // Skip if already the URL destination of a markdown link `](`
+            if fullR.lowerBound > out.startIndex {
+                let prev = out[out.index(before: fullR.lowerBound)]
+                if prev == "(" || prev == "[" { continue }
+            }
+            let rawMatched = String(out[pathR])
+            let trailingSet = CharacterSet(charactersIn: ".,;:)。，；：）")
+            var cleanEnd = rawMatched.endIndex
+            while cleanEnd > rawMatched.startIndex {
+                let prev = rawMatched.index(before: cleanEnd)
+                if rawMatched[prev].unicodeScalars.allSatisfy({ trailingSet.contains($0) }) {
+                    cleanEnd = prev
+                } else {
+                    break
+                }
+            }
+            let rawPath = String(rawMatched[..<cleanEnd])
+            let trailing = m.range(at: 1).location != NSNotFound ? "" : String(rawMatched[cleanEnd...])
+            guard !rawPath.isEmpty else { continue }
+            let label = formatFriendlyPluginLabel(for: rawPath, isChinese: isChinese)
+            out.replaceSubrange(fullR, with: "[\(label)](\(rawPath))\(trailing)")
+        }
+        return out
     }
 
     private static let bareUrlDetector: NSDataDetector? = try? NSDataDetector(
@@ -231,8 +305,10 @@ enum MarkdownInlineAttributedBuilder {
                       let localRange = Range(m.range, in: slice) else { continue }
                 let startOff = runOffset + slice.distance(from: slice.startIndex, to: localRange.lowerBound)
                 let endOff = runOffset + slice.distance(from: slice.startIndex, to: localRange.upperBound)
-                let globalStart = plain.index(plain.startIndex, offsetBy: startOff)
-                let globalEnd = plain.index(plain.startIndex, offsetBy: endOff)
+                guard startOff >= 0, endOff > startOff,
+                      let globalStart = plain.index(plain.startIndex, offsetBy: startOff, limitedBy: plain.endIndex),
+                      let globalEnd = plain.index(plain.startIndex, offsetBy: endOff, limitedBy: plain.endIndex),
+                      globalStart < globalEnd else { continue }
                 updates.append((globalStart..<globalEnd, url))
             }
         }
@@ -271,18 +347,20 @@ struct MarkdownRenderer: View {
     var onTapBotMention: ((AgentSummary) -> Void)? = nil
     var onOpenDeepLink: ((URL) -> Void)? = nil
     var onTableDragActive: ((Bool) -> Void)? = nil
+    var cacheable: Bool = true
+    var compact: Bool = false
 
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let p = RokBotPalette.forScheme(scheme)
-        let allBlocks = preparsedBlocks ?? MarkdownBlockParser.parse(text)
+        let allBlocks = preparsedBlocks ?? MarkdownBlockParser.parse(text, cacheable: cacheable)
         let blocks = excludeTables ? allBlocks.filter {
             if case .table = $0 { return false }
             return true
         } : allBlocks
 
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
             ForEach(blocks) { block in
                 renderBlock(block, palette: p)
             }
@@ -309,6 +387,13 @@ struct MarkdownRenderer: View {
                 onOpenDeepLink(url)
                 return .handled
             }
+            if url.scheme == nil,
+               (url.path.hasPrefix("/plugins/") || url.path.hasPrefix("/plugin-ui/") || url.path.hasPrefix("/local/plugins/")),
+               let onOpenDeepLink {
+                RokBotHaptics.lightClick()
+                onOpenDeepLink(url)
+                return .handled
+            }
             return .systemAction
         })
     }
@@ -325,25 +410,27 @@ struct MarkdownRenderer: View {
                 .padding(.top, level <= 3 ? 4 : 2)
 
         case .paragraph(_, let content):
-            inlineText(content, palette: p, fontSize: 17.5)
-                .font(.system(size: 17.5))
-                .lineSpacing(5)
+            let bodySize: CGFloat = compact ? 13.5 : 17.5
+            inlineText(content, palette: p, fontSize: bodySize)
+                .font(.system(size: bodySize))
+                .lineSpacing(compact ? 3 : 5)
                 .foregroundStyle(textColor)
                 .tint(accentColor)
                 .frame(maxWidth: wrapContentWidth ? nil : .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
 
         case .bulletList(_, let items):
-            VStack(alignment: .leading, spacing: 5) {
+            let itemSize: CGFloat = compact ? 13.5 : 17
+            VStack(alignment: .leading, spacing: compact ? 4 : 5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .top, spacing: 9) {
                         Circle()
                             .fill(p.textMuted)
                             .frame(width: 5, height: 5)
-                            .padding(.top, 9)
-                        inlineText(item, palette: p, fontSize: 17)
-                            .font(.system(size: 17))
-                            .lineSpacing(4)
+                            .padding(.top, compact ? 7 : 9)
+                        inlineText(item, palette: p, fontSize: itemSize)
+                            .font(.system(size: itemSize))
+                            .lineSpacing(compact ? 2.5 : 4)
                             .foregroundStyle(textColor)
                             .tint(accentColor)
                             .frame(maxWidth: wrapContentWidth ? nil : .infinity, alignment: .leading)
@@ -354,18 +441,20 @@ struct MarkdownRenderer: View {
             .frame(maxWidth: wrapContentWidth ? nil : .infinity, alignment: .leading)
 
         case .orderedList(_, let items):
-            VStack(alignment: .leading, spacing: 5) {
+            let itemSize: CGFloat = compact ? 13.5 : 17
+            let numSize: CGFloat = compact ? 13 : 15
+            VStack(alignment: .leading, spacing: compact ? 4 : 5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .top, spacing: 8) {
                         Text("\(item.number).")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: numSize, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(p.textMuted)
                             .frame(minWidth: 20, alignment: .trailing)
                             .padding(.top, 1.5)
-                        inlineText(item.content, palette: p, fontSize: 17)
-                            .font(.system(size: 17))
-                            .lineSpacing(4)
+                        inlineText(item.content, palette: p, fontSize: itemSize)
+                            .font(.system(size: itemSize))
+                            .lineSpacing(compact ? 2.5 : 4)
                             .foregroundStyle(textColor)
                             .tint(accentColor)
                             .frame(maxWidth: wrapContentWidth ? nil : .infinity, alignment: .leading)
@@ -376,17 +465,20 @@ struct MarkdownRenderer: View {
             .frame(maxWidth: wrapContentWidth ? nil : .infinity, alignment: .leading)
 
         case .nestedList(_, let items):
-            VStack(alignment: .leading, spacing: 5) {
+            let itemSize: CGFloat = compact ? 13.5 : 17
+            let numSize: CGFloat = compact ? 13 : 15
+            let taskIconSize: CGFloat = compact ? 14 : 16
+            VStack(alignment: .leading, spacing: compact ? 4 : 5) {
                 ForEach(items) { item in
                     HStack(alignment: .top, spacing: 8) {
                         if item.isTask {
                             Image(systemName: item.isChecked ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: taskIconSize, weight: .semibold))
                                 .foregroundStyle(item.isChecked ? accentColor : p.textMuted)
                                 .padding(.top, 3)
                         } else if item.isOrdered {
                             Text("\(item.number ?? 1).")
-                                .font(.system(size: 15, weight: .medium))
+                                .font(.system(size: numSize, weight: .medium))
                                 .monospacedDigit()
                                 .foregroundStyle(p.textMuted)
                                 .frame(minWidth: 20, alignment: .trailing)
@@ -395,11 +487,11 @@ struct MarkdownRenderer: View {
                             Circle()
                                 .fill(item.indentLevel > 0 ? p.textMuted.opacity(0.68) : p.textMuted)
                                 .frame(width: 5, height: 5)
-                                .padding(.top, 9)
+                                .padding(.top, compact ? 7 : 9)
                         }
-                        inlineText(item.content, palette: p, fontSize: 17)
-                            .font(.system(size: 17))
-                            .lineSpacing(4)
+                        inlineText(item.content, palette: p, fontSize: itemSize)
+                            .font(.system(size: itemSize))
+                            .lineSpacing(compact ? 2.5 : 4)
                             .strikethrough(item.isTask && item.isChecked, color: textColor.opacity(0.45))
                             .foregroundStyle(item.isTask && item.isChecked ? textColor.opacity(0.65) : textColor)
                             .tint(accentColor)
@@ -412,16 +504,18 @@ struct MarkdownRenderer: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .taskList(_, let items):
-            VStack(alignment: .leading, spacing: 6) {
+            let itemSize: CGFloat = compact ? 13.5 : 17
+            let taskIconSize: CGFloat = compact ? 14 : 16
+            VStack(alignment: .leading, spacing: compact ? 5 : 6) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .top, spacing: 9) {
                         Image(systemName: item.isChecked ? "checkmark.square.fill" : "square")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: taskIconSize, weight: .semibold))
                             .foregroundStyle(item.isChecked ? accentColor : p.textMuted)
                             .padding(.top, 3)
-                        inlineText(item.content, palette: p, fontSize: 17)
-                            .font(.system(size: 17))
-                            .lineSpacing(4)
+                        inlineText(item.content, palette: p, fontSize: itemSize)
+                            .font(.system(size: itemSize))
+                            .lineSpacing(compact ? 2.5 : 4)
                             .strikethrough(item.isChecked, color: textColor.opacity(0.45))
                             .foregroundStyle(item.isChecked ? textColor.opacity(0.65) : textColor)
                             .tint(accentColor)
@@ -435,15 +529,16 @@ struct MarkdownRenderer: View {
         case .quote(_, let content):
             // Clean nested blockquote: 2pt textTertiary bar, NO box
             let innerBlocks = MarkdownBlockParser.parse(content)
+            let quoteSize: CGFloat = compact ? 13 : 16
             HStack(alignment: .top, spacing: 10) {
                 RoundedRectangle(cornerRadius: 1, style: .continuous)
                     .fill(p.textMuted.opacity(0.72))
                     .frame(width: 2)
                 VStack(alignment: .leading, spacing: 6) {
                     if innerBlocks.count == 1, case .paragraph(_, let single) = innerBlocks[0] {
-                        inlineText(single, palette: p, fontSize: 16)
-                            .font(.system(size: 16))
-                            .lineSpacing(3.5)
+                        inlineText(single, palette: p, fontSize: quoteSize)
+                            .font(.system(size: quoteSize))
+                            .lineSpacing(compact ? 2.5 : 3.5)
                             .foregroundStyle(textColor.opacity(0.84))
                             .tint(accentColor)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -463,7 +558,8 @@ struct MarkdownRenderer: View {
                                 knownBots: knownBots,
                                 onTapBotMention: onTapBotMention,
                                 onOpenDeepLink: onOpenDeepLink,
-                                onTableDragActive: onTableDragActive
+                                onTableDragActive: onTableDragActive,
+                                compact: compact
                             )
                         }
                     }
@@ -530,6 +626,13 @@ struct MarkdownRenderer: View {
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
+        if compact {
+            switch level {
+            case 1, 2, 3: return 15.5
+            case 4: return 14.5
+            default: return 13.5
+            }
+        }
         switch level {
         case 1, 2, 3: return 20
         case 4: return 17
@@ -546,7 +649,8 @@ struct MarkdownRenderer: View {
             knownBots: knownBots,
             findQuery: findQuery,
             isActiveFindEntry: isActiveFindEntry,
-            activeFindOccurrence: activeFindOccurrence
+            activeFindOccurrence: activeFindOccurrence,
+            cacheable: cacheable
         )
         if InlineLinkRichText.hasHttpLinks(in: attr) {
             InlineLinkRichText(attributed: attr, palette: p)
@@ -811,6 +915,8 @@ private struct InlineLinkRichText: View {
 
         combined
             .task(id: "\(urls.map(\.absoluteString).joined(separator: "|"))#\(cachedCountAtRender)") {
+                await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 180_000_000)
+                guard !Task.isCancelled else { return }
                 let fetched = await store.prefetchAndNotify(urls: urls)
                 let cachedCountAfter = urls.reduce(0) { $0 + (store.cachedIcon(for: $1) != nil ? 1 : 0) }
                 if fetched || cachedCountAfter != cachedCountAtRender {
@@ -1277,12 +1383,22 @@ struct StandaloneMarkdownTableCard: View {
             .background(
                 GeometryReader { geo in
                     Color.clear
-                        .onAppear { viewportWidth = geo.size.width }
-                        .onChange(of: geo.size.width) { _, w in viewportWidth = w }
+                        .onAppear {
+                            if abs(geo.size.width - viewportWidth) > 1 {
+                                viewportWidth = geo.size.width
+                            }
+                        }
+                        .onChange(of: geo.size.width) { _, w in
+                            if abs(w - viewportWidth) > 1 {
+                                viewportWidth = w
+                            }
+                        }
                 }
             )
             .onPreferenceChange(TableScrollMetricsKey.self) { metrics in
-                contentMetrics = metrics
+                if abs(metrics.minX - contentMetrics.minX) > 2 || abs(metrics.width - contentMetrics.width) > 1 {
+                    contentMetrics = metrics
+                }
             }
 
             // 26 x 4pt live bottom scroll track cue

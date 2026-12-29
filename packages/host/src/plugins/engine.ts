@@ -5,7 +5,7 @@ import path from 'node:path';
 import { assertSafeFetchUrl } from '../connectors/local-mcp.js';
 import type { EventBus } from '../events/bus.js';
 import type { McpStore } from '../mcp/store.js';
-import type { ToolExecutionResult } from '../kernel/tools.js';
+import type { ToolExecutionResult } from '../kernel/tools/result.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound } from '../util/http.js';
@@ -88,9 +88,11 @@ import {
   validatePluginManifest,
   type I18nText,
   type InstalledPluginRecord,
+  type UiTicketEntry,
   type MarketplacePluginItem,
   type PluginActionResult,
   type PluginManifest,
+  type PluginMemoryProviderDef,
   type PluginRuntimeDeepLink,
   type PluginRuntimePayload,
   type PluginRuntimeSlotItem,
@@ -101,12 +103,6 @@ import {
 } from './types.js';
 
 const UI_TICKET_TTL_MS = 5 * 60_000;
-
-interface UiTicketEntry {
-  pluginId: string;
-  userId: string;
-  expiresAtMs: number;
-}
 
 const REMOVED_LEGACY_PLUGIN_IDS = [
   'ui-aurora-theme',
@@ -843,6 +839,26 @@ export class PluginEngine {
     return out;
   }
 
+  listEnabledMemoryProviderPlugins(): Array<{ plugin: InstalledPluginRecord; def: PluginMemoryProviderDef }> {
+    const out: Array<{ plugin: InstalledPluginRecord; def: PluginMemoryProviderDef }> = [];
+    for (const p of this.listInstalled()) {
+      if (!p.enabled) continue;
+      const def = p.manifest?.memoryProvider;
+      if (!def || !def.endpoints?.recall?.path) continue;
+      out.push({ plugin: p, def });
+    }
+    return out;
+  }
+
+  getMemoryProviderPlugin(pluginId: string): { plugin: InstalledPluginRecord; def: PluginMemoryProviderDef } | null {
+    if (!pluginId) return null;
+    const p = this.getInstalled(pluginId);
+    if (!p || !p.enabled) return null;
+    const def = p.manifest?.memoryProvider;
+    if (!def || !def.endpoints?.recall?.path) return null;
+    return { plugin: p, def };
+  }
+
   togglePlugin(pluginId: string, enabled: boolean): InstalledPluginRecord {
     const existing = this.getInstalled(pluginId);
     if (!existing) throw notFound(`plugin not found: ${pluginId}`);
@@ -1048,6 +1064,18 @@ export class PluginEngine {
 
     workbenchTabs.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
 
+    const mountedPlugins = enabledPlugins.map((p) => ({
+      id: p.id,
+      mountPrefix: p.id === 'coding-workbench' || p.id === 'agy-remote' ? `/plugins/${p.id}` : `/plugin-ui/${encodeURIComponent(p.id)}`,
+      hasUi: Boolean(p.hasUi),
+      capabilities: {
+        workbenchTabs: (p.manifest?.ui?.workbenchTabs?.length ?? 0) > 0,
+        deepLinks: this.collectPluginDeepLinks(p).length > 0,
+        tools: (p.manifest?.tools?.length ?? 0) > 0,
+        slashCommands: (p.manifest?.slashCommands?.length ?? 0) > 0,
+      },
+    }));
+
     return {
       ok: true,
       themeTokens,
@@ -1057,7 +1085,8 @@ export class PluginEngine {
       slashCommands,
       tools,
       plugins: enabledPlugins,
-    };
+      mountedPlugins,
+    } as PluginRuntimePayload;
   }
 
   getEffectiveUserPlugins(): Array<{
@@ -2676,7 +2705,9 @@ export class PluginEngine {
     const url =
       cleanId === AGY_REMOTE_PLUGIN_ID
         ? `${AGY_REMOTE_MOUNT_PREFIX}/?ticket=${ticket}`
-        : `/plugin-ui/${encodeURIComponent(cleanId)}/?ticket=${ticket}`;
+        : cleanId === CODING_WORKBENCH_PLUGIN_ID
+          ? `${CODING_WORKBENCH_MOUNT_PREFIX}/?ticket=${ticket}`
+          : `/plugin-ui/${encodeURIComponent(cleanId)}/?ticket=${ticket}`;
     return {
       ticket,
       url,

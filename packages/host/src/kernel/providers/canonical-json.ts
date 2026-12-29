@@ -17,39 +17,136 @@ export function canonicalJsonStringify(value: unknown): string {
   return JSON.stringify(canonicalizeJson(value));
 }
 
-/** Return a shallow copy of tools sorted deterministically by name with canonicalized parameter schemas. */
-export function sortToolsDeterministically(tools: readonly ToolSpec[]): ToolSpec[] {
-  return tools
-    .map((t) => ({
-      ...t,
-      parameters: canonicalizeJson(t.parameters) as Record<string, unknown>,
-    }))
-    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+interface ToolCatalog {
+  lastSelection?: { input: ToolSpec[]; wire: ToolSpec[]; order?: 'session' };
+}
+
+// Keep one canonical selection per immutable catalog. The kernel partitions
+// catalogs into new arrays and providers receive those subsets independently.
+const catalogs = new WeakMap<ToolSpec, ToolCatalog>();
+const schemas = new WeakMap<ToolSpec['parameters'], ToolSpec['parameters']>();
+const canonicalSchemas = new WeakMap<ToolSpec['parameters'], ToolSpec['parameters']>();
+
+function freezeTree<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeTree(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** Isolate callers from mutable plugin inputs without copying built-in schemas per agent. */
+export function snapshotToolCatalog(tools: readonly ToolSpec[]): ToolSpec[] {
+  const catalog: ToolCatalog = {};
+  return tools.map((tool) => {
+    const dynamic = tool.source === 'plugin' || tool.source === 'connector';
+    let parameters = dynamic ? undefined : schemas.get(tool.parameters);
+    if (!parameters) {
+      parameters = freezeTree(structuredClone(tool.parameters));
+      if (!dynamic) schemas.set(tool.parameters, parameters);
+    }
+    const snapshot = Object.freeze({ ...tool, parameters });
+    catalogs.set(snapshot, catalog);
+    return snapshot;
+  });
+}
+
+function wireParameters(tool: ToolSpec): ToolSpec['parameters'] {
+  const schema = tool.parameters;
+  if (!catalogs.has(tool) || !schema || typeof schema !== 'object') {
+    return canonicalizeJson(schema) as ToolSpec['parameters'];
+  }
+  let canonical = canonicalSchemas.get(schema);
+  if (!canonical) {
+    canonical = freezeTree(canonicalizeJson(schema) as ToolSpec['parameters']);
+    canonicalSchemas.set(schema, canonical);
+  }
+  return canonical;
+}
+
+/** Standalone callers get name order. Host selections already have a canonical
+ * base followed by explicitly activated tools in session order. */
+export function sortToolsDeterministically(tools: readonly ToolSpec[], order?: 'session'): ToolSpec[] {
+  const catalog = tools.length ? catalogs.get(tools[0]!) : undefined;
+  const previous = catalog?.lastSelection;
+  if (previous && previous.order === order && previous.input.length === tools.length &&
+      tools.every((t, i) => t === previous.input[i])) {
+    return previous.wire.slice();
+  }
+  const wire = tools.map(t => ({
+    name: t.name,
+    description: t.description,
+    parameters: wireParameters(t),
+  }));
+  if (!order) wire.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  // Arbitrary caller-supplied schemas may mutate between serializations.
+  if (catalog && tools.every((t) => catalogs.get(t) === catalog)) {
+    catalog.lastSelection = { input: tools.slice(), wire: freezeTree(wire), order };
+    return wire.slice();
+  }
+  return wire;
 }
 
 /**
  * Derive a stable prompt-cache routing key bound to the conversation/agent when metadata carries `agentId`,
  * falling back to hashing the first user message when called without session metadata.
  */
+function buildSessionScopeTuple(
+  model: string,
+  instructions: string | undefined,
+  inputFirstUser: unknown,
+  metadata?: Record<string, unknown>,
+): unknown[] {
+  const agentId = typeof metadata?.agentId === 'string' ? metadata.agentId.trim() : '';
+  if (agentId) {
+    const botId = typeof metadata?.botId === 'string' ? metadata.botId : '';
+    const mode = metadata?.voiceCall ? 'voice' : 'chat';
+    const subagentId =
+      metadata?.forkShareParentCache === true
+        ? ''
+        : typeof metadata?.subagentId === 'string'
+          ? metadata.subagentId.trim()
+          : '';
+    return subagentId
+      ? [model, agentId, botId, mode, subagentId, instructions ?? '']
+      : [model, agentId, botId, mode, instructions ?? ''];
+  }
+  return [model, instructions ?? '', inputFirstUser ?? null];
+}
+
 export function computeSessionPromptCacheKey(
   model: string,
   instructions: string | undefined,
   inputFirstUser: unknown,
   metadata?: Record<string, unknown>,
 ): string {
-  const agentId = typeof metadata?.agentId === 'string' ? metadata.agentId.trim() : '';
-  if (agentId) {
-    const botId = typeof metadata?.botId === 'string' ? metadata.botId : '';
-    const mode = metadata?.voiceCall ? 'voice' : 'chat';
-    return createHash('sha256')
-      .update(JSON.stringify([model, agentId, botId, mode, instructions ?? '']))
-      .digest('hex')
-      .slice(0, 48);
-  }
   return createHash('sha256')
-    .update(JSON.stringify([model, instructions ?? '', inputFirstUser ?? null]))
+    .update(JSON.stringify(buildSessionScopeTuple(model, instructions, inputFirstUser, metadata)))
     .digest('hex')
     .slice(0, 48);
+}
+
+/**
+ * Derive a deterministic RFC-4122 UUID v4-formatted session ID for Codex backend affinity
+ * (`session-id` / `session_id` / `prompt_cache_key`), matching Codex CLI's UUID ThreadId format.
+ */
+export function computeCodexSessionId(
+  model: string,
+  instructions: string | undefined,
+  inputFirstUser: unknown,
+  metadata?: Record<string, unknown>,
+): string {
+  const buf = Buffer.from(
+    createHash('sha256')
+      .update(JSON.stringify(buildSessionScopeTuple(model, instructions, inputFirstUser, metadata)))
+      .digest()
+      .subarray(0, 16),
+  );
+  // Set RFC-4122 version 4 and variant 10xx bits for strict UUID validators.
+  buf[6] = (buf[6]! & 0x0f) | 0x40;
+  buf[8] = (buf[8]! & 0x3f) | 0x80;
+  const hex = buf.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 export function isLoopbackBaseUrl(baseUrl: string): boolean {

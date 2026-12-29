@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { AuthService, WEB_COOKIE_NAME, type AuthContext } from '../auth/service.js';
-import { BoxManager, type BoxMode } from '../box/client.js';
+import { BoxManager, type BoxMode, type HostWorkspaceIsolationMode } from '../box/client.js';
 import { HOST_LOCAL_COMPUTER_ID, HostCuaExecutor } from '../box/host-cua-driver.js';
 import { detectHostGuiCapabilities } from '../box/host-os-drivers.js';
 import { BoxUpdaterService } from '../box/updater.js';
@@ -91,6 +91,7 @@ import { handlePublicFederationIncoming } from './federation.js';
 import { renderInvitePageHtml, resolveInviteToken, type InviteTokenRecord } from './invite-page.js';
 import { LinkPreviewService, type DnsLookupFn } from './link-preview.js';
 import { LocalExecBridge } from './local-exec.js';
+import type { HotReloadResult, HotReloadScope } from './hot-reload.js';
 import { handleLocalRoute } from './local-routes.js';
 import { handlePublicMigrationInbox } from './migrate.js';
 import { HOST_BOOT_ID, HOST_VERSION, RpcRouter } from './rpc.js';
@@ -166,6 +167,7 @@ export interface HostServerOptions {
   boxDesktopVncUrl?: string;
   boxToken?: string;
   hostBoxWorkspaceDir?: string;
+  hostBoxWorkspaceIsolation?: HostWorkspaceIsolationMode;
   hostBoxAllowedRoots?: string[];
   hostBoxFullFs?: boolean;
   hostBoxGuiEnabled?: boolean;
@@ -185,21 +187,7 @@ export interface HostServerOptions {
   }) => void;
 }
 
-export type HotReloadScope = 'all' | 'models' | 'api' | 'media';
-
-export interface HotReloadResult {
-  ok: true;
-  pid: number;
-  uptimeSec: number;
-  scope: HotReloadScope;
-  changedAgentId?: string;
-  reload?: {
-    revision: string;
-    status: string;
-    error: string | null;
-    updatedAt: string;
-  };
-}
+export type { HotReloadResult, HotReloadScope } from './hot-reload.js';
 
 export class HostServer {
   readonly db: HostDatabase;
@@ -246,6 +234,8 @@ export class HostServer {
   readonly rpc: RpcRouter;
   readonly httpServer: http.Server;
 
+  private readonly oauthResolverToken: symbol;
+  private readonly mediaResolverToken: symbol;
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly webDistDir: string;
@@ -305,13 +295,6 @@ export class HostServer {
     this.router.setMagpiePlugins(this.magpiePlugins);
     this.oauthQuota = new OAuthQuotaService(this.db, this.modelOAuth, opts.fetchImpl, this.magpiePlugins);
     this.providerPlugins = new ProviderPluginManager(this.db, opts.fetchImpl);
-    registerExternalOAuthResolver(this.db.dataDir, (accountId) =>
-      this.modelOAuth.resolveAccessTokenWithMeta(accountId),
-    );
-    registerExternalAdminMediaResolver(
-      this.db.dataDir,
-      buildExternalAdminMediaResolver(this.db),
-    );
     this.boxManager = new BoxManager(this.db, {
       boxMode: opts.boxMode,
       defaultExecUrl: opts.boxExecUrl,
@@ -320,6 +303,7 @@ export class HostServer {
       defaultDesktopVncUrl: opts.boxDesktopVncUrl,
       defaultBoxToken: opts.boxToken,
       hostWorkspaceDir: opts.hostBoxWorkspaceDir,
+      hostWorkspaceIsolation: opts.hostBoxWorkspaceIsolation,
       hostAllowedRoots: opts.hostBoxAllowedRoots,
       hostFullFs: opts.hostBoxFullFs,
       hostGuiEnabled: opts.hostBoxGuiEnabled,
@@ -399,7 +383,7 @@ export class HostServer {
           lastSeenAtMs: Date.now(),
         };
       },
-      execute: (action, args, timeoutMs) => hostCuaExecutor.execute(action, args, timeoutMs),
+      execute: (action, args, timeoutMs, options) => hostCuaExecutor.execute(action, args, timeoutMs, options),
       emergencyStop: (reason) => hostCuaExecutor.emergencyStop(reason),
       resetEmergencyStop: () => hostCuaExecutor.resetEmergencyStop(),
     });
@@ -429,6 +413,7 @@ export class HostServer {
           clientNonce: uuid(),
           prompt,
           recordHabit: false,
+          role: 'automation',
         });
       } else if (ag.isGroup) {
         const name = this.scheduler.getAutomation(agentId, automationId)?.name;
@@ -444,6 +429,7 @@ export class HostServer {
     this.kernel.setVoiceMainThreadNoticeHandler((notice) => this.voice.notifyMainThreadEvent(notice));
     this.kernel.tools.setHooks({
       transferVoiceCallFn: (p) => this.voice.transferCallForAgent(p),
+      endVoiceCallFn: (p) => this.voice.endCallForAgent(p),
       initiateIncomingCallFn: (p) => this.voice.initiateIncomingCall(p),
     });
     this.vnc = new VncProxy(this.boxManager, this.db);
@@ -778,6 +764,14 @@ export class HostServer {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();
     });
+
+    this.oauthResolverToken = registerExternalOAuthResolver(this.db.dataDir, (accountId, opts) =>
+      this.modelOAuth.resolveAccessTokenWithMeta(accountId, opts),
+    );
+    this.mediaResolverToken = registerExternalAdminMediaResolver(
+      this.db.dataDir,
+      buildExternalAdminMediaResolver(this.db),
+    );
   }
 
   get port(): number {
@@ -891,14 +885,18 @@ export class HostServer {
           const recoveredAtMs = Date.now();
           const trigger = () => {
             if (!this.db.db.open || this.kernel.pendingWorkLedger.shuttingDown) return;
-            if (this.recoveryResumeDelayMs > 0) {
-              if (this.kernel.isAgentBusy(agentId)) return;
+            // A pending user admission is a durable obligation. Queue it even if
+            // another turn arrived while the recovery timer was outstanding.
+            if (this.recoveryResumeDelayMs > 0 && !interruptedEntries.some((e) => e.admitted)) {
               const newerUser = this.db.db
                 .prepare(
                   "SELECT 1 FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND kind = 'message' AND timestamp_ms > ? AND payload_json LIKE '%\"role\":\"user\"%' LIMIT 1",
                 )
                 .get(agentId, recoveredAtMs);
-              if (newerUser) return;
+              if (newerUser || this.kernel.isAgentBusy(agentId)) {
+                this.kernel.pendingWorkLedger.finishRecovery(interruptedEntries);
+                return;
+              }
             }
             console.log(
               `[rokbot-host] Resuming interrupted work for agent ${agentId} (attempt ${resumeAttempts}/${DEFAULT_MAX_RESUME_ATTEMPTS})`,
@@ -906,8 +904,9 @@ export class HostServer {
             void this.kernel.runHiddenTurn(agentId, userId, prompt, {
               role,
               resumeAttempts,
+              recoveredEntries: interruptedEntries,
               ...(groupSpeakerIds.length > 0 ? { groupSpeakerIds } : {}),
-            });
+            }).catch((err) => console.warn(`[rokbot-host] Failed to resume ${agentId}:`, err));
           };
           if (this.recoveryResumeDelayMs <= 0) {
             trigger();
@@ -965,8 +964,8 @@ export class HostServer {
     this.workbenchBridge.stop();
     await this.tailcat.close().catch(() => {});
     this.modelOAuth.close();
-    unregisterExternalOAuthResolver(this.db.dataDir);
-    unregisterExternalAdminMediaResolver(this.db.dataDir);
+    unregisterExternalOAuthResolver(this.db.dataDir, this.oauthResolverToken);
+    unregisterExternalAdminMediaResolver(this.db.dataDir, this.mediaResolverToken);
     this.workbenchRuntime.tunnelHub.closeAll();
     this.agyRuntime.tunnelHub.closeAll();
     this.agyRuntime.tailcatForwarder.closeAll();
@@ -1007,6 +1006,7 @@ export class HostServer {
       hardTimeout = setTimeout(done, 3_000);
       hardTimeout.unref?.();
     });
+    this.boxManager.releaseAllHostClients();
     this.db.close();
   }
 

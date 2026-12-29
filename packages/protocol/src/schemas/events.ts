@@ -37,6 +37,13 @@ export const SseChannelSchema = z.enum([
   'profile',
   'notifications-read',
   'app-update',
+  'web-updated',
+  'host-updating',
+  'desktop-update-status',
+  'desktop-update-command',
+  'box-updating',
+  'agents-changed',
+  'memory-updated',
 ]);
 export type SseChannel = z.infer<typeof SseChannelSchema>;
 export const SseEventTypeSchema = SseChannelSchema;
@@ -88,6 +95,16 @@ export const HostSseEnvelopeSchema = z.discriminatedUnion('channel', [
     channel: z.literal('agent-deleted'),
     payload: z.object({
       id: z.string().min(1),
+    }).passthrough(),
+  }),
+  z.object({
+    channel: z.literal('memory-updated'),
+    payload: z.object({
+      agentId: optNullableStr(),
+      userId: optNullableStr(),
+      scope: z.string().optional(),
+      action: z.string().optional(),
+      source: z.string().optional(),
     }).passthrough(),
   }),
   z.object({
@@ -273,6 +290,30 @@ export const HostSseEnvelopeSchema = z.discriminatedUnion('channel', [
   }),
   z.object({
     channel: z.literal('app-update'),
+    payload: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    channel: z.literal('web-updated'),
+    payload: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    channel: z.literal('host-updating'),
+    payload: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    channel: z.literal('desktop-update-status'),
+    payload: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    channel: z.literal('desktop-update-command'),
+    payload: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    channel: z.literal('box-updating'),
+    payload: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    channel: z.literal('agents-changed'),
     payload: z.record(z.string(), z.unknown()).optional(),
   }),
 ]);
