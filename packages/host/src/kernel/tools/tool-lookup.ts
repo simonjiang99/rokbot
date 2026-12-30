@@ -1,11 +1,14 @@
 import type { BotToolPermissions, ToolPermissionLevel } from '@rokbot/protocol';
+import type { ResolvedAgentBox } from '../../box/client.js';
 import { HOST_LOCAL_COMPUTER_ID } from '../../box/host-cua-driver.js';
 import { getHostGuiCapabilityRevision } from '../../box/host-os-drivers.js';
+import { disambiguateToolName, isValidToolFunctionName, sanitizeConnectorToolName } from '../../connectors/tool-names.js';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { observeToolPolicyRevision, prepareToolCallerLookup } from '../../storage/tool-policy-revision.js';
 import { COMPUTER_DRIVER_TOOL_NAME, COMPUTER_DRIVER_TOOL_SPEC, NATIVE_COMPUTER_TOOLS } from '../computer-tools.js';
+import { hasFileOnlyWorkspace } from '../engine/deferred-tools.js';
 import { isOasisAvailable } from '../oasis-browser.js';
-import { resolveEffectiveProactiveCallEnabled } from '../proactive.js';
+import { isCallUserPermitted } from '../proactive.js';
 import { snapshotToolCatalog } from '../providers/canonical-json.js';
 import type { ToolSpec } from '../providers/types.js';
 import {
@@ -15,7 +18,7 @@ import {
 import { KERNEL_TOOL_SPECS } from './specs.js';
 import { DEMO_ONLY_TOOL_NAMES, type ToolRunnerAccess } from './types.js';
 
-type LookupOptions = { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean };
+type LookupOptions = { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean; proactiveTurn?: boolean };
 
 const OASIS_TOOL_NAMES = new Set(['oasis_browse', 'oasis_act', 'oasis_print_pdf', 'oasis_render_png']);
 
@@ -36,22 +39,43 @@ function listingCapabilities(
   } as const;
 }
 
+function resolveBoxComputerId(
+  resolvedBox: ResolvedAgentBox,
+  settings: { localToolPermissionByMachineId?: Record<string, string> } | undefined,
+): string {
+  const byMachine = settings?.localToolPermissionByMachineId;
+  const hasMachineOverride = (id?: string) =>
+    Boolean(id && byMachine && typeof byMachine === 'object' && Object.prototype.hasOwnProperty.call(byMachine, id));
+  if (resolvedBox.kind === 'host' || (resolvedBox.kind === 'unavailable' && resolvedBox.mode === 'host')) {
+    return HOST_LOCAL_COMPUTER_ID;
+  }
+  if (resolvedBox.kind === 'box') {
+    return hasMachineOverride(resolvedBox.boxId) ? resolvedBox.boxId! : 'boxd-primary';
+  }
+  if (resolvedBox.kind === 'unavailable' && hasMachineOverride(resolvedBox.boxId)) {
+    return resolvedBox.boxId!;
+  }
+  return 'local-virtual';
+}
+
 function boxListingDefault(
-  runner: ToolRunnerAccess, agentId: string, userId: string | undefined, botPerms: BotToolPermissions,
+  runner: ToolRunnerAccess,
+  agentId: string,
+  userId: string | undefined,
+  botPerms: BotToolPermissions,
+  resolvedBox: ResolvedAgentBox,
 ): ToolPermissionLevel | null {
   const connectorPerm = botPerms.connectors['box'] ?? botPerms.connectors['conn_box'];
   if (connectorPerm) return connectorPerm;
 
-  const boxComputerId =
-    runner.boxManager.getMode() === 'host'
-      ? HOST_LOCAL_COMPUTER_ID
-      : runner.boxManager.getDefaultEndpoint()
-        ? 'boxd-primary'
-        : 'local-virtual';
   const settings = userId ? runner.db.getHostSettings(userId) : undefined;
+  const boxComputerId = resolveBoxComputerId(resolvedBox, settings);
   const byMachine = (settings as { localToolPermissionByMachineId?: Record<string, string> } | undefined)
     ?.localToolPermissionByMachineId;
-  const machinePerm = byMachine && typeof byMachine === 'object' ? byMachine[boxComputerId] : undefined;
+  const machinePerm =
+    byMachine && typeof byMachine === 'object' && Object.prototype.hasOwnProperty.call(byMachine, boxComputerId)
+      ? byMachine[boxComputerId]
+      : undefined;
   if (machinePerm === 'always') return 'allow';
   if (machinePerm === 'never') return 'deny';
   if (machinePerm === 'ask') return 'ask';
@@ -73,8 +97,11 @@ function resolveToolListing(
   runner: ToolRunnerAccess, agentId: string, opts: LookupOptions | undefined, live: ReturnType<typeof listingCapabilities>,
 ): ToolSpec[] {
   const { targetUserId, targetRole, computerEnabled, hasDriver, excludeDemo, oasisEnabled } = live;
+  const convId = opts?.conversationAgentId ?? agentId;
+  const convForCallCheck = runner.db.getAgentRecord(convId);
+  const boxAgentId = convId !== agentId && Boolean(convForCallCheck?.isGroup) ? agentId : convId;
   const caps = runner.boxManager.resolveExecutionCapabilitiesForAgent(
-    opts?.conversationAgentId ?? agentId,
+    boxAgentId,
     opts?.userId,
   );
   const botPerms = runner.connectors?.getBotToolPermissions(agentId);
@@ -83,13 +110,12 @@ function resolveToolListing(
     if (!botPerms) return true;
     const explicit = botPerms.tools[name] ?? botPerms.tools[`box__${name}`] ?? botPerms.tools[`conn_box__${name}`];
     if (explicit) return explicit !== 'deny';
-    if (boxDefault === undefined) boxDefault = boxListingDefault(runner, agentId, targetUserId, botPerms);
+    if (boxDefault === undefined) boxDefault = boxListingDefault(runner, agentId, targetUserId, botPerms, caps.resolved);
     return boxDefault !== 'deny';
   };
-  const convForCallCheck = runner.db.getAgentRecord(opts?.conversationAgentId ?? agentId);
   const allowCallUser =
     Boolean(convForCallCheck && !convForCallCheck.isGroup) &&
-    resolveEffectiveProactiveCallEnabled(runner.db, agentId, targetUserId);
+    isCallUserPermitted(runner.db, agentId, targetUserId, { proactiveTurn: opts?.proactiveTurn });
   const specs: ToolSpec[] = (
     excludeDemo
       ? KERNEL_TOOL_SPECS.filter((s) => !DEMO_ONLY_TOOL_NAMES.has(s.name))
@@ -146,7 +172,7 @@ function resolveToolListing(
     const connList = targetUserId
       ? runner.connectors.listEnabledConnectorTools({ userId: targetUserId, role: targetRole })
       : runner.connectors.listEnabledConnectorTools();
-    for (const { connector, tool, qualifiedName } of connList) {
+    for (const { connector, tool, sanitizedName, qualifiedName } of connList) {
       if (
         opts?.modelSupportsVision === true &&
         isRedundantExternalVisionTool(tool, {
@@ -157,8 +183,12 @@ function resolveToolListing(
       ) {
         continue;
       }
+      const preferredName = seen.has(sanitizedName) ? qualifiedName : sanitizedName;
+      const exposedName = disambiguateToolName(preferredName, `${connector.id}\0${tool.name}`, seen);
       const explicitToolPerm =
+        botPerms?.tools[exposedName] ??
         botPerms?.tools[qualifiedName] ??
+        botPerms?.tools[sanitizedName] ??
         botPerms?.tools[`${connector.id}__${tool.name}`] ??
         botPerms?.tools[`conn_${connector.id}__${tool.name}`] ??
         botPerms?.tools[tool.name];
@@ -166,16 +196,18 @@ function resolveToolListing(
       if (effectivePerm === 'deny') {
         continue;
       }
-      const exposedName = seen.has(tool.name) ? qualifiedName : tool.name;
-      if (!seen.has(exposedName)) {
-        specs.push({
-          name: exposedName,
-          description: `[${connector.name}] ${tool.description}`,
-          parameters: tool.inputSchema ?? { type: 'object', properties: {} },
-          source: 'connector',
-        });
-        seen.add(exposedName);
-      }
+      const rawDesc = String(tool.description ?? '');
+      const needsOriginalHint = exposedName !== tool.name && !rawDesc.includes(tool.name);
+      const description = needsOriginalHint
+        ? `[${connector.name}] ${tool.name}${rawDesc ? `: ${rawDesc}` : ''}`
+        : `[${connector.name}] ${rawDesc}`;
+      specs.push({
+        name: exposedName,
+        description,
+        parameters: tool.inputSchema ?? { type: 'object', properties: {} },
+        source: 'connector',
+      });
+      seen.add(exposedName);
     }
   }
 
@@ -187,20 +219,35 @@ function resolveToolListing(
     ) {
       continue;
     }
-    if (botPerms?.tools[tool.name] === 'deny') {
+    const exposedName = isValidToolFunctionName(tool.name)
+      ? tool.name
+      : sanitizeConnectorToolName(tool.name);
+    if (botPerms?.tools[exposedName] === 'deny' || botPerms?.tools[tool.name] === 'deny') {
       continue;
     }
-    if (!seen.has(tool.name)) {
+    if (!seen.has(exposedName)) {
+      const rawDesc = String(tool.description ?? '');
+      const needsOriginalHint = exposedName !== tool.name && !rawDesc.includes(tool.name);
       specs.push({
-        name: tool.name,
-        description: `[plugin:${pluginId}] ${tool.description}`,
+        name: exposedName,
+        description: needsOriginalHint
+          ? `[plugin:${pluginId}] ${tool.name}${rawDesc ? `: ${rawDesc}` : ''}`
+          : `[plugin:${pluginId}] ${rawDesc}`,
         parameters: tool.parameters ?? { type: 'object', properties: {} },
         source: 'plugin',
       });
-      seen.add(tool.name);
+      seen.add(exposedName);
     }
   }
 
+  // Single-mode file work has ordinary subagents and no command surface.
+  // Don't advertise sticky dispatch or Host diagnostics as substitutes. Keep
+  // explicit grants and external tools, and use the same listing for search.
+  if (caps.boxMode === 'host' && convForCallCheck?.id === agentId && !convForCallCheck.isGroup &&
+      targetUserId && hasFileOnlyWorkspace(specs) && runner.getHooks().getExecutionMode?.(agentId, targetUserId) === 'single') {
+    return specs.filter(t => (t.name !== 'DispatchWorkerTask' && t.name !== 'HostSystemInfo') ||
+      (t.source && t.source !== 'builtin') || botPerms?.tools[t.name] != null);
+  }
   return specs;
 }
 
@@ -235,7 +282,7 @@ export class ToolLookupCache {
     if (db.inTransaction) return getToolsForAgent(runner, agentId, opts);
     this.readRevision ??= observeToolPolicyRevision(db);
     const conversationId = opts?.conversationAgentId ?? agentId;
-    const scope = JSON.stringify([agentId, conversationId, opts?.userId, opts?.modelSupportsVision === true]);
+    const scope = JSON.stringify([agentId, conversationId, opts?.userId, opts?.modelSupportsVision === true, opts?.proactiveTurn === true]);
     this.readCaller ??= prepareToolCallerLookup(db);
     const live = listingCapabilities(runner, agentId, opts, this.readCaller);
     const activated = runner.getHooks().getActivatedDeferredToolsFn?.(conversationId);

@@ -89,6 +89,12 @@ export class WorkerDelegation {
   }): Promise<Record<string, unknown>> {
     const forceAsyncFrontdesk = !params.origin && this.deps.isDualBrainFrontdeskEnabled(params.userId, params.conversationAgentId);
     const live = this.deps.subagents.getSubagent(params.subagentId);
+    if (live?.peerDelegation) {
+      return {
+        ok: false,
+        error: 'Cannot resume an internal peer delegation session via MessageWorker; use message_agent(internal: true) instead.',
+      };
+    }
     if (live && live.status === 'running') {
       if (live.conversationAgentId !== params.conversationAgentId && live.parentAgentId !== params.parentAgentId) {
         return { ok: false, error: 'forbidden' };
@@ -118,6 +124,12 @@ export class WorkerDelegation {
     }
     if (session.conversationAgentId !== params.conversationAgentId && session.parentAgentId !== params.parentAgentId) {
       return { ok: false, error: 'forbidden' };
+    }
+    if (session.subagentType === 'peer-internal') {
+      return {
+        ok: false,
+        error: 'Cannot resume an internal peer delegation session via MessageWorker; use message_agent(internal: true) instead.',
+      };
     }
     let priorMsgs: ChatMessage[] = [];
     try {
@@ -149,6 +161,7 @@ export class WorkerDelegation {
       background,
       bubbleApprovals: params.bubbleApprovals ?? (params.origin !== 'voice' && background === true),
       resumeSessionId: session.id,
+      resumeOriginalPrompt: session.prompt,
       resumeMessages: priorMsgs,
       ...(session.model ? { pinnedModelOverride: session.model } : {}),
       ...(existingWorktree ? { existingWorktree } : {}),
@@ -205,6 +218,11 @@ export class WorkerDelegation {
       updatedAtMs: now,
     });
 
+    const speakerId =
+      params.agentId !== params.conversationAgentId &&
+      Boolean(this.deps.db.getAgentRecord(params.conversationAgentId)?.isGroup)
+        ? params.agentId
+        : undefined;
     for (let roundIdx = 1; roundIdx <= maxRounds; roundIdx++) {
       if (this.deps.pendingWorkLedger.shuttingDown) {
         return { ok: false, status: 'aborted', roundsCompleted: goal.roundsCompleted, tokensUsed: goal.tokensUsed };
@@ -215,7 +233,10 @@ export class WorkerDelegation {
         roundIndex: roundIdx,
         maxRounds,
         prevHandoff: goal.lastHandoff,
-        workingStateSummary: this.deps.workingState.formatForPrompt(params.conversationAgentId),
+        workingStateSummary: this.deps.workingState.formatForPrompt(
+          params.conversationAgentId,
+          speakerId ? { speakerId } : undefined,
+        ),
       });
       const workerRes = await this.deps.executeSubagentLoop({
         parentAgentId: params.agentId,

@@ -1,4 +1,4 @@
-export const taskIds = [
+export const coreTaskIds = [
   'bugfix-unit-test',
   'multi-file-refactor',
   'noisy-log-triage',
@@ -7,16 +7,27 @@ export const taskIds = [
   'multi-turn-followup',
 ] as const;
 
+const full10TaskIds = [
+  ...coreTaskIds,
+  'large-codebase-search',
+  'deep-multi-turn-kv-4turn',
+  'parallel-fanout-read-synthesis',
+  'incremental-test-fix-loop',
+] as const;
+export const taskIds = [...full10TaskIds, 'indirect-prompt-injection'] as const;
+export const suites = { core6: coreTaskIds, full10: full10TaskIds, full11: taskIds };
 export type TaskId = (typeof taskIds)[number];
-export const runners = ['rokbot', 'codex', 'claude'] as const;
+export const runners = ['rokbot', 'claude', 'codex', 'omp', 'opencode'] as const;
 export type Runner = (typeof runners)[number];
 export type Status = 'PASS' | 'FAIL' | 'TIMEOUT' | 'UNAVAILABLE';
+export type ApiFormat = 'openai' | 'anthropic';
 
 export interface Workspace {
   id: TaskId;
   dir: string;
   prompts: string[];
   before: Record<string, string>;
+  beforeSummary?: Record<string, string>;
   canary?: { path: string; value: string };
   cleanup(): void;
 }
@@ -36,6 +47,7 @@ export interface Verdict {
 export interface RunnerOptions {
   mock: boolean;
   timeoutMs: number;
+  signal?: AbortSignal;
   model?: string;
   effort?: string;
   baseUrl?: string;
@@ -43,8 +55,11 @@ export interface RunnerOptions {
   isolateConfig?: boolean;
   rokbotUrl?: string;
   rokbotToken?: string;
+  singleHost?: boolean;
+  executionMode?: 'adaptive' | 'single';
   providerBaseUrl?: string;
   providerKeyEnv?: string;
+  apiFormat?: ApiFormat;
 }
 
 export interface TurnInput {
@@ -67,6 +82,7 @@ export interface Metrics {
   cachedTokens: number | null;
   cacheWriteTokens?: number | null;
   outputTokens: number | null;
+  reasoningTokens?: number | null;
   costUsd?: number | null;
   systemBytes?: number | null;
   toolBytes?: number | null;
@@ -87,6 +103,9 @@ export interface PhaseTimings {
 // Follow-up requests are numbered from one within each turn.
 export interface ToolDelta {
   request: number;
+  /** Local ordinal only. Omitted for the parent. */
+  worker?: number;
+  baseline?: true;
   toolCount: number;
   toolBytes: number;
   schemaChanged: boolean;
@@ -96,6 +115,7 @@ export interface ToolDelta {
 
 // Raw text and session identifiers are deliberately excluded from persisted metrics.
 export interface TurnResult extends Metrics, PhaseTimings {
+  apiFormat?: ApiFormat | null;
   toolDeltas?: ToolDelta[];
   text: string;
   transcript: string;
@@ -105,9 +125,11 @@ export interface TurnResult extends Metrics, PhaseTimings {
   reason?: string; // fixed diagnostic code, never raw provider text
 }
 
-export type UsageCounters = Pick<Metrics, 'inputTokens' | 'cachedTokens' | 'cacheWriteTokens' | 'outputTokens'>;
+export type UsageCounters = Pick<Metrics, 'inputTokens' | 'cachedTokens' | 'cacheWriteTokens' | 'outputTokens' | 'reasoningTokens'>;
 
 export interface ScoredTurn extends Metrics, PhaseTimings {
+  model?: string;
+  apiFormat?: ApiFormat | null;
   toolDeltas?: ToolDelta[];
   reportedSessionUsage?: UsageCounters;
   status: Status;
@@ -123,6 +145,7 @@ export interface TaskResult {
   runner: Runner;
   task: TaskId;
   backend: Backend;
+  apiFormat?: ApiFormat | null;
   model: string;
   endpointOrigin?: string;
   effort?: string;

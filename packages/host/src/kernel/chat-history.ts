@@ -1,33 +1,44 @@
 import path from 'node:path';
-import type { ScenarioKey, TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { ExecutionMode, ScenarioKey, TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { BoxManager } from '../box/client.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
+import { overflowSummaryMessage } from './compaction.js';
 import { planContextImages } from './engine/image-context.js';
 import type { VoiceSidecarState } from './voice-tools.js';
-import type { SentPrefixState } from './context-planner.js';
+import { turnReminder, type SentPrefixState } from './context-planner.js';
 import {
   appendDegradedToolSummary,
+  CORE_ALWAYS_ON_TOOLS,
   formatDegradedHistoricalToolCall,
   estimateChatMessagesSize,
   formatDeferredToolCatalog,
   formatGoalRuntimeSection,
   FRONTDESK_ON_DEMAND_TOOLS,
   FRONTDESK_SLIM_TOOLS,
+  pairToolResults,
   partitionDeferredTools,
   sessionToolOrder,
+  WORKSPACE_ON_DEMAND,
+  type DeferredPartitionOptions,
+  type HistoricalToolResult,
   type PlanModeManager,
   type WorkingStateProjector,
 } from './engine/index.js';
-import { inferBotProactivePersona, resolveEffectiveProactiveCallEnabled } from './proactive.js';
+import { inferBotProactivePersona, resolveEffectiveProactiveCallEnabled, resolveEffectiveSessionCallEnabled } from './proactive.js';
 import {
+  buildAutomationTailReminder,
+  formatLocalDate,
   formatLocalTimestamp,
   formatRuntimeContextDeltaReminder,
+  hasEmbeddedVolatileSection,
+  splitCrossTaskPrompt,
   type PromptAssembler,
   type PromptRole,
   type RuntimeContextSection,
   type ExecutionPromptEnv,
 } from './prompt-assembler.js';
+import { systemPromptMessage } from './prompt/sections.js';
 import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import { formatReplyToContext } from './reply-context.js';
 import type { ChatMessage, ToolCall, ToolSpec } from './providers/types.js';
@@ -73,6 +84,10 @@ function stripEphemeralReasoningForPrefixCache(messages: ChatMessage[]): ChatMes
   });
 }
 
+export type ResolvePromptBoxEnv = (
+  agentId: string, userId: string, permittedTools: readonly ToolSpec[],
+) => ExecutionPromptEnv;
+
 interface ChatHistoryDeps {
   db: HostDatabase;
   router: ModelRouter;
@@ -82,9 +97,23 @@ interface ChatHistoryDeps {
   planMode: PlanModeManager;
   workingState: WorkingStateProjector;
   isDualBrainFrontdeskEnabled: (userId: string, agentId?: string) => boolean;
+  resolveAgentExecutionMode: (userId: string, agentId: string) => ExecutionMode;
   getSentPrefixState: (key: string) => SentPrefixState | null;
-  resolvePromptBoxEnv: (agentId: string, userId?: string) => ExecutionPromptEnv;
+  resolvePromptBoxEnv: ResolvePromptBoxEnv;
   turnAttachments: TurnAttachments;
+}
+
+const MAX_HYDRATED_DEFERRED_TOOLS = 32;
+const syntheticTimeAnchorMessages = new WeakSet<ChatMessage>();
+
+export function isSyntheticTimeAnchorMessage(msg: ChatMessage): boolean {
+  return syntheticTimeAnchorMessages.has(msg);
+}
+
+function createSyntheticTimeAnchor(content: string): ChatMessage {
+  const msg: ChatMessage = { role: 'user', content };
+  syntheticTimeAnchorMessages.add(msg);
+  return msg;
 }
 
 /** Project transcript entries and runtime sections into a prompt. The context planner alone chooses the sent prefix. */
@@ -92,19 +121,100 @@ export class ChatHistory {
   // A plan/goal can expose a schema before ToolSearch. Record its position
   // until that mode ends, unless an explicit lookup pins it for the session.
   private readonly activatedDeferredTools = new Map<string, Map<string, 'explicit' | 'automatic'>>();
+  private readonly hydratedActivatedTools = new Set<string>();
+  private readonly pinnedRuntimeTails = new Map<string, string | null>();
 
   constructor(private readonly deps: ChatHistoryDeps) {}
 
-  clearActivatedTools(agentId: string): void {
-    this.activatedDeferredTools.delete(agentId);
+  private activatedToolsKey(convId: string, speakerId?: string): string {
+    return speakerId && speakerId !== convId ? `${convId}:${speakerId}` : convId;
   }
 
-  activateDeferredTools(convId: string, names: string[]): void {
-    const active = this.activatedDeferredTools.get(convId) ?? new Map<string, 'explicit' | 'automatic'>();
+  clearActivatedTools(agentId: string): void {
+    const prefix = `${agentId}:`;
+    for (const key of this.activatedDeferredTools.keys()) {
+      if (key === agentId || key.startsWith(prefix)) this.activatedDeferredTools.delete(key);
+    }
+    for (const key of this.hydratedActivatedTools.keys()) {
+      if (key === agentId || key.startsWith(prefix)) this.hydratedActivatedTools.delete(key);
+    }
+    for (const key of this.pinnedRuntimeTails.keys()) {
+      if (key === agentId || key.startsWith(prefix)) this.pinnedRuntimeTails.delete(key);
+    }
+  }
+
+  private hydrateActivatedDeferredTools(convId: string, speakerId?: string): void {
+    const scopedSpeakerId = speakerId && speakerId !== convId ? speakerId : undefined;
+    const key = this.activatedToolsKey(convId, scopedSpeakerId);
+    if (this.hydratedActivatedTools.has(key)) return;
+    this.hydratedActivatedTools.add(key);
+    if (!this.deps.db.db?.open) return;
+    try {
+      const latestCmp = this.deps.db.getLatestActiveCompaction(convId);
+      const afterSeq = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
+      const entries = this.deps.db.getActiveTranscriptAfterSeq(convId, afterSeq, 1200, {
+        excludeTurnMarkers: true,
+      });
+      const isGroup = Boolean(scopedSpeakerId || this.deps.db.getAgentRecord(convId)?.isGroup);
+      const seen = new Map<string, { firstIdx: number; lastIdx: number }>();
+      const record = (rawName: string, idx: number) => {
+        const name = rawName.trim();
+        if (!name || (CORE_ALWAYS_ON_TOOLS.has(name) && !WORKSPACE_ON_DEMAND.has(name))) return;
+        const prev = seen.get(name);
+        if (prev) {
+          prev.lastIdx = idx;
+        } else {
+          seen.set(name, { firstIdx: idx, lastIdx: idx });
+        }
+      };
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
+        if (isGroup && (entry.kind === 'tool-call' || entry.kind === 'tool-result')) {
+          if (!scopedSpeakerId || entry.groupSpeakerId !== scopedSpeakerId) continue;
+        }
+        if (entry.kind === 'tool-result' && !entry.isError) {
+          const out = (entry as { output?: unknown }).output;
+          if (out && typeof out === 'object' && Array.isArray((out as { activated?: unknown }).activated)) {
+            for (const item of (out as { activated: unknown[] }).activated) {
+              if (typeof item === 'string') record(item, i);
+            }
+          }
+        } else if (entry.kind === 'tool-call') {
+          const name = typeof (entry as { name?: unknown }).name === 'string'
+            ? (entry as { name: string }).name.trim()
+            : '';
+          if (name === 'ManagePlan' || name === 'ManageGoal') continue;
+          record(name, i);
+        }
+      }
+      if (seen.size === 0) return;
+      const kept = [...seen.entries()]
+        .sort((a, b) => b[1].lastIdx - a[1].lastIdx)
+        .slice(0, MAX_HYDRATED_DEFERRED_TOOLS)
+        .sort((a, b) => a[1].firstIdx - b[1].firstIdx);
+      const merged = new Map<string, 'explicit' | 'automatic'>();
+      for (const [name] of kept) {
+        merged.set(name, 'explicit');
+      }
+      const existing = this.activatedDeferredTools.get(key);
+      if (existing) {
+        for (const [name, mode] of existing) {
+          merged.set(name, mode);
+        }
+      }
+      this.activatedDeferredTools.set(key, merged);
+    } catch {
+      // non-fatal during shutdown/tests with closed DB
+    }
+  }
+
+  activateDeferredTools(convId: string, names: string[], speakerId?: string): void {
+    const key = this.activatedToolsKey(convId, speakerId);
+    const active = this.activatedDeferredTools.get(key) ?? new Map<string, 'explicit' | 'automatic'>();
     for (const name of names) {
       if (name) active.set(name, 'explicit');
     }
-    this.activatedDeferredTools.set(convId, active);
+    this.activatedDeferredTools.set(key, active);
   }
 
   isCompanionOrConciseBot(speaker: AgentRecord): boolean {
@@ -148,15 +258,17 @@ export class ChatHistory {
     return { offeredTools, offeredToolNames, onDemandCatalog };
   }
 
-  getEffectiveActivatedTools(convId: string): Set<string> {
+  getEffectiveActivatedTools(convId: string, speakerId?: string): Set<string> {
+    const key = this.activatedToolsKey(convId, speakerId);
+    this.hydrateActivatedDeferredTools(convId, speakerId);
     const planActive = this.deps.planMode.get(convId).status !== 'inactive';
     const goal = this.deps.db.getAgentGoal(convId);
     const goalActive = goal?.status === 'active' || goal?.status === 'paused';
-    let active = this.activatedDeferredTools.get(convId);
+    let active = this.activatedDeferredTools.get(key);
     if (!active) {
       if (!planActive && !goalActive) return new Set();
       active = new Map();
-      this.activatedDeferredTools.set(convId, active);
+      this.activatedDeferredTools.set(key, active);
     }
     const sync = (name: string, enabled: boolean) => {
       if (active.get(name) === 'explicit') return;
@@ -172,8 +284,10 @@ export class ChatHistory {
     convId: string,
     speaker: AgentRecord,
     voiceCallMode?: boolean,
-  ): { enabled: boolean; hideHeavyTools: boolean; managedShell: boolean } {
-    const boxMode = this.deps.boxManager.resolveBoxForAgent(convId).mode;
+    userId = speaker.ownerUserId,
+  ): DeferredPartitionOptions {
+    const boxAgentId = speaker.id !== convId && Boolean(this.deps.db.getAgentRecord(convId)?.isGroup) ? speaker.id : convId;
+    const boxMode = this.deps.boxManager.resolveBoxForAgent(boxAgentId).mode;
     const hideHeavyTools =
       boxMode === 'none' &&
       this.isCompanionOrConciseBot(speaker) &&
@@ -182,6 +296,10 @@ export class ChatHistory {
       enabled: !voiceCallMode && process.env.ROKBOT_DEFERRED_TOOLS !== '0',
       hideHeavyTools,
       managedShell: boxMode === 'host',
+      executionMode: this.deps.resolveAgentExecutionMode(userId, convId),
+      isGroup: speaker.isGroup || speaker.id !== convId,
+      // Mounted memory remains directly readable even with automatic learning off.
+      memoryEnabled: process.env.ROKBOT_HOST_MEMORY_MOUNTS === '1' || this.deps.db.isAgentMemoryLearnEnabled(speaker.id),
     };
   }
 
@@ -200,9 +318,11 @@ export class ChatHistory {
     if (planText) out.push({ key: 'active_plan', content: planText });
     const goalText = formatGoalRuntimeSection(this.deps.db.getAgentGoal(convId));
     if (goalText) out.push({ key: 'active_goal', content: goalText });
+    const speakerId = opts?.speaker && opts.speaker.id !== convId ? opts.speaker.id : undefined;
     const wsText = this.deps.workingState.formatForPrompt(convId, {
       force: this.hasActiveEngineeringState(convId) || Boolean(this.deps.db.getLatestActiveCompaction(convId)),
       maxAgeMs: 24 * 60 * 60_000,
+      ...(speakerId ? { speakerId } : {}),
     });
     if (wsText) out.push({ key: 'working_state', content: wsText });
     if (opts?.externalMemorySection && opts.externalMemorySection.trim()) {
@@ -221,7 +341,9 @@ export class ChatHistory {
       return undefined;
     }
     const agent = this.deps.db.getAgentRecord(agentId);
-    if (!agent) return undefined;
+    // Room summaries are shared across members with different memory access.
+    // Only use the public transcript, never an agent's live prompt.
+    if (!agent || agent.isGroup) return undefined;
     const cached = this.deps.getSentPrefixState(`${agentId}:${agentId}:chat`);
     const warmMessages =
       cached && cached.messages.length >= 2
@@ -259,6 +381,47 @@ export class ChatHistory {
     };
   }
 
+  canAutomationShareParentPrefix(
+    conversationAgentId: string,
+    speaker: AgentRecord,
+    opts?: { userId?: string; voiceCallMode?: boolean; isOnboarding?: boolean },
+  ): boolean {
+    if (opts?.voiceCallMode) return false;
+    if (this.deps.prompts.settingsStore.getActiveBasePrompt('automation').modified) {
+      return false;
+    }
+    if (
+      this.deps.router.isDemoForAgent(speaker.id) ||
+      this.deps.router.isDemoForAgent(speaker.id, 'automation')
+    ) {
+      return false;
+    }
+    const conversation = this.deps.db.getAgentRecord(conversationAgentId) ?? speaker;
+    const effectiveUserId = opts?.userId ?? speaker.ownerUserId;
+    const parentDualBrainFrontdesk =
+      this.deps.isDualBrainFrontdeskEnabled(effectiveUserId, conversationAgentId) &&
+      !conversation.isGroup &&
+      !opts?.isOnboarding;
+    if (parentDualBrainFrontdesk) return false;
+    const modelCfg = this.deps.db.getModelConfigRow().config;
+    const validProfiles = new Map(modelCfg.profiles.map((p) => [p.id, p]));
+    const baseProfileId = modelCfg.botRoutes?.[speaker.id]?.profileId ?? modelCfg.defaultRoute?.profileId;
+    const autoScenarioProfileId = modelCfg.scenarioRoutes?.automation?.profileId;
+    if (autoScenarioProfileId && validProfiles.has(autoScenarioProfileId) && autoScenarioProfileId !== baseProfileId) {
+      const baseProf = baseProfileId ? validProfiles.get(baseProfileId) : undefined;
+      const autoProf = validProfiles.get(autoScenarioProfileId)!;
+      if (!baseProf || baseProf.providerId !== autoProf.providerId || baseProf.model !== autoProf.model) {
+        return false;
+      }
+    }
+    const baseVision = this.deps.router.resolveCandidates(speaker.id)[0]?.visionCapability;
+    const autoVision = this.deps.router.resolveCandidates(speaker.id, 'automation')[0]?.visionCapability;
+    if (baseVision !== autoVision) {
+      return false;
+    }
+    return true;
+  }
+
   buildChatHistory(
     conversationAgentId: string,
     speaker: AgentRecord,
@@ -275,23 +438,50 @@ export class ChatHistory {
       pinSystemBaseline?: boolean;
       deferImageReads?: boolean;
       isOnboarding?: boolean;
+      proactiveTurn?: boolean;
       externalMemorySection?: string | null;
     },
   ): ChatMessage[] {
     const conversation = this.deps.db.getAgentRecord(conversationAgentId) ?? speaker;
     const effectiveUserId = opts?.userId ?? speaker.ownerUserId;
+    const shareParentPrefixForAutomation =
+      opts?.role === 'automation' &&
+      Boolean(opts?.pinSystemBaseline) &&
+      this.canAutomationShareParentPrefix(conversationAgentId, speaker, {
+        userId: effectiveUserId,
+        voiceCallMode: opts?.voiceCallMode,
+        isOnboarding: opts?.isOnboarding,
+      });
+    const isProactiveTurn = Boolean(
+      opts?.proactiveTurn || opts?.role === 'automation' || opts?.isOnboarding,
+    );
+    const toolListingProactiveTurn = isProactiveTurn && !shareParentPrefixForAutomation;
+    const effectiveProactiveCallEnabled =
+      !conversation.isGroup &&
+      resolveEffectiveProactiveCallEnabled(this.deps.db, speaker.id, effectiveUserId);
+    const effectiveSessionCallEnabled =
+      !conversation.isGroup &&
+      !toolListingProactiveTurn &&
+      resolveEffectiveSessionCallEnabled(this.deps.db, speaker.id, effectiveUserId);
+    const effectiveRole: PromptRole = shareParentPrefixForAutomation ? 'parent' : (opts?.role ?? 'parent');
+    const effectiveScenario: ScenarioKey | undefined = shareParentPrefixForAutomation ? undefined : opts?.scenario;
+    const automationTailReminder = shareParentPrefixForAutomation
+      ? buildAutomationTailReminder(this.deps.prompts.settingsStore.getActiveBasePrompt('automation'), {
+          disableCallUser: !effectiveProactiveCallEnabled,
+        })
+      : null;
     const dualBrainFrontdesk =
       this.deps.isDualBrainFrontdeskEnabled(effectiveUserId, conversationAgentId) &&
       !conversation.isGroup &&
       !opts?.voiceCallMode &&
       !opts?.isOnboarding &&
       opts?.role !== 'automation';
-    const boxEnv = this.deps.resolvePromptBoxEnv(conversationAgentId, effectiveUserId);
-    const activeVisionCandidate = this.deps.router.resolveCandidates(speaker.id, opts?.scenario)[0];
+    const activeVisionCandidate = this.deps.router.resolveCandidates(speaker.id, effectiveScenario)[0];
     const allPermittedForPrompt = this.deps.tools.getToolsForAgent(speaker.id, {
       conversationAgentId,
       userId: effectiveUserId,
       modelSupportsVision: activeVisionCandidate?.supportsVision === true,
+      proactiveTurn: toolListingProactiveTurn,
     });
     // Describe the permitted on-demand catalog, not the shrinking set of
     // unloaded tools. ToolSearch already sends the selected schemas. Loading
@@ -300,7 +490,7 @@ export class ChatHistory {
     const partitionedForPrompt = partitionDeferredTools(
       allPermittedForPrompt,
       activatedForPrompt,
-      this.getDeferredPartitionOptions(conversationAgentId, speaker, opts?.voiceCallMode),
+      this.getDeferredPartitionOptions(conversationAgentId, speaker, opts?.voiceCallMode, effectiveUserId),
     );
     const frontdeskForPrompt = dualBrainFrontdesk
       ? this.resolveDualBrainFrontdeskTools(
@@ -322,21 +512,24 @@ export class ChatHistory {
             ...DEMO_ONLY_TOOL_NAMES,
           ],
     );
+    const promptBoxEnv = this.deps.resolvePromptBoxEnv(
+      conversation.isGroup && speaker.id !== conversationAgentId ? speaker.id : conversationAgentId,
+      effectiveUserId,
+      allPermittedForPrompt,
+    );
     const assembled = this.deps.prompts.assemble({
-      role: opts?.role ?? 'parent',
+      role: effectiveRole,
       speaker,
       conversation,
       userId: effectiveUserId,
       isGroup: conversation.isGroup,
       voiceCallMode: opts?.voiceCallMode,
       dualBrainFrontdesk,
-      proactiveCallEnabled:
-        !conversation.isGroup &&
-        resolveEffectiveProactiveCallEnabled(this.deps.db, speaker.id, effectiveUserId),
-      scenario: opts?.scenario,
+      proactiveCallEnabled: effectiveProactiveCallEnabled,
+      sessionCallEnabled: effectiveSessionCallEnabled,
+      scenario: effectiveScenario,
       modelSupportsVision: activeVisionCandidate?.supportsVision === true,
-      ...boxEnv,
-      permittedTools: allPermittedForPrompt,
+      ...promptBoxEnv,
       syncedAttachments: opts?.syncedAttachments,
       extraRuntimeSections: this.buildExtraRuntimeSections(
         conversationAgentId,
@@ -351,15 +544,33 @@ export class ChatHistory {
     const transcriptWin = computeActiveTranscriptWindow(activeVisionCandidate?.contextWindowTokens, {
       voiceCallMode: opts?.voiceCallMode,
     });
-    const slice = this.deps.db.getActiveTranscriptAfterSeq(conversationAgentId, afterSeq, transcriptWin.limit, {
+    const baselineKey = `${conversationAgentId}:${speaker.id}:${effectiveRole}:${opts?.voiceCallMode ? 'voice' : 'chat'}`;
+    let windowStepped = false;
+    const entries = this.deps.db.getActiveTranscriptAfterSeq(conversationAgentId, afterSeq, transcriptWin.limit, {
       windowStride: transcriptWin.windowStride,
       excludeTurnMarkers: true,
+      onWindowStepped: () => { windowStepped = true; },
     });
-    let effectiveSystemPrompt = assembled.prompt;
+    // A room shares posts, not private tool exchanges or runtime updates. Filter
+    // before pairing calls or coalescing deltas. Legacy unowned rows are ambiguous.
+    const slice = conversation.isGroup ? entries.filter(e => {
+      if (e.kind === 'runtime-context') return e.baselineKey === baselineKey && e.staticDigest === assembled.staticDigest;
+      if (e.kind === 'tool-call' || e.kind === 'tool-result') return e.groupSpeakerId === speaker.id;
+      return true;
+    }) : entries;
+    const splitVolatileTail = Boolean(opts?.pinSystemBaseline && !opts.voiceCallMode);
+    const promptSplit = splitVolatileTail
+      ? splitCrossTaskPrompt(assembled, {
+          boxMode: promptBoxEnv.boxMode,
+          isGroup: conversation.isGroup,
+          voiceCallMode: opts?.voiceCallMode,
+        })
+      : null;
+    let effectiveSystemPrompt = promptSplit ? promptSplit.staticPrompt : assembled.prompt;
+    let pinnedVolatileReminder: string | null = promptSplit?.volatileReminder ?? null;
     let pendingAnchoredRuntimeDelta: { anchorEntryId?: string; content: string } | null = null;
     let activeBaseline: ReturnType<HostDatabase['getPromptBaseline']> = null;
     if (opts?.pinSystemBaseline) {
-      const baselineKey = `${conversationAgentId}:${speaker.id}:${opts?.role ?? 'parent'}:${opts?.voiceCallMode ? 'voice' : 'chat'}`;
       activeBaseline = this.deps.db.getPromptBaseline(baselineKey);
       const session = opts.voiceSession;
       // A new socket has no prior private reminders. Pin the current runtime once
@@ -376,14 +587,34 @@ export class ChatHistory {
           cacheKey: baselineKey,
           agentId: conversationAgentId,
           staticDigest: assembled.staticDigest,
-          pinnedSystemPrompt: assembled.prompt,
+          pinnedSystemPrompt: promptSplit ? promptSplit.staticPrompt : assembled.prompt,
           initialRuntimeDigest: assembled.runtimeContext.digest,
           lastRuntimeSectionsJson: serializedRuntime,
           lastRuntimeDigest: assembled.runtimeContext.digest,
         });
+        if (splitVolatileTail) {
+          this.pinnedRuntimeTails.set(baselineKey, promptSplit!.volatileReminder);
+        }
         activeBaseline = this.deps.db.getPromptBaseline(baselineKey);
       } else {
         effectiveSystemPrompt = activeBaseline.pinnedSystemPrompt;
+        if (splitVolatileTail && promptSplit) {
+          if (this.pinnedRuntimeTails.has(baselineKey)) {
+            pinnedVolatileReminder = this.pinnedRuntimeTails.get(baselineKey) ?? null;
+          } else if (
+            // Legacy baseline created before volatile sections moved to the tail reminder.
+            hasEmbeddedVolatileSection(activeBaseline.pinnedSystemPrompt, {
+              boxMode: promptBoxEnv.boxMode,
+              isGroup: conversation.isGroup,
+              voiceCallMode: opts?.voiceCallMode,
+            })
+          ) {
+            pinnedVolatileReminder = null;
+            this.pinnedRuntimeTails.set(baselineKey, null);
+          } else {
+            this.pinnedRuntimeTails.set(baselineKey, promptSplit.volatileReminder);
+          }
+        }
         if (session && coldVoice) session.initialSections = assembled.runtimeContext.sections;
         const restoreVoice = session && session.lastRuntimeDigest !== activeBaseline.lastRuntimeDigest;
         if (restoreVoice) {
@@ -450,6 +681,7 @@ export class ChatHistory {
                 this.deps.db.appendTranscriptEntry(conversationAgentId, {
                   kind: 'runtime-context',
                   id: `rctx-${uuid().slice(0, 10)}`,
+                  ...(conversation.isGroup ? { baselineKey, staticDigest: assembled.staticDigest } : {}),
                   digest: assembled.runtimeContext.digest,
                   content: deltaText,
                   ...(anchorEntryId ? { anchorEntryId } : {}),
@@ -473,17 +705,30 @@ export class ChatHistory {
       }
     }
 
-    const msgs: ChatMessage[] = [
-      {
-        role: 'system',
-        content: effectiveSystemPrompt,
-      },
-    ];
+    const msgs: ChatMessage[] = [systemPromptMessage(assembled, effectiveSystemPrompt)];
+    if (pinnedVolatileReminder) {
+      // Mark the volatile tail so providers can emit it as a leading `<system-reminder>`
+      // inside the first user message (avoiding DeepSeek tools-cache invalidation from a
+      // second system message) while overflow compaction and worker truncation still
+      // preserve it with all leading system messages.
+      msgs.push({ role: 'system', content: pinnedVolatileReminder, volatileTail: true });
+    }
+
+    const userTz = opts?.includeUserTimestamps
+      ? this.deps.db.getHostSettings(effectiveUserId).userTimeZone || 'Asia/Shanghai'
+      : '';
 
     // Load latest unbranched compaction summary directly so it is never pushed out of a fixed tail window,
     // and retain active unbranched entries after `compactedThroughSeq` (never silently dropping retained turns).
+    const inlineSummary = Boolean(latestCmp?.summary && latestCmp.inlineSummary && !opts?.voiceCallMode);
     if (latestCmp?.summary) {
-      msgs.push({ role: 'system', content: `Prior conversation summary:\n${latestCmp.summary}` });
+      const cmpHeader =
+        opts?.includeUserTimestamps && typeof latestCmp.timestampMs === 'number' && latestCmp.timestampMs > 0
+          ? `Prior conversation summary (as of ${formatLocalTimestamp(latestCmp.timestampMs, userTz)} (${userTz})):\n`
+          : 'Prior conversation summary:\n';
+      msgs.push(inlineSummary
+        ? overflowSummaryMessage(latestCmp.summary)
+        : { role: 'system', content: `${cmpHeader}${latestCmp.summary}` });
     }
     if (opts?.voiceSession) {
       opts.voiceSession.lastRuntimeDigest = assembled.runtimeContext.digest;
@@ -517,22 +762,72 @@ export class ChatHistory {
       list.push(pendingAnchoredRuntimeDelta.content);
       anchoredDeltasByEntryId.set(pendingAnchoredRuntimeDelta.anchorEntryId, list);
     }
-    const userTz = opts?.includeUserTimestamps
-      ? this.deps.db.getHostSettings(effectiveUserId).userTimeZone || 'Asia/Shanghai'
-      : '';
     const formatEntryTimestampSuffix = (tsMs: unknown): string => {
       if (!opts?.includeUserTimestamps || typeof tsMs !== 'number' || tsMs <= 0) return '';
       return `\n\n[Local time: ${formatLocalTimestamp(tsMs, userTz)} (${userTz})]`;
     };
-    const toolResultById = new Map<string, { output: unknown; isError: boolean }>();
-    for (const e of slice) {
-      if (e.kind === 'tool-result') {
-        const tr = e as { toolCallId?: string; output?: unknown; isError?: boolean };
-        if (tr.toolCallId) {
-          toolResultById.set(tr.toolCallId, { output: tr.output, isError: Boolean(tr.isError) });
+    const STANDALONE_ASSISTANT_ANCHOR_GAP_MS = 5 * 60_000;
+    let lastAnchoredTsMs: number | null = null;
+    let lastAnchoredLocalDate: string | null = null;
+    let lastAssistantRequestId: string | undefined;
+    const recordTimeAnchor = (tsMs: unknown) => {
+      if (!opts?.includeUserTimestamps || typeof tsMs !== 'number' || tsMs <= 0) return;
+      lastAnchoredTsMs = tsMs;
+      lastAnchoredLocalDate = formatLocalDate(tsMs, userTz);
+    };
+    const maybeAnchorStandaloneAssistantTurn = (
+      tsMs: unknown,
+      kind: 'message' | 'tool',
+      entryRequestId?: string,
+    ) => {
+      if (!opts?.includeUserTimestamps || typeof tsMs !== 'number' || tsMs <= 0) return;
+      const isSameTurn = Boolean(
+        entryRequestId && lastAssistantRequestId && entryRequestId === lastAssistantRequestId,
+      );
+      if (isSameTurn) return;
+      const entryDate = formatLocalDate(tsMs, userTz);
+      const needsGapOrDayAnchor =
+        lastAnchoredTsMs === null ||
+        entryDate !== lastAnchoredLocalDate ||
+        tsMs - lastAnchoredTsMs >= STANDALONE_ASSISTANT_ANCHOR_GAP_MS;
+      if (kind === 'message') {
+        if (lastAssistantHasDegradedToolNote) return;
+        // Keep inline overflow summaries byte-identical to the live retry prefix.
+        const isHistoryLeading = msgs.length === historyStartIdx && (!inlineSummary || windowStepped);
+        const prev = msgs[msgs.length - 1];
+        const followsAssistant =
+          msgs.length > historyStartIdx &&
+          prev?.role === 'assistant' &&
+          (!prev.toolCalls || prev.toolCalls.length === 0);
+        if (isHistoryLeading || (followsAssistant && needsGapOrDayAnchor)) {
+          msgs.push(createSyntheticTimeAnchor(
+            `<system-reminder>Prior assistant message below was sent at ${formatLocalTimestamp(tsMs, userTz)} (${userTz}).</system-reminder>`,
+          ));
+          lastAnchoredTsMs = tsMs;
+          lastAnchoredLocalDate = entryDate;
+          lastAssistantHasDegradedToolNote = false;
+          lastAssistantRequestId = undefined;
         }
+        return;
       }
-    }
+      // For tool turns, never insert ahead of historyStartIdx so leading orphan tool turns
+      // remain eligible for cleanup; only separate a new autonomous/delayed turn from a prior assistant reply.
+      const prev = msgs[msgs.length - 1];
+      const followsAssistant =
+        msgs.length > historyStartIdx &&
+        prev?.role === 'assistant' &&
+        (!prev.toolCalls || prev.toolCalls.length === 0);
+      if (followsAssistant && needsGapOrDayAnchor) {
+        msgs.push(createSyntheticTimeAnchor(
+          `<system-reminder>Prior assistant turn below started at ${formatLocalTimestamp(tsMs, userTz)} (${userTz}).</system-reminder>`,
+        ));
+        lastAnchoredTsMs = tsMs;
+        lastAnchoredLocalDate = entryDate;
+        lastAssistantHasDegradedToolNote = false;
+        lastAssistantRequestId = undefined;
+      }
+    };
+    const toolResults = pairToolResults(slice);
 
     // Only legacy, unplanned views (including voice) need early image loading.
     // Planned chat retains every eligible reference until the final wire pass.
@@ -565,10 +860,11 @@ export class ChatHistory {
     let pendingClientNonce: string | undefined;
     let pendingTimestampMs: number | undefined;
     let pendingSkipImageLoad = false;
-    let pendingToolCalls: ToolCall[] = [];
+    type PendingCall = { call: ToolCall; result: HistoricalToolResult; order: number };
+    let pendingToolCalls: PendingCall[] = [];
     let pendingToolBatch: string | undefined;
-    const pendingToolOrder = new Map<string, number>();
-    const emittedToolResultIds = new Set<string>();
+    let pendingToolTimestampMs: number | undefined;
+    let pendingToolRequestId: string | undefined;
     const degradedAssistantMsgs = new WeakSet<ChatMessage>();
     const assistantContentSegments = new WeakMap<
       ChatMessage,
@@ -625,6 +921,33 @@ export class ChatHistory {
     };
     let lastAssistantHasDegradedToolNote = false;
 
+    // An incoming post starts a turn even when nobody has spoken as a human
+    // yet. Keep the speaker's own prose byte-identical to the live tool loop.
+    const appendPost = (
+      author: { id?: string; name?: string } | undefined,
+      text: string,
+      tsMs?: unknown,
+      entryRequestId?: string,
+    ) => {
+      if (conversation.isGroup && author?.id && author.id !== speaker.id) {
+        msgs.push({ role: 'user', content: `[Message from ${author.name?.trim() || author.id}]: ${text}` });
+        recordTimeAnchor(tsMs);
+        lastAssistantRequestId = undefined;
+      } else {
+        maybeAnchorStandaloneAssistantTurn(tsMs, 'message', entryRequestId);
+        const legacyName = conversation.isGroup && !author?.id && author?.name?.trim();
+        const content = legacyName ? `[${legacyName}]: ${text}` : text;
+        const prev = msgs.at(-1);
+        if (lastAssistantHasDegradedToolNote && prev?.role === 'assistant' && !prev.toolCalls?.length) {
+          appendAssistantProse(prev, content);
+        } else {
+          msgs.push({ role: 'assistant', content });
+        }
+        lastAssistantRequestId = entryRequestId;
+      }
+      lastAssistantHasDegradedToolNote = false;
+    };
+
     const flushPending = () => {
       if (pendingRefs.length === 0) return;
       const replyNote = pendingReplyTo
@@ -642,6 +965,7 @@ export class ChatHistory {
           { skipImageLoad: pendingSkipImageLoad, deferImageReads: opts?.deferImageReads },
         ),
       );
+      recordTimeAnchor(pendingTimestampMs);
       pendingRefs = [];
       pendingAttachmentText = '';
       pendingReplyTo = undefined;
@@ -650,30 +974,32 @@ export class ChatHistory {
       pendingTimestampMs = undefined;
       pendingSkipImageLoad = false;
       lastAssistantHasDegradedToolNote = false;
+      lastAssistantRequestId = undefined;
     };
 
     const flushToolCalls = () => {
       if (pendingToolCalls.length === 0) return;
       const calls = pendingToolCalls;
+      const toolBatchTsMs = pendingToolTimestampMs;
+      const toolBatchRequestId = pendingToolRequestId;
       if (pendingToolBatch) {
-        calls.sort((a, b) => (pendingToolOrder.get(a.id) ?? 0) - (pendingToolOrder.get(b.id) ?? 0));
-        pendingToolOrder.clear();
+        calls.sort((a, b) => a.order - b.order);
         pendingToolBatch = undefined;
       }
       pendingToolCalls = [];
-      const keptCalls: ToolCall[] = [];
-      const degradedCalls: ToolCall[] = [];
-      for (const tc of calls) {
-        if (allowedHistoricalToolNames.has(tc.name)) keptCalls.push(tc);
-        else degradedCalls.push(tc);
+      pendingToolTimestampMs = undefined;
+      pendingToolRequestId = undefined;
+      maybeAnchorStandaloneAssistantTurn(toolBatchTsMs, 'tool', toolBatchRequestId);
+      const kept: PendingCall[] = [];
+      const degradedCalls: PendingCall[] = [];
+      for (const item of calls) {
+        if (allowedHistoricalToolNames.has(item.call.name)) kept.push(item);
+        else degradedCalls.push(item);
       }
       if (degradedCalls.length > 0) {
         let degradedText = '';
-        for (const tc of degradedCalls) {
-          emittedToolResultIds.add(tc.id);
-          const res = toolResultById.get(tc.id);
-          if (!res) continue;
-          const line = formatDegradedHistoricalToolCall(tc, res);
+        for (const { call, result } of degradedCalls) {
+          const line = formatDegradedHistoricalToolCall(call, result);
           degradedText = appendDegradedToolSummary(degradedText, line);
         }
         if (degradedText) {
@@ -687,27 +1013,35 @@ export class ChatHistory {
             degradedAssistantMsgs.add(msg);
           }
           lastAssistantHasDegradedToolNote = true;
+          lastAssistantRequestId = toolBatchRequestId;
         }
       }
-      if (keptCalls.length > 0) {
+      if (kept.length > 0) {
+        const keptCalls = kept.map(item => item.call);
         const prev = msgs[msgs.length - 1];
         if (prev && prev.role === 'assistant' && (!prev.toolCalls || prev.toolCalls.length === 0)) {
           prev.toolCalls = keptCalls;
         } else {
           msgs.push({ role: 'assistant', content: '', toolCalls: keptCalls });
         }
-        for (const tc of keptCalls) {
-          const res = toolResultById.get(tc.id)!;
-          emittedToolResultIds.add(tc.id);
+        for (const { call: tc, result: res } of kept) {
           msgs.push({
             role: 'tool',
             toolCallId: tc.id,
             name: tc.name,
-            content: capToolResultContent(res.output),
+            // Rebuild the same model view and content-addressed spill preview
+            // used by the live loop so the next turn can reuse this prefix.
+            content: capToolResultContent(res.output, {
+              toolName: tc.name,
+              agentId: conversationAgentId,
+              spillStore: this.deps.tools.getHooks().toolSpills,
+              replay: true,
+            }),
             ...(res.isError ? { isError: true } : {}),
           });
         }
         lastAssistantHasDegradedToolNote = false;
+        lastAssistantRequestId = undefined;
       }
     };
 
@@ -725,27 +1059,33 @@ export class ChatHistory {
         // the same assistant message. Keep that original group and model order.
         const batch = opts?.voiceCallMode ? undefined : tc.toolBatchId;
         if (pendingToolBatch !== batch) flushToolCalls();
-        if (tc.toolCallId && tc.name && toolResultById.has(tc.toolCallId)) {
+        const result = toolResults.get(e);
+        if (tc.toolCallId && tc.name && result) {
           pendingToolBatch = batch;
-          if (batch) pendingToolOrder.set(tc.toolCallId, tc.toolBatchIndex ?? 0);
+          const tcTs = (e as { timestampMs?: unknown }).timestampMs;
+          if (pendingToolTimestampMs === undefined && typeof tcTs === 'number' && tcTs > 0) {
+            pendingToolTimestampMs = tcTs;
+          }
+          const tcReqId = typeof (e as { requestId?: unknown }).requestId === 'string'
+            ? (e as { requestId: string }).requestId
+            : undefined;
+          if (!pendingToolRequestId && tcReqId) pendingToolRequestId = tcReqId;
           pendingToolCalls.push({
-            id: tc.toolCallId,
-            name: tc.name,
-            arguments: tc.input && typeof tc.input === 'object' ? tc.input : {},
+            result, order: tc.toolBatchIndex ?? 0,
+            call: {
+              id: tc.toolCallId,
+              name: tc.name,
+              arguments: tc.input && typeof tc.input === 'object' ? tc.input : {},
+            },
           });
         }
         continue;
       }
 
       if (e.kind === 'tool-result') {
-        const tr = e as { toolCallId?: string; output?: unknown; isError?: boolean };
-        if (tr.toolCallId && emittedToolResultIds.has(tr.toolCallId)) {
-          continue;
-        }
         // Old rows have no step identity. Preserve their legacy grouping.
-        if (!pendingToolBatch && pendingToolCalls.some((c) => c.id === tr.toolCallId)) {
+        if (!pendingToolBatch && pendingToolCalls.some(c => c.result.entry === e)) {
           flushToolCalls();
-          continue;
         }
         continue;
       }
@@ -814,6 +1154,7 @@ export class ChatHistory {
         if (content.trim()) {
           msgs.push({ role: 'user', content });
           lastAssistantHasDegradedToolNote = false;
+          lastAssistantRequestId = undefined;
         }
         continue;
       }
@@ -895,25 +1236,15 @@ export class ChatHistory {
               { skipImageLoad: skipImgLoad, deferImageReads: opts?.deferImageReads },
             ),
           );
+          recordTimeAnchor(entryTsMs);
           lastAssistantHasDegradedToolNote = false;
+          lastAssistantRequestId = undefined;
         } else if (m.role === 'assistant') {
           flushPending();
           const cleanedContent = stripThinkTagBlocks(m.content);
           if (!cleanedContent.trim()) continue;
-          const authorName = m.author?.name?.trim();
-          const content = authorName && conversation.isGroup ? `[${authorName}]: ${cleanedContent}` : cleanedContent;
-          const prevAssistant = msgs[msgs.length - 1];
-          if (
-            lastAssistantHasDegradedToolNote &&
-            prevAssistant &&
-            prevAssistant.role === 'assistant' &&
-            (!prevAssistant.toolCalls || prevAssistant.toolCalls.length === 0)
-          ) {
-            appendAssistantProse(prevAssistant, content);
-            lastAssistantHasDegradedToolNote = false;
-          } else {
-            msgs.push({ role: m.role, content });
-          }
+          const mReqId = typeof m.requestId === 'string' ? m.requestId : undefined;
+          appendPost(m.author, cleanedContent, (e as { timestampMs?: unknown }).timestampMs, mReqId);
         }
         continue;
       }
@@ -978,7 +1309,6 @@ export class ChatHistory {
             : '';
         const cleanedTxt = resolvedTxt ? stripThinkTagBlocks(resolvedTxt) : '';
         if (cleanedTxt.trim()) {
-          const authorName = sm.author?.name?.trim();
           const replyToId =
             conversation.isGroup &&
             !(typeof e.id === 'string' && e.id.startsWith('status-')) &&
@@ -992,20 +1322,11 @@ export class ChatHistory {
                 currentEntryId: e.id,
               })
             : '';
-          const authored = authorName && conversation.isGroup ? `[${authorName}]: ${cleanedTxt}` : cleanedTxt;
-          const formatted = replyContext ? `${authored}\n\n${replyContext}` : authored;
-          const prevAssistant = msgs[msgs.length - 1];
-          if (
-            lastAssistantHasDegradedToolNote &&
-            prevAssistant &&
-            prevAssistant.role === 'assistant' &&
-            (!prevAssistant.toolCalls || prevAssistant.toolCalls.length === 0)
-          ) {
-            appendAssistantProse(prevAssistant, formatted);
-            lastAssistantHasDegradedToolNote = false;
-          } else {
-            msgs.push({ role: 'assistant', content: formatted });
-          }
+          const formatted = replyContext ? `${cleanedTxt}\n\n${replyContext}` : cleanedTxt;
+          const smReqId = typeof (sm as { requestId?: unknown }).requestId === 'string'
+            ? (sm as { requestId: string }).requestId
+            : undefined;
+          appendPost(sm.author, formatted, (e as { timestampMs?: unknown }).timestampMs, smReqId);
         }
         continue;
       }
@@ -1042,6 +1363,7 @@ export class ChatHistory {
           msgs.push({ role: 'assistant', content });
         }
         lastAssistantHasDegradedToolNote = false;
+        lastAssistantRequestId = undefined;
         continue;
       }
 
@@ -1053,7 +1375,8 @@ export class ChatHistory {
     if (pendingAnchoredRuntimeDelta && !pendingAnchoredRuntimeDelta.anchorEntryId) {
       // Keep an attachment-only or trailing user turn final by placing the runtime reminder just before it.
       const lastMsg = msgs[msgs.length - 1];
-      if (lastMsg && lastMsg.role === 'user' && msgs.length > historyStartIdx) {
+      const relayFollows = conversation.isGroup && opts?.injectedUserPrompt;
+      if (lastMsg?.role === 'user' && msgs.length > historyStartIdx && !relayFollows) {
         msgs.splice(msgs.length - 1, 0, { role: 'user', content: pendingAnchoredRuntimeDelta.content });
       } else {
         msgs.push({ role: 'user', content: pendingAnchoredRuntimeDelta.content });
@@ -1083,12 +1406,28 @@ export class ChatHistory {
       }
     }
     if (opts?.injectedUserPrompt && opts.injectedUserPrompt.trim()) {
-      const injectedContent = opts.includeUserTimestamps
-        ? `${opts.injectedUserPrompt}\n\n[Current local time: ${formatLocalTimestamp(Date.now(), userTz)} (${userTz})]`
+      const bodyWithContract = automationTailReminder
+        ? `${opts.injectedUserPrompt}\n\n<system-reminder>\n${automationTailReminder}\n</system-reminder>`
         : opts.injectedUserPrompt;
+      const injectedContent = opts.includeUserTimestamps
+        ? `${bodyWithContract}\n\n[Current local time: ${formatLocalTimestamp(Date.now(), userTz)} (${userTz})]`
+        : bodyWithContract;
       msgs.push({ role: 'user', content: injectedContent });
+    } else if (automationTailReminder) {
+      const reminderMsg = turnReminder({
+        role: 'user',
+        content: `<system-reminder>\n${automationTailReminder}\n</system-reminder>`,
+      });
+      const lastMsg = msgs[msgs.length - 1];
+      if (lastMsg?.role === 'user' && msgs.length > historyStartIdx) {
+        msgs.splice(msgs.length - 1, 0, reminderMsg);
+      } else {
+        msgs.push(reminderMsg);
+      }
     }
-    const firstUserIdx = msgs.findIndex((m, idx) => idx >= historyStartIdx && m.role === 'user');
+    const firstUserIdx = msgs.findIndex(
+      (m, idx) => idx >= historyStartIdx && m.role === 'user' && !isSyntheticTimeAnchorMessage(m),
+    );
     const prefixEnd = firstUserIdx >= 0 ? firstUserIdx : msgs.length;
     const hasLeadingOrphanToolTurn = msgs
       .slice(historyStartIdx, prefixEnd)
@@ -1098,7 +1437,9 @@ export class ChatHistory {
           (m.role === 'assistant' &&
             ((Array.isArray(m.toolCalls) && m.toolCalls.length > 0) || degradedAssistantMsgs.has(m))),
       );
-    if (hasLeadingOrphanToolTurn) {
+    // An inline handoff anchors its retained tool batches just like the live retry.
+    // Once the window steps past the checkpoint, ordinary orphan filtering applies.
+    if (hasLeadingOrphanToolTurn && (!inlineSummary || windowStepped)) {
       msgs.splice(historyStartIdx, prefixEnd - historyStartIdx);
     }
     return msgs;
