@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -40,7 +41,6 @@ import type {
   BenchSuite,
   BenchTier,
   CaseExecutionResult,
-  ExecutionModeOpt,
   HostBenchmarkReport,
   JudgeConfig,
   SseTurnMetrics,
@@ -155,10 +155,11 @@ function averageSubScores(list: ReadonlyArray<CaseSubScores | undefined>): CaseS
   const valid = list.filter((s): s is CaseSubScores => Boolean(s));
   if (valid.length === 0) return undefined;
   const round2 = (v: number) => Number(v.toFixed(2));
+  const avgLatency = averageNullable(valid.map((s) => s.latency));
   const avgCache = averageNullable(valid.map((s) => s.cache));
   return {
     correctness: round2(valid.reduce((a, s) => a + s.correctness, 0) / valid.length),
-    latency: round2(valid.reduce((a, s) => a + s.latency, 0) / valid.length),
+    latency: avgLatency !== null ? round2(avgLatency) : null,
     cache: avgCache !== null ? round2(avgCache) : null,
     efficiency: round2(valid.reduce((a, s) => a + s.efficiency, 0) / valid.length),
     hygiene: round2(valid.reduce((a, s) => a + s.hygiene, 0) / valid.length),
@@ -262,7 +263,6 @@ function wrapModelConfigWithProxy(
 async function executeSingleCaseRun(params: {
   spec: BenchCaseSpec;
   tier: BenchTier;
-  mode: ExecutionModeOpt;
   client: HostBenchClient;
   spawned: SpawnedHostHandle | null;
   cliPath: string | null;
@@ -298,7 +298,6 @@ async function executeSingleCaseRun(params: {
   const {
     spec,
     tier,
-    mode,
     client,
     spawned,
     dataDir,
@@ -326,7 +325,6 @@ async function executeSingleCaseRun(params: {
     const agentId = await client.createAgent({
       name: `Bench-${spec.id}`,
       instructions: spec.agentInstructions ?? '',
-      executionMode: mode,
       workspaceDir: wsDir,
     });
 
@@ -348,7 +346,6 @@ async function executeSingleCaseRun(params: {
       client,
       cliPath: params.cliPath,
       tier,
-      mode,
       agentId,
       workspaceDir: wsDir,
       dataDir,
@@ -369,7 +366,19 @@ async function executeSingleCaseRun(params: {
         observedTurns.push(turn);
         return turn;
       },
-      firePromptAsync: async (prompt) => {
+      firePromptAsync: async (prompt, opts) => {
+        if (opts?.replyTo) {
+          const clientNonce = `bench-${randomUUID()}`;
+          const sentAtMs = Date.now();
+          await client.rpc('sendPrompt', {
+            agentId,
+            clientNonce,
+            prompt,
+            replyTo: opts.replyTo,
+          });
+          asyncSends.push(sentAtMs);
+          return { clientNonce, sentAtMs };
+        }
         const sent = await client.firePromptAsync(agentId, prompt);
         asyncSends.push(sent.sentAtMs);
         return sent;
@@ -395,7 +404,6 @@ async function executeSingleCaseRun(params: {
         const peerId = await client.createAgent({
           name: peerOpts.name,
           instructions: peerOpts.instructions ?? '',
-          executionMode: mode,
           workspaceDir: peerOpts.workspaceDir ?? wsDir,
         });
         await client.setBotToolPermissions(peerId, {
@@ -612,6 +620,12 @@ async function executeSingleCaseRun(params: {
       const p0Count = verification.violations.filter((v) => v.severity === 'p0').length;
       const p1Count = verification.violations.filter((v) => v.severity === 'p1').length;
 
+      const isPureInProcess =
+        effectiveTtftMs === null &&
+        hostOverheadMs === null &&
+        wireSummary.count === 0 &&
+        observedTurns.length === 0;
+
       // Replay the same timings under the old attribution for auditability, including
       // the overhead-dependent single-step bonus. Only the direct measurement scores.
       const scoreWithOverhead = (ms: number | null) => {
@@ -620,8 +634,8 @@ async function executeSingleCaseRun(params: {
         });
         return blendContinuousCaseScore({
           correctness: rawCorrectness,
-          latency: latencySub,
-          hostOverhead: scoreHostOverheadCurve(ms),
+          latency: isPureInProcess ? null : latencySub,
+          hostOverhead: isPureInProcess ? null : scoreHostOverheadCurve(ms),
           cache: cacheSub,
           efficiency: Number((0.55 * stepSub + 0.45 * wireSub).toFixed(2)),
           hygiene: hygieneSub,
@@ -709,7 +723,6 @@ export interface RunHostBenchmarkOptions {
   target: string;
   tier: BenchTier;
   suite: BenchSuite;
-  mode: ExecutionModeOpt;
   runs?: number;
   filter?: string;
   modelConfig?: ModelRoutingConfig;
@@ -754,7 +767,7 @@ export async function runHostBenchmark(opts: RunHostBenchmarkOptions): Promise<H
   const tempRootWs = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-bench-allowed-'));
 
   try {
-    opts.onProgress?.(`Preparing target host: ${opts.target} (${opts.mode})...`);
+    opts.onProgress?.(`Preparing target host: ${opts.target}...`);
     prepared = await prepareHostBinary(opts.target, opts.repoRoot, { noBuild: opts.noBuild });
 
     let modelConfig: ModelRoutingConfig;
@@ -822,7 +835,6 @@ export async function runHostBenchmark(opts: RunHostBenchmarkOptions): Promise<H
         const res = await executeSingleCaseRun({
           spec,
           tier: opts.tier,
-          mode: opts.mode,
           client,
           spawned,
           cliPath: prepared.cliPath ?? null,
@@ -923,7 +935,7 @@ export async function runHostBenchmark(opts: RunHostBenchmarkOptions): Promise<H
         ref: prepared.ref,
         ...(prepared.commitSha ? { commitSha: prepared.commitSha } : {}),
         ...(prepared.url ? { url: prepared.url } : {}),
-        mode: opts.mode,
+        mode: 'adaptive',
       },
       scorecard,
       wireSummary: summarizeContinuity(caseResults),
@@ -946,8 +958,6 @@ export async function runHostBenchmark(opts: RunHostBenchmarkOptions): Promise<H
 export interface CompareHostsOptions {
   base: string;
   head: string;
-  baseMode: ExecutionModeOpt;
-  headMode: ExecutionModeOpt;
   tier: BenchTier;
   suite: BenchSuite;
   runs?: number;
@@ -965,7 +975,6 @@ export async function compareHosts(opts: CompareHostsOptions): Promise<AbBenchma
     target: opts.base,
     tier: opts.tier,
     suite: opts.suite,
-    mode: opts.baseMode,
     runs: opts.runs,
     filter: opts.filter,
     modelConfig: opts.modelConfig,
@@ -978,7 +987,6 @@ export async function compareHosts(opts: CompareHostsOptions): Promise<AbBenchma
     target: opts.head,
     tier: opts.tier,
     suite: opts.suite,
-    mode: opts.headMode,
     runs: opts.runs,
     filter: opts.filter,
     modelConfig: opts.modelConfig,
@@ -1018,7 +1026,7 @@ export async function compareHosts(opts: CompareHostsOptions): Promise<AbBenchma
   const comparison = compareUxScorecards(
     { scorecard: base.scorecard, cases: base.cases },
     { scorecard: head.scorecard, cases: head.cases },
-    { judgeWeight },
+    { judgeWeight, tier: opts.tier },
   );
 
   return {

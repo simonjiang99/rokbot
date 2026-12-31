@@ -1,4 +1,3 @@
-import type { ExecutionMode } from '@rokbot/protocol';
 import type { HostDatabase } from '../storage/db.js';
 import {
   buildRalphWorkerPrompt,
@@ -13,7 +12,9 @@ import {
   type WorktreeInfo,
 } from './engine/index.js';
 import type { PromptRole } from './prompt-assembler.js';
-import type { ChatMessage } from './providers/types.js';
+import type { ChatMessage, ToolSpec } from './providers/types.js';
+import type { SentPrefixState } from './context-planner.js';
+import type { TurnRouteSnapshot } from './router.js';
 import type { PendingWorkLedger } from './turn-continuity.js';
 import type { WorkerActivity } from './worker-activity.js';
 import type { TurnAttachments } from './turn-attachments.js';
@@ -26,8 +27,6 @@ interface WorkerDelegationDeps {
   subagents: SubagentRuntime;
   workerResourceLock: WorkerResourceLock;
   workingState: WorkingStateProjector;
-  isDualBrainFrontdeskEnabled: (userId: string, agentId?: string) => boolean;
-  resolveAgentExecutionMode: (userId: string, agentId?: string) => ExecutionMode;
   syncActiveProgress: (agentId: string, opts?: { publish?: boolean }) => void;
   executeSubagentLoop: WorkerLoop['executeSubagentLoop'];
   turnAttachments: TurnAttachments;
@@ -87,7 +86,6 @@ export class WorkerDelegation {
     voiceCallId?: string;
     bubbleApprovals?: boolean;
   }): Promise<Record<string, unknown>> {
-    const forceAsyncFrontdesk = !params.origin && this.deps.isDualBrainFrontdeskEnabled(params.userId, params.conversationAgentId);
     const live = this.deps.subagents.getSubagent(params.subagentId);
     if (live?.peerDelegation) {
       return {
@@ -96,19 +94,10 @@ export class WorkerDelegation {
       };
     }
     if (live && live.status === 'running') {
-      if (live.conversationAgentId !== params.conversationAgentId && live.parentAgentId !== params.parentAgentId) {
+      if (live.conversationAgentId !== params.conversationAgentId) {
         return { ok: false, error: 'forbidden' };
       }
       const steered = this.deps.subagents.steerSubagent(params.subagentId, params.message);
-      if (forceAsyncFrontdesk) {
-        return {
-          ...steered,
-          mode: 'steered',
-          background: true,
-          subagentId: params.subagentId,
-          note: 'Steered asynchronously in background; end your turn now and the worker will wake you when finished. Always speak to the user strictly in first person ("我" / "I") — never mention workers, subtasks, 子任务, or 我让人.',
-        };
-      }
       if (params.awaitResult && steered.ok) {
         const outcome = await this.awaitSubagent(params.subagentId, params.timeoutMs, params.parentAgentId, {
           suppressWakeup: true,
@@ -122,7 +111,7 @@ export class WorkerDelegation {
     if (!session) {
       return { ok: false, error: `Subagent session not found: ${params.subagentId}` };
     }
-    if (session.conversationAgentId !== params.conversationAgentId && session.parentAgentId !== params.parentAgentId) {
+    if (session.conversationAgentId !== params.conversationAgentId) {
       return { ok: false, error: 'forbidden' };
     }
     if (session.subagentType === 'peer-internal') {
@@ -150,8 +139,7 @@ export class WorkerDelegation {
         : undefined;
     const background =
       params.background === true ||
-      (params.origin === 'voice' && params.awaitResult === false) ||
-      forceAsyncFrontdesk;
+      (params.origin === 'voice' && params.awaitResult === false);
     const { record, promise } = this.deps.executeSubagentLoop({
       parentAgentId: session.parentAgentId,
       conversationAgentId: session.conversationAgentId,
@@ -178,9 +166,6 @@ export class WorkerDelegation {
         background: true,
         status: record.status,
         subagentId: record.id,
-        ...(forceAsyncFrontdesk
-          ? { note: 'Resumed asynchronously in background; end your turn now and the worker will wake you when finished. Always speak to the user strictly in first person ("我" / "I") — never mention workers, subtasks, 子任务, or 我让人.' }
-          : {}),
       };
     }
     const res = await promise;
@@ -352,6 +337,47 @@ export class WorkerDelegation {
     return rec;
   }
 
+  handOffMainTurnToBackground(params: {
+    parentAgentId: string;
+    conversationAgentId: string;
+    userId: string;
+    prompt: string;
+    requireParentReport?: boolean;
+    targetUserEntryId?: string;
+    targetUserSeq?: number;
+    targetUserPrompt?: string;
+    handoff: {
+      messages: ChatMessage[];
+      sentState: SentPrefixState | null;
+      tools: ToolSpec[];
+      routeSnapshot: TurnRouteSnapshot;
+      providerId?: string;
+      profileId?: string;
+      model?: string;
+      maxRemainingSteps: number;
+    };
+  }): { ok: boolean; subagentId: string; error?: string } {
+    const { record } = this.deps.executeSubagentLoop({
+      parentAgentId: params.parentAgentId,
+      conversationAgentId: params.conversationAgentId,
+      userId: params.userId,
+      prompt: params.prompt,
+      subagentType: 'generalPurpose',
+      background: true,
+      bubbleApprovals: true,
+      ...(params.requireParentReport ? { requireParentReport: true } : {}),
+      ...(params.targetUserEntryId ? { targetUserEntryId: params.targetUserEntryId } : {}),
+      ...(params.targetUserSeq ? { targetUserSeq: params.targetUserSeq } : {}),
+      ...(params.targetUserPrompt ? { targetUserPrompt: params.targetUserPrompt } : {}),
+      handoff: params.handoff,
+    });
+    if (record.status === 'error') {
+      return { ok: false, subagentId: record.id, error: record.error ?? 'Worker rejected' };
+    }
+    this.deps.syncActiveProgress(params.conversationAgentId, { publish: true });
+    return { ok: true, subagentId: record.id };
+  }
+
   async dispatchWorkerTask(params: {
     parentAgentId: string;
     conversationAgentId: string;
@@ -365,12 +391,10 @@ export class WorkerDelegation {
     maxSteps?: number;
     bubbleApprovals?: boolean;
   }): Promise<Record<string, unknown>> {
-    const executionMode = this.deps.resolveAgentExecutionMode(params.userId, params.conversationAgentId);
-    const forceAsyncFrontdesk = false;
     const effectiveFork =
       typeof params.fork === 'boolean'
         ? params.fork
-        : executionMode === 'adaptive' && params.subagentType !== 'computerUse' && !params.reuseSticky;
+        : params.subagentType !== 'computerUse' && !params.reuseSticky;
     const sticky = params.reuseSticky ? this.getRecentStickyWorker(params.conversationAgentId) : null;
     if (sticky) {
       return await this.messageSubagent({
@@ -379,8 +403,7 @@ export class WorkerDelegation {
         parentAgentId: params.parentAgentId,
         conversationAgentId: params.conversationAgentId,
         userId: params.userId,
-        awaitResult: forceAsyncFrontdesk ? false : params.background === false,
-        ...(forceAsyncFrontdesk ? { background: true } : {}),
+        awaitResult: params.background === false,
         ...(params.bubbleApprovals !== undefined ? { bubbleApprovals: params.bubbleApprovals } : {}),
       });
     }
@@ -399,8 +422,8 @@ export class WorkerDelegation {
       }
     }
 
-    const background = forceAsyncFrontdesk ? true : params.background !== false;
-    const initialImages = !params.fork
+    const background = params.background !== false;
+    const initialImages = !effectiveFork
       ? this.deps.turnAttachments.collectRecentTurnImages(params.conversationAgentId)
       : [];
     const { record, promise } = this.deps.executeSubagentLoop({
@@ -445,7 +468,9 @@ export class WorkerDelegation {
     subagentId?: string;
   }): Record<string, unknown> {
     const now = Date.now();
-    const list = this.deps.subagents.listSubagents(params.parentAgentId);
+    const list = this.deps.subagents
+      .listSubagents(params.parentAgentId)
+      .filter((r) => r.conversationAgentId === params.conversationAgentId);
     const filtered = params.subagentId ? list.filter((r) => r.id === params.subagentId) : list;
     const sticky = this.getRecentStickyWorker(params.conversationAgentId);
     return {
@@ -478,20 +503,20 @@ export class WorkerDelegation {
   }): Promise<Record<string, unknown>> {
     const targetId =
       params.subagentId ||
-      this.deps.subagents.listRunningSubagents(params.parentAgentId)[0]?.id ||
+      this.deps.subagents
+        .listRunningSubagents(params.parentAgentId)
+        .find((r) => r.conversationAgentId === params.conversationAgentId)?.id ||
       this.getRecentStickyWorker(params.conversationAgentId)?.subagentId;
     if (!targetId) {
       return { ok: false, error: 'No active or recent sticky worker found for this conversation.' };
     }
-    const forceAsyncFrontdesk = this.deps.isDualBrainFrontdeskEnabled(params.userId, params.conversationAgentId);
     return await this.messageSubagent({
       subagentId: targetId,
       message: params.message,
       parentAgentId: params.parentAgentId,
       conversationAgentId: params.conversationAgentId,
       userId: params.userId,
-      awaitResult: forceAsyncFrontdesk ? false : params.awaitResult,
-      ...(forceAsyncFrontdesk ? { background: true } : {}),
+      awaitResult: params.awaitResult,
       timeoutMs: params.timeoutMs,
       ...(params.bubbleApprovals !== undefined ? { bubbleApprovals: params.bubbleApprovals } : {}),
     });
@@ -503,9 +528,18 @@ export class WorkerDelegation {
     subagentId?: string;
     reason?: string;
   }): Record<string, unknown> {
-    const targetId = params.subagentId || this.deps.subagents.listRunningSubagents(params.parentAgentId)[0]?.id;
+    const runningInConv = this.deps.subagents
+      .listRunningSubagents(params.parentAgentId)
+      .filter((r) => r.conversationAgentId === params.conversationAgentId);
+    const targetId = params.subagentId || runningInConv[0]?.id;
     if (!targetId) {
       return { ok: false, status: 'not-running' };
+    }
+    if (params.subagentId) {
+      const target = this.deps.subagents.getSubagent(params.subagentId);
+      if (target && target.conversationAgentId !== params.conversationAgentId) {
+        return { ok: false, subagentId: targetId, status: 'not-running' };
+      }
     }
     const stopped = this.deps.subagents.abortSubagent(targetId, params.reason, params.parentAgentId);
     if (stopped) this.deps.workerResourceLock.release(targetId);

@@ -1,13 +1,36 @@
 import { ConnectorsManager, isHostOnlyConnectorMeta } from '../../../connectors/manager.js';
 import { handleConnectorRoutes } from '../../../connectors/routes.js';
 import { getPluginEngine, redactPluginConfig } from '../../../plugins/engine.js';
-import { isValidCron } from '../../../kernel/scheduler.js';
+import { parseSkillEvalJson } from '../../../kernel/skill-eval.js';
+import { AUTOMATION_UNATTENDED_POLICIES, isValidCron, type AutomationUnattendedPolicy } from '../../../kernel/scheduler.js';
+import { normalizeExtraAllowedTools } from '../../../kernel/tools/role-policy.js';
 import { badRequest, conflict, forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
 import { uuid } from '../../../util/ids.js';
 import { handleFederationLocalRoutes } from '../../federation.js';
 import { handleLocalExecRoutes } from '../../local-exec.js';
 import { handleShareRoutes } from '../../sharing.js';
 import { buildUserProfilePayload, mapCanvasRow, type LocalRouteContext } from './helpers.js';
+
+function parseHttpUnattendedPolicy(raw: unknown, role: 'admin' | 'member'): AutomationUnattendedPolicy | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || !AUTOMATION_UNATTENDED_POLICIES.includes(raw as AutomationUnattendedPolicy)) {
+    throw badRequest('unattendedPolicy must be ask, allow-read-only, allow-all, or skip');
+  }
+  if (raw === 'allow-all' && role !== 'admin') {
+    throw forbidden('admin permission required for unattendedPolicy=allow-all');
+  }
+  return raw as AutomationUnattendedPolicy;
+}
+
+function parseHttpExtraAllowedTools(raw: unknown, role: 'admin' | 'member'): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) throw badRequest('extraAllowedTools must be an array of tool names');
+  const normalized = normalizeExtraAllowedTools(raw);
+  if (normalized.length > 0 && role !== 'admin') {
+    throw forbidden('admin permission required for extraAllowedTools');
+  }
+  return normalized;
+}
 
 export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRouteContext): Promise<boolean> {
   const { req, res, url, pathname, method, auth, deps, origin } = ctx;
@@ -25,6 +48,8 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
       description: String(r.description ?? ''),
       content: String(r.content ?? ''),
       published: Boolean(r.published),
+      status: r.status === 'draft' ? 'draft' : 'active',
+      eval: parseSkillEvalJson(r.eval_json),
       version: Number(r.version ?? 1),
       authorType: String(r.author_type ?? 'user'),
       turnId: r.turn_id ? String(r.turn_id) : null,
@@ -70,11 +95,12 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
     const content = String(body.content ?? '');
     const authorType = typeof body.authorType === 'string' ? body.authorType : 'user';
     const turnId = typeof body.turnId === 'string' ? body.turnId : null;
+    const status = body.status === 'draft' ? 'draft' : 'active';
     deps.db.db
       .prepare(
-        'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, version, author_type, turn_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?)',
+        'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, status, version, author_type, turn_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?)',
       )
-      .run(id, agentId, name, description, content, auth.user.id, authorType, turnId, now, now);
+      .run(id, agentId, name, description, content, auth.user.id, status, authorType, turnId, now, now);
     deps.db.db
       .prepare(
         'INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, 1, ?, ?, ?, 0, ?)',
@@ -89,6 +115,8 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
         description,
         content,
         published: false,
+        status,
+        eval: null,
         version: 1,
         authorType,
         turnId,
@@ -100,7 +128,7 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
     return true;
   }
 
-  const skillMatch = /^\/local\/skills\/([^/]+)(\/revisions|\/restore)?$/.exec(pathname);
+  const skillMatch = /^\/local\/skills\/([^/]+)(\/revisions|\/restore|\/publish|\/eval)?$/.exec(pathname);
   if (skillMatch) {
     const skillId = decodeURIComponent(skillMatch[1]!);
     const sub = skillMatch[2] ?? '';
@@ -160,6 +188,26 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
       });
       return true;
     }
+    if (sub === '/publish' && method === 'POST') {
+      const now = Date.now();
+      deps.db.db
+        .prepare("UPDATE skills SET status = 'active', updated_at_ms = ? WHERE id = ?")
+        .run(now, skillId);
+      const updated = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown>;
+      deps.bus.publish('skills-review', { skillId, agentId: updated.agent_id ? String(updated.agent_id) : null, published: true });
+      sendJson(res, 200, { ok: true, skill: mapSkillRow(updated) });
+      return true;
+    }
+    if (sub === '/eval' && method === 'POST') {
+      if (!deps.kernel?.evaluateDraftSkill) {
+        throw badRequest('skill evaluator unavailable');
+      }
+      const targetAgentId = row.agent_id ? String(row.agent_id) : 'main';
+      const evalResult = await deps.kernel.evaluateDraftSkill(skillId, targetAgentId, auth.user.id);
+      const updated = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown>;
+      sendJson(res, 200, { ok: true, eval: evalResult, skill: mapSkillRow(updated) });
+      return true;
+    }
     if (!sub && (method === 'PUT' || method === 'PATCH')) {
       const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
       const maxVer = (deps.db.db.prepare('SELECT COALESCE(MAX(version), 0) AS m FROM skill_revisions WHERE skill_id = ?').get(skillId) as { m: number }).m;
@@ -204,11 +252,12 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
   if (pathname === '/local/automations' && (method === 'GET' || method === 'POST')) {
     if (method === 'GET') {
       const agentId = url.searchParams.get('agentId');
+      const includePlugin = url.searchParams.get('includePlugin') === '1' || url.searchParams.get('includePlugin') === 'true';
       if (agentId) {
         deps.auth.assertAgentAccess(auth, agentId);
-        sendJson(res, 200, { ok: true, automations: deps.scheduler.listForAgent(agentId) });
+        sendJson(res, 200, { ok: true, automations: deps.scheduler.listForAgent(agentId, { includePlugin }) });
       } else {
-        sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.id) });
+        sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.id, { includePlugin }) });
       }
       return true;
     }
@@ -236,6 +285,8 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
     const prompt = String(body.prompt ?? '').trim();
     if (triggerType === 'cron' && (!cron || !isValidCron(cron))) throw badRequest('invalid cron expression');
     if (!prompt) throw badRequest('prompt is required');
+    const unattendedPolicy = parseHttpUnattendedPolicy(body.unattendedPolicy, auth.user.role);
+    const extraAllowedTools = parseHttpExtraAllowedTools(body.extraAllowedTools, auth.user.role);
     const created = deps.scheduler.createAutomation(agentId, {
       name,
       triggerType,
@@ -246,6 +297,8 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
       triggerDescription: typeof body.triggerDescription === 'string' ? body.triggerDescription : undefined,
       eventTrigger: body.eventTrigger && typeof body.eventTrigger === 'object' ? (body.eventTrigger as Record<string, unknown>) : undefined,
       deliveryTarget: typeof body.deliveryTarget === 'string' ? body.deliveryTarget : undefined,
+      unattendedPolicy,
+      extraAllowedTools,
       prompt,
       enabled: body.enabled !== false,
     });
@@ -320,6 +373,8 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
       if ((triggerType === undefined || triggerType === 'cron') && typeof cron === 'string' && cron.trim().length > 0 && !isValidCron(cron)) {
         throw badRequest('invalid cron expression');
       }
+      const unattendedPolicy = parseHttpUnattendedPolicy(body.unattendedPolicy, auth.user.role);
+      const extraAllowedTools = parseHttpExtraAllowedTools(body.extraAllowedTools, auth.user.role);
       const updated = deps.scheduler.updateAutomation(row.agent_id, autoId, {
         name: typeof body.name === 'string' ? body.name : undefined,
         triggerType,
@@ -330,6 +385,8 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
         triggerDescription: typeof body.triggerDescription === 'string' ? body.triggerDescription : undefined,
         eventTrigger: body.eventTrigger && typeof body.eventTrigger === 'object' ? (body.eventTrigger as Record<string, unknown>) : undefined,
         deliveryTarget: typeof body.deliveryTarget === 'string' ? body.deliveryTarget : undefined,
+        unattendedPolicy,
+        extraAllowedTools,
         prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
       });

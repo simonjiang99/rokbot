@@ -307,6 +307,8 @@ export const AutomationSummarySchema = z.object({
   triggerDescription: z.string().optional(),
   eventTrigger: z.record(z.string(), z.unknown()).optional(),
   deliveryTarget: z.string().optional(),
+  unattendedPolicy: z.enum(['ask', 'allow-read-only', 'allow-all', 'skip']).optional(),
+  extraAllowedTools: z.array(z.string()).optional(),
   lastRunAt: z.number().nullable().optional(),
   nextRunAt: z.number().nullable().optional(),
   lastRunAtMs: z.number().nullable().optional(),
@@ -340,12 +342,30 @@ export const AutomationRunsPageSchema = z.object({
 export type AutomationRunsPage = z.infer<typeof AutomationRunsPageSchema>;
 
 // Skills & Skill Reviews
+export const SkillEvalResultSchema = z.object({
+  status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']),
+  ran: z.number().int().nonnegative().default(0),
+  baselineToolCalls: z.number().int().nonnegative().default(0),
+  candidateToolCalls: z.number().int().nonnegative().default(0),
+  toolCallsDelta: z.number().int().default(0),
+  newTools: z.array(z.string()).default([]),
+  removedTools: z.array(z.string()).default([]),
+  flagged: z.array(z.string()).default([]),
+  model: z.string().optional(),
+  error: z.string().optional(),
+  updatedAtMs: z.number(),
+}).passthrough();
+export type SkillEvalResult = z.infer<typeof SkillEvalResultSchema>;
+
 export const SkillSummarySchema = z.object({
   id: z.string().min(1),
   agentId: z.string().min(1),
   name: z.string().min(1),
   description: z.string().default(''),
   content: z.string().default(''),
+  published: z.boolean().optional(),
+  status: z.enum(['active', 'draft']).optional(),
+  eval: SkillEvalResultSchema.nullable().optional(),
   version: z.number().int().positive().default(1),
   authorType: z.enum(['user', 'agent', 'system']).or(z.string()).default('user'),
   turnId: z.string().nullable().optional(),
@@ -516,8 +536,19 @@ export const VoiceReplayResponseSchema = z.object({
   mimeType: z.string(),
   source: z.enum(['cache', 'tts']).optional(),
   durationMs: z.number().nonnegative().optional(),
+  streamUrl: z.string().optional(),
 }).passthrough();
 export type VoiceReplayResponse = z.infer<typeof VoiceReplayResponseSchema>;
+
+export const AudioStreamTicketResponseSchema = z.object({
+  ok: z.boolean().optional(),
+  streamUrl: z.string().min(1),
+  mimeType: z.string().optional(),
+  source: z.enum(['cache', 'tts']).optional(),
+  durationMs: z.number().nonnegative().optional(),
+  expiresAtMs: z.number().nonnegative().optional(),
+}).passthrough();
+export type AudioStreamTicketResponse = z.infer<typeof AudioStreamTicketResponseSchema>;
 
 export const VoiceCallRecordSchema = z.object({
   id: z.string().min(1),
@@ -792,7 +823,14 @@ export const SuggestionsSettingsSchema = z.object({
   completionEnabled: z.boolean(),
   learningEnabled: z.boolean(),
   localCompletionEnabled: z.boolean(),
+  runningChipsEnabled: z.boolean().optional(),
   displayStyle: SuggestionsDisplayStyleSchema.optional(),
+  aiPrompt: z.string().optional(),
+  completionPrompt: z.string().optional(),
+  tenantAiPrompt: z.string().optional(),
+  tenantCompletionPrompt: z.string().optional(),
+  effectiveAiPrompt: z.string().optional(),
+  effectiveCompletionPrompt: z.string().optional(),
   quickPhrases: z.array(QuickPhraseSchema),
   updatedAt: z.string().nullable(),
 });
@@ -807,6 +845,7 @@ export const SuggestionItemSchema = z.object({
 export const SuggestionsResponseSchema = z.object({
   enabled: z.boolean(),
   aiEnabled: z.boolean(),
+  runningChipsEnabled: z.boolean().optional(),
   quickPhrases: z.array(QuickPhraseSchema),
   aiSuggestions: z.array(z.string()),
   frequentSuggestions: z.array(z.string()).optional(),
@@ -818,6 +857,8 @@ export const SuggestionsResponseSchema = z.object({
   items: z.array(SuggestionItemSchema),
   source: z.string(),
   cached: z.boolean(),
+  stale: z.boolean().optional(),
+  refreshing: z.boolean().optional(),
   lang: z.string(),
   agentId: z.string(),
   requestId: z.string(),
@@ -843,6 +884,7 @@ export const SuggestionsRequestSchema = z.object({
   locale: z.string().optional(),
   requestId: z.string().optional(),
   prefetch: z.boolean().optional(),
+  allowStale: z.boolean().optional(),
   refresh: z.boolean().optional(),
   force: z.boolean().optional(),
   excludeSuggestions: z.array(z.string()).optional(),

@@ -101,7 +101,9 @@ export function syncActiveProgress(
     hasLiveJobs ||
     hasPlan ||
     hasGoal ||
-    db.listAgentTasks(agentId).length > 0
+    db.listAgentTasks(agentId).some(
+      (t) => t.status === 'queued' || t.status === 'in_progress' || t.status === 'for_review',
+    )
   ) {
     db.recomputeActiveProgress(agentId);
   }
@@ -125,6 +127,7 @@ export function getSessionProjection(deps: {
   subagentLiveActivity: WorkerActivity['subagentLiveActivity'];
   backgroundJobs: BackgroundJobManager;
   tracer: SpanCollector;
+  hasPendingWakeup?: (agentId: string) => boolean;
 }, agentId: string): SessionProjection {
   const ag = deps.db.getAgentRecord(agentId);
   const pendingRow = deps.db.db
@@ -137,6 +140,7 @@ export function getSessionProjection(deps: {
     agentId,
     isRunning: Boolean(ag?.isRunning) || deps.turns.current(agentId)?.state === 'WAITING_TOOL',
     awaitingUserResponse: ag?.awaitingUserResponse ?? null,
+    ...(deps.hasPendingWakeup ? { pendingWakeup: deps.hasPendingWakeup(agentId) } : {}),
     plan: deps.planMode.get(agentId),
     goal: deps.db.getAgentGoal(agentId),
     workingState: deps.workingState.get(agentId),

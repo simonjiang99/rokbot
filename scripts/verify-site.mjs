@@ -22,6 +22,35 @@ const FORBIDDEN_SITE_PATTERNS = [
   /rokbot-patches-v/i,
 ];
 
+const ALLOWED_COSFOC_ORIGINS = new Set([
+  'https://rokbot.cosfoc.com',
+  'http://rokbot.cosfoc.com',
+  'https://updates.rokbot.cosfoc.com',
+  'http://updates.rokbot.cosfoc.com',
+]);
+
+const PRIVATE_GATEWAY_URL_PATTERNS = [
+  /\bcode\.cosfoc\.com\b/i,
+  /https?:\/\/(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?::\d+)?/i,
+  /https?:\/\/[a-z0-9.-]+\.(?:local|internal|lan|home|corp|intranet)(?::\d+)?\b/i,
+];
+
+function checkPublicDocPrivacy(file, content, { checkPrivateUrls = true } = {}) {
+  const rel = path.relative(REPO, file);
+  for (const m of content.matchAll(/https?:\/\/([a-z0-9.-]+\.)?cosfoc\.com/gi)) {
+    if (!ALLOWED_COSFOC_ORIGINS.has(m[0].toLowerCase())) {
+      errors.push(`Forbidden private gateway domain (${m[0]}) found in ${rel}`);
+    }
+  }
+  if (checkPrivateUrls) {
+    for (const pat of PRIVATE_GATEWAY_URL_PATTERNS) {
+      if (pat.test(content)) {
+        errors.push(`Forbidden private/internal gateway URL (${pat}) found in ${rel}`);
+      }
+    }
+  }
+}
+
 const errors = [];
 
 function walkFiles(dir) {
@@ -92,6 +121,7 @@ for (const htmlFile of htmlFiles) {
       errors.push(`Forbidden legacy reference (${pat}) found in ${path.relative(REPO, htmlFile)}`);
     }
   }
+  checkPublicDocPrivacy(htmlFile, content, { checkPrivateUrls: true });
   const attrRe = /(?:src|href|poster|srcset)=["']([^"']+)["']/gi;
   let m;
   while ((m = attrRe.exec(content)) !== null) {
@@ -108,7 +138,7 @@ for (const htmlFile of htmlFiles) {
   }
 }
 
-// Also scan site JS/CSS/txt for legacy patterns
+// Also scan site JS/CSS/txt for legacy patterns & leaked private endpoints
 for (const file of siteFiles) {
   if (!/\.(js|css|txt|xml|webmanifest)$/i.test(file)) continue;
   const content = fs.readFileSync(file, 'utf8');
@@ -117,6 +147,8 @@ for (const file of siteFiles) {
       errors.push(`Forbidden legacy reference (${pat}) found in ${path.relative(REPO, file)}`);
     }
   }
+  const isDemoBundle = path.relative(REPO, file).startsWith(`site${path.sep}demo${path.sep}assets${path.sep}`);
+  checkPublicDocPrivacy(file, content, { checkPrivateUrls: !isDemoBundle });
 }
 
 // 3. Verify all 5 READMEs use their own localized screenshot directory and all images exist
@@ -135,6 +167,7 @@ for (const { file, locale } of readmeExpectations) {
     continue;
   }
   const content = fs.readFileSync(full, 'utf8');
+  checkPublicDocPrivacy(full, content, { checkPrivateUrls: true });
   const expectedPrefix = `docs/assets/screenshots/${locale}/`;
   const requiredShots = [
     'banner-light.png',
@@ -168,6 +201,17 @@ for (const { file, locale } of readmeExpectations) {
       errors.push(`${file} references another locale's screenshot: ${target}`);
     }
   }
+}
+
+// 4. Verify competitor benchmark & verification docs contain no leaked private endpoints
+const benchDocDir = path.join(REPO, 'packages/host/benchmarks/competitor');
+for (const file of walkFiles(benchDocDir)) {
+  if (!file.endsWith('.md')) continue;
+  checkPublicDocPrivacy(file, fs.readFileSync(file, 'utf8'), { checkPrivateUrls: true });
+}
+const roundVerificationDoc = path.join(REPO, 'docs/round-13-host-verification.md');
+if (fs.existsSync(roundVerificationDoc)) {
+  checkPublicDocPrivacy(roundVerificationDoc, fs.readFileSync(roundVerificationDoc, 'utf8'), { checkPrivateUrls: true });
 }
 
 if (errors.length > 0) {

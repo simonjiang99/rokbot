@@ -1,4 +1,27 @@
-export type AutomationTriggerType = 'cron' | 'webhook' | 'event' | 'manual';
+export type AutomationTriggerType = 'cron' | 'webhook' | 'event' | 'manual' | 'plugin';
+
+export type AutomationUnattendedPolicy = 'ask' | 'allow-read-only' | 'allow-all' | 'skip';
+
+export const AUTOMATION_UNATTENDED_POLICIES: readonly AutomationUnattendedPolicy[] = [
+  'ask',
+  'allow-read-only',
+  'allow-all',
+  'skip',
+] as const;
+
+export function normalizeUnattendedPolicy(raw: unknown): AutomationUnattendedPolicy {
+  return raw === 'allow-read-only' || raw === 'allow-all' || raw === 'skip' ? raw : 'ask';
+}
+
+export interface AutomationRunContext {
+  runId: string;
+  automationId: string;
+  automationName: string;
+  startedAtMs: number;
+  runTimeoutMs: number;
+  unattendedPolicy: AutomationUnattendedPolicy;
+  extraAllowedTools?: string[];
+}
 
 export interface AutomationTriggerPayloadContext {
   rawBody?: string;
@@ -20,6 +43,10 @@ export type AutomationSummaryRecord = {
   triggerDescription?: string;
   eventTrigger?: Record<string, unknown>;
   deliveryTarget?: string;
+  unattendedPolicy?: AutomationUnattendedPolicy;
+  extraAllowedTools?: string[];
+  pluginId?: string;
+  pluginPayload?: Record<string, unknown>;
   enabled: boolean;
   prompt: string;
   lastRunAt?: number;
@@ -43,4 +70,19 @@ export interface AutomationWebhookCredentialResult {
   hasSecret: true;
 }
 
-export type AutomationTriggerFn = (agentId: string, prompt: string, automationId: string) => Promise<string | void>;
+export type AutomationTriggerFn = (
+  agentId: string,
+  prompt: string,
+  automationId: string,
+  runContext?: AutomationRunContext,
+) => Promise<string | void>;
+
+export type PluginScheduleFireHandler = (evt: {
+  pluginId: string;
+  automationId: string;
+  agentId: string;
+  ownerUserId: string;
+  name: string;
+  payload: Record<string, unknown>;
+  isOneShot: boolean;
+}) => Promise<void>;

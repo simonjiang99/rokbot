@@ -84,7 +84,7 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
               var nextSum = pr.summaryThresholdTokens && pr.summaryThresholdTokens < overrideCtx
                 ? pr.summaryThresholdTokens
                 : Math.round(overrideCtx * 0.75);
-              return Object.assign({}, pr, { contextWindowTokens: overrideCtx, summaryThresholdTokens: nextSum, contextMode: 'manual' });
+              return Object.assign({}, pr, { contextWindowTokens: overrideCtx, summaryThresholdTokens: nextSum });
             });
           }
         }
@@ -415,6 +415,7 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
             '<div class="field-group hero-quick-field" style="margin:0;width:160px"><label class="field-label">' + esc(t('自动压缩阈值', 'Compaction Threshold')) + '</label><input class="input mono" id="heroSumInput" style="height:32px;font-size:12.5px" placeholder="400k / 75%" value="' + esc(curSumShort) + '" /></div>' +
             '<button type="button" class="btn btn-sm" id="heroSaveCtxBtn" style="height:32px">' + esc(t('保存生效', 'Save & Apply')) + '</button>' +
             '</div>' +
+            contextModeHintHtml(defProfile) +
             '<div style="font-size:11px;color:var(--text-muted)">' + esc(t('支持简写（如 128k、200k、1m）或精确 token 数；仅修改当前主模型，不会被备用模型压低。', 'Supports shorthand (128k, 200k, 1m) or exact tokens; updates only this model without being clamped by fallbacks.')) + '</div>' +
             '</div>'
           : '<div style="display:flex;flex-direction:column;gap:8px">' +
@@ -819,27 +820,6 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
 
         '<div class="section-head"><span class="section-title">' + esc(t('场景专属路由', 'Scenario Routes')) + '</span></div>' +
         '<div class="scenario-grid" style="margin-bottom:18px">' + scenariosHtml + '</div>' +
-
-        (function () {
-          var ts = state.tenantSettings || {};
-          var execMode = ts.executionMode === 'single' ? 'single' : 'adaptive';
-          var envForced = Boolean(ts.dualBrainFrontdeskEnvForced);
-          return (
-            '<div class="card-flush" style="margin-bottom:16px" id="dualBrainFrontdeskCard">' +
-            '<div class="row" style="padding:14px 18px;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">' +
-            '<div style="flex:1;min-width:240px"><strong style="font-size:14px">' + esc(t('默认执行模式', 'Default Execution Mode')) + '</strong>' +
-            (envForced ? ' <span class="badge">' + esc(t('环境变量强制覆盖', 'Forced by env')) + '</span>' : '') +
-            '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('自适应模式（推荐）：日常短任务零额外开销直出，重活期间支持并发 Fork 与长命令自动后台升格，冷窗期零费用微压缩。也可按单个 Bot 在详情页单独覆盖。', 'Adaptive mode (recommended): zero extra token tax on everyday short tasks, parallel Fork and auto-background shell promotion when busy, and zero-LLM cold-window micro-compaction. Individual bots can override this in Bot Detail.')) + '</div></div>' +
-            '<div class="row" style="gap:10px;align-items:center">' +
-            '<select id="executionModeSelect" class="select" data-select-compact="1" style="min-width:210px"' + (envForced ? ' disabled' : '') + '>' +
-            '<option value="adaptive"' + (execMode === 'adaptive' ? ' selected' : '') + '>' + esc(t('自适应模式（推荐）', 'Adaptive (Recommended)')) + '</option>' +
-            '<option value="single"' + (execMode === 'single' ? ' selected' : '') + '>' + esc(t('单脑模式（串行单循环）', 'Single-Brain (Strict Serial)')) + '</option>' +
-            '</select>' +
-            '</div>' +
-            '</div>' +
-            '</div>'
-          );
-        })() +
 
         (function () {
           var pr = state.promptsResp || { locale: 'en', prompts: [] };

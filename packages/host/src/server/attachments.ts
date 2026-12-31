@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -19,6 +19,9 @@ const AUDIO_MIME: Record<string, string> = {
   flac: 'audio/flac',
   opus: 'audio/opus',
   weba: 'audio/webm',
+  '3gp': 'audio/3gpp',
+  '3g2': 'audio/3gpp2',
+  amr: 'audio/amr',
 };
 const IMAGE_MIME: Record<string, string> = {
   png: 'image/png',
@@ -28,6 +31,12 @@ const IMAGE_MIME: Record<string, string> = {
   gif: 'image/gif',
   svg: 'image/svg+xml',
   heic: 'image/heic',
+  heif: 'image/heif',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
+  ico: 'image/x-icon',
 };
 
 const MAX_DEFAULT_BYTES = 25 * 1024 * 1024;
@@ -35,6 +44,15 @@ const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 const MAX_READ_CHUNK = 8 * 1024 * 1024;
 const MAX_CONNECT_ATT_BYTES = 32 * 1024 * 1024;
 const STALE_UPLOAD_TTL_MS = 60 * 60 * 1000;
+const COMPLETED_UPLOAD_TTL_MS = 15 * 60 * 1000;
+const MAX_COMPLETED_UPLOAD_ENTRIES = 512;
+
+interface CompletedUploadRecord {
+  filename: string;
+  totalSize: number;
+  committedPath: string;
+  committedAtMs: number;
+}
 
 interface DiskUploadMeta {
   agentId: string;
@@ -42,6 +60,23 @@ interface DiskUploadMeta {
   totalSize: number;
   updatedAtMs: number;
   ranges: Array<[number, number]>;
+}
+
+export function clampStoredBasename(name: string, maxUtf8Bytes = 180): string {
+  if (Buffer.byteLength(name, 'utf8') <= maxUtf8Bytes) return name;
+  const ext = path.extname(name);
+  const safeExt = ext && Buffer.byteLength(ext, 'utf8') <= 32 ? ext : '';
+  const stem = safeExt ? name.slice(0, -safeExt.length) : name;
+  const stemBudget = Math.max(16, maxUtf8Bytes - Buffer.byteLength(safeExt, 'utf8'));
+  let acc = '';
+  let used = 0;
+  for (const ch of stem) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (used + b > stemBudget) break;
+    acc += ch;
+    used += b;
+  }
+  return `${acc}${safeExt}`;
 }
 
 export function validateFilename(name: string): string {
@@ -138,7 +173,7 @@ const execFileAsync = promisify(execFile);
 const THUMB_MIN_ORIGINAL_BYTES = 48 * 1024;
 const THUMB_CACHE_HIGH_WATER_BYTES = 128 * 1024 * 1024;
 const THUMB_CACHE_LOW_WATER_BYTES = 96 * 1024 * 1024;
-const SCALABLE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const SCALABLE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
 let thumbWriteCount = 0;
 let thumbPruning = false;
 
@@ -198,26 +233,30 @@ export async function resolveScaledImageThumbnail(opts: {
 }): Promise<{ absPath: string; size: number; contentType: string; etag: string } | null> {
   const mime = opts.contentType.split(';')[0]!.trim().toLowerCase();
   if (!SCALABLE_IMAGE_MIMES.has(mime)) return null;
-  if (opts.size <= THUMB_MIN_ORIGINAL_BYTES) return null;
+  const isHeic = mime === 'image/heic' || mime === 'image/heif';
+  if (isHeic && process.platform !== 'darwin') return null;
+  if (!isHeic && opts.size <= THUMB_MIN_ORIGINAL_BYTES) return null;
 
   const clampedWidth = Math.max(128, Math.min(1440, Math.round(opts.maxWidth)));
   const clampedQuality = Math.max(40, Math.min(95, Math.round(opts.quality ?? 82)));
 
-  // Skip scaling if original image is already narrower than target width.
-  try {
-    const fd = fs.openSync(opts.absPath, 'r');
+  // Skip scaling if original image is already narrower than target width (except HEIC, which must transcode to JPEG for web preview).
+  if (!isHeic) {
     try {
-      const head = Buffer.alloc(Math.min(opts.size, 64 * 1024));
-      const readBytes = fs.readSync(fd, head, 0, head.length, 0);
-      const dims = readImageDimensions(head.subarray(0, readBytes));
-      if (dims && dims.width > 0 && dims.width <= clampedWidth && dims.height <= clampedWidth) {
-        return null;
+      const fd = fs.openSync(opts.absPath, 'r');
+      try {
+        const head = Buffer.alloc(Math.min(opts.size, 64 * 1024));
+        const readBytes = fs.readSync(fd, head, 0, head.length, 0);
+        const dims = readImageDimensions(head.subarray(0, readBytes));
+        if (dims && dims.width > 0 && dims.width <= clampedWidth && dims.height <= clampedWidth) {
+          return null;
+        }
+      } finally {
+        fs.closeSync(fd);
       }
-    } finally {
-      fs.closeSync(fd);
+    } catch {
+      return null;
     }
-  } catch {
-    return null;
   }
 
   const key = sha256Hex(`${opts.absPath}|${opts.size}|${Math.floor(opts.mtimeMs)}|w=${clampedWidth}|q=${clampedQuality}`).slice(0, 32);
@@ -280,9 +319,10 @@ export function serveRangeFile(
     disposition: 'inline' | 'attachment';
     cacheControl?: string;
     etag?: string;
+    allowCrossSite?: boolean;
   },
 ): void {
-  const safeName = opts.name.replace(/["\r\n]/g, '_');
+  const safeName = opts.name.replace(/[^\x20-\x7e]/g, '_').replace(/["\r\n\\]/g, '_');
   const encodedName = encodeURIComponent(opts.name);
   const baseHeaders: Record<string, string | number> = {
     'Accept-Ranges': 'bytes',
@@ -294,7 +334,7 @@ export function serveRangeFile(
     ...(opts.etag ? { ETag: opts.etag } : {}),
   };
 
-  if (req.headers['sec-fetch-site'] === 'cross-site') {
+  if (!opts.allowCrossSite && req.headers['sec-fetch-site'] === 'cross-site') {
     throw forbidden('cross-site media range access forbidden');
   }
   const method = (req.method ?? 'GET').toUpperCase();
@@ -331,7 +371,11 @@ export function serveRangeFile(
       res.end();
       return;
     }
-    const stream = fs.createReadStream(opts.absPath, { start, end });
+    const stream = fs.createReadStream(opts.absPath, {
+      start,
+      end,
+      ...(chunkLen >= 256 * 1024 ? { highWaterMark: 256 * 1024 } : {}),
+    });
     stream.on('error', () => {
       if (!res.headersSent) res.writeHead(500);
       res.destroy();
@@ -348,7 +392,10 @@ export function serveRangeFile(
     res.end();
     return;
   }
-  const stream = fs.createReadStream(opts.absPath);
+  const stream = fs.createReadStream(
+    opts.absPath,
+    opts.size >= 256 * 1024 ? { highWaterMark: 256 * 1024 } : undefined,
+  );
   stream.on('error', () => {
     if (!res.headersSent) res.writeHead(500);
     res.destroy();
@@ -418,9 +465,44 @@ function computeFileSha256Sync(absPath: string): string {
   return hash.digest('hex');
 }
 
+function utf8BoundaryEnd(buf: Buffer, maxBytes: number, totalBytes = buf.length): number {
+  let end = Math.min(maxBytes, buf.length);
+  // Avoid cutting inside a multi-byte UTF-8 sequence when more bytes follow in the source text/file.
+  if (end < totalBytes && end > 0) {
+    let start = end - 1;
+    while (start > Math.max(0, end - 4) && (buf[start]! & 0xc0) === 0x80) {
+      start--;
+    }
+    const lead = buf[start]!;
+    const expectedLen =
+      (lead & 0x80) === 0 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : 4;
+    if (start + expectedLen > end) {
+      end = start;
+    }
+  }
+  return end;
+}
+
+function sliceUtf8ByByteBudget(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (maxBytes <= 0) return { text: '', truncated: text.length > 0 };
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+    return { text, truncated: false };
+  }
+  const buf = Buffer.from(text, 'utf8');
+  const end = utf8BoundaryEnd(buf, maxBytes);
+  return {
+    text: buf.subarray(0, end).toString('utf8'),
+    truncated: true,
+  };
+}
+
 export class AttachmentService {
   readonly dataDir: string;
   private readonly stagingRoot: string;
+  private readonly docExtractCache = new Map<
+    string,
+    { size: number; mtimeMs: number; ctimeMs: number; ino: number; kind: 'text' | 'binary'; text: string; truncated: boolean }
+  >();
 
   constructor(private readonly db: HostDatabase) {
     this.dataDir = this.db.dataDir;
@@ -491,10 +573,30 @@ export class AttachmentService {
     return this.assertRealContained(resolved, baseRoot);
   }
 
+  private lastUploadGcMs = 0;
+  private readonly completedUploads = new Map<string, CompletedUploadRecord>();
+
+  private pruneCompletedUploads(now: number): void {
+    for (const [key, entry] of this.completedUploads) {
+      if (now - entry.committedAtMs > COMPLETED_UPLOAD_TTL_MS) {
+        this.completedUploads.delete(key);
+      }
+    }
+    while (this.completedUploads.size > MAX_COMPLETED_UPLOAD_ENTRIES) {
+      const oldestKey = this.completedUploads.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.completedUploads.delete(oldestKey);
+    }
+  }
+
   private gcStaleUploads(): void {
+    const now = Date.now();
+    if (now - this.lastUploadGcMs < 60_000) return;
+    this.lastUploadGcMs = now;
+    this.pruneCompletedUploads(now);
     try {
       if (!fs.existsSync(this.stagingRoot)) return;
-      const cutoff = Date.now() - STALE_UPLOAD_TTL_MS;
+      const cutoff = now - STALE_UPLOAD_TTL_MS;
       for (const name of fs.readdirSync(this.stagingRoot)) {
         if (!name.endsWith('.meta.json')) continue;
         const metaPath = path.join(this.stagingRoot, name);
@@ -525,6 +627,26 @@ export class AttachmentService {
     totalSize: number;
     bytesBase64: string;
   }): { committedPath?: string } {
+    return this.uploadChunkBuffer({
+      agentId: params.agentId,
+      userId: params.userId,
+      uploadId: params.uploadId,
+      filename: params.filename,
+      offset: params.offset,
+      totalSize: params.totalSize,
+      chunk: Buffer.from(params.bytesBase64, 'base64'),
+    });
+  }
+
+  uploadChunkBuffer(params: {
+    agentId: string;
+    userId: string;
+    uploadId: string;
+    filename: string;
+    offset: number;
+    totalSize: number;
+    chunk: Buffer;
+  }): { committedPath?: string } {
     const filename = validateFilename(params.filename);
     if (params.totalSize < 0 || !Number.isSafeInteger(params.totalSize)) {
       throw badRequest('invalid totalSize');
@@ -532,12 +654,24 @@ export class AttachmentService {
     if (params.offset < 0 || !Number.isInteger(params.offset)) {
       throw badRequest('invalid offset');
     }
-    const chunk = Buffer.from(params.bytesBase64, 'base64');
+    const { chunk } = params;
     if (params.offset + chunk.length > params.totalSize) {
       throw badRequest('chunk exceeds totalSize');
     }
 
     this.gcStaleUploads();
+    const doneKey = `${params.userId}:${params.agentId}:${params.uploadId}`;
+    const completed = this.completedUploads.get(doneKey);
+    if (completed) {
+      const now = Date.now();
+      if (now - completed.committedAtMs <= COMPLETED_UPLOAD_TTL_MS && fs.existsSync(completed.committedPath)) {
+        if (completed.filename !== filename || completed.totalSize !== params.totalSize) {
+          throw badRequest('chunk metadata mismatch');
+        }
+        return { committedPath: completed.committedPath };
+      }
+      this.completedUploads.delete(doneKey);
+    }
     fs.mkdirSync(this.stagingRoot, { recursive: true });
     const safeStem = sha256Hex(Buffer.from(`${params.agentId}:${params.uploadId}`, 'utf8'));
     const metaPath = path.join(this.stagingRoot, `${safeStem}.meta.json`);
@@ -597,6 +731,14 @@ export class AttachmentService {
         partPath,
         params.totalSize,
       );
+      const now = Date.now();
+      this.completedUploads.set(doneKey, {
+        filename,
+        totalSize: params.totalSize,
+        committedPath,
+        committedAtMs: now,
+      });
+      this.pruneCompletedUploads(now);
       return { committedPath };
     }
 
@@ -604,7 +746,7 @@ export class AttachmentService {
     return {};
   }
 
-  private commitStagedFile(
+  commitStagedFile(
     agentId: string,
     userId: string,
     filename: string,
@@ -613,7 +755,7 @@ export class AttachmentService {
   ): { path: string } {
     const dir = path.join(this.db.agentsDir, agentId, 'attachments');
     fs.mkdirSync(dir, { recursive: true });
-    const stored = `${Date.now()}-${uuid().slice(0, 8)}-${filename}`;
+    const stored = `${Date.now()}-${uuid().slice(0, 8)}-${clampStoredBasename(filename)}`;
     const absPath = path.join(dir, stored);
     fs.truncateSync(partPath, totalSize);
     const sha = computeFileSha256Sync(partPath);
@@ -635,13 +777,16 @@ export class AttachmentService {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(uuid(), agentId, userId, filename, absPath, mime, totalSize, sha, Date.now());
+    if ((mime === 'image/heic' || mime === 'image/heif') && process.platform === 'darwin') {
+      void this.prewarmHeicFile(absPath).catch(() => undefined);
+    }
     return { path: absPath };
   }
 
   private commitBuffer(agentId: string, userId: string, filename: string, buf: Buffer): { path: string } {
     const dir = path.join(this.db.agentsDir, agentId, 'attachments');
     fs.mkdirSync(dir, { recursive: true });
-    const stored = `${Date.now()}-${uuid().slice(0, 8)}-${filename}`;
+    const stored = `${Date.now()}-${uuid().slice(0, 8)}-${clampStoredBasename(filename)}`;
     const absPath = path.join(dir, stored);
     fs.writeFileSync(absPath, buf);
     const mime = mimeForFilename(filename);
@@ -651,6 +796,9 @@ export class AttachmentService {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(uuid(), agentId, userId, filename, absPath, mime, buf.length, sha256Hex(buf), Date.now());
+    if ((mime === 'image/heic' || mime === 'image/heif') && process.platform === 'darwin') {
+      void this.prewarmHeicFile(absPath).catch(() => undefined);
+    }
     return { path: absPath };
   }
 
@@ -685,6 +833,151 @@ export class AttachmentService {
     return readImageDimensions(buf);
   }
 
+  private readonly heicInFlight = new Map<string, Promise<Buffer | null>>();
+  private heicActiveConversions = 0;
+  private readonly heicWaitQueue: Array<() => void> = [];
+
+  private async runWithHeicSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.heicActiveConversions >= 2) {
+      await new Promise<void>((resolve) => this.heicWaitQueue.push(resolve));
+    }
+    this.heicActiveConversions += 1;
+    try {
+      return await fn();
+    } finally {
+      this.heicActiveConversions -= 1;
+      const next = this.heicWaitQueue.shift();
+      if (next) next();
+    }
+  }
+
+  private getCachedHeicVisionPath(resolved: string, size: number, mtimeMs: number): string {
+    const cacheDir = path.join(this.dataDir, 'thumb-cache');
+    const key = sha256Hex(`${resolved}|${size}|${Math.floor(mtimeMs)}|vision`).slice(0, 32);
+    return path.join(cacheDir, `${key}.jpg`);
+  }
+
+  private readCachedHeicJpgSync(cachedJpg: string): Buffer | null {
+    try {
+      if (!fs.existsSync(cachedJpg)) return null;
+      const cst = fs.statSync(cachedJpg);
+      if (cst.isFile() && cst.size > 0 && cst.size <= MAX_CONNECT_ATT_BYTES) {
+        return fs.readFileSync(cachedJpg);
+      }
+    } catch {
+      // ignore stale/corrupt cache read
+    }
+    return null;
+  }
+
+  private convertHeicForVisionAsync(resolved: string, size: number, mtimeMs: number): Promise<Buffer | null> {
+    const cachedJpg = this.getCachedHeicVisionPath(resolved, size, mtimeMs);
+    const existing = this.heicInFlight.get(cachedJpg);
+    if (existing) return existing;
+    const task = this.runWithHeicSlot(async () => {
+      try {
+        const st = await fs.promises.stat(cachedJpg);
+        if (st.isFile() && st.size > 0 && st.size <= MAX_CONNECT_ATT_BYTES) {
+          return await fs.promises.readFile(cachedJpg);
+        }
+      } catch {
+        // cache miss
+      }
+      const tmpJpg = `${cachedJpg}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      try {
+        await fs.promises.mkdir(path.dirname(cachedJpg), { recursive: true });
+        await execFileAsync(
+          'sips',
+          ['-s', 'format', 'jpeg', '-s', 'formatOptions', '85', resolved, '--out', tmpJpg],
+          { timeout: 5000, windowsHide: true },
+        );
+        const st = await fs.promises.stat(tmpJpg);
+        if (st.isFile() && st.size > 0 && st.size <= MAX_CONNECT_ATT_BYTES) {
+          await fs.promises.rename(tmpJpg, cachedJpg);
+          thumbWriteCount += 1;
+          if (thumbWriteCount % 25 === 0) {
+            void pruneThumbCacheIfNeeded(path.dirname(cachedJpg));
+          }
+          return await fs.promises.readFile(cachedJpg);
+        }
+      } catch {
+        // fall through
+      } finally {
+        await fs.promises.rm(tmpJpg, { force: true }).catch(() => undefined);
+      }
+      return null;
+    }).finally(() => {
+      this.heicInFlight.delete(cachedJpg);
+    });
+    this.heicInFlight.set(cachedJpg, task);
+    return task;
+  }
+
+  async prewarmHeicFile(rawPath: string, expectedAgentId?: string): Promise<void> {
+    if (process.platform !== 'darwin') return;
+    try {
+      const cleaned = rawPath.startsWith('file://') ? rawPath.slice(7) : rawPath;
+      const resolved = this.resolveSafeAgentPath(cleaned, expectedAgentId);
+      const ext = path.extname(resolved).toLowerCase().replace(/^\./, '');
+      const mime = IMAGE_MIME[ext];
+      if (mime !== 'image/heic' && mime !== 'image/heif') return;
+      const stat = await fs.promises.stat(resolved);
+      if (!stat.isFile() || stat.size > MAX_CONNECT_ATT_BYTES) return;
+      await this.convertHeicForVisionAsync(resolved, stat.size, stat.mtimeMs);
+    } catch {
+      // ignore non-existent or invalid path during prewarm
+    }
+  }
+
+  async prewarmHeicFiles(rawPaths: readonly string[], expectedAgentId?: string): Promise<void> {
+    if (process.platform !== 'darwin' || rawPaths.length === 0) return;
+    const unique = [...new Set(rawPaths.filter((p) => /\.(?:heic|heif)$/i.test(p)))];
+    if (unique.length === 0) return;
+    await Promise.all(unique.map((p) => this.prewarmHeicFile(p, expectedAgentId)));
+  }
+
+  async readImageDataUrlAsync(rawPath: string, enforceImageMime = false, expectedAgentId?: string): Promise<{
+    dataUrl: string;
+    width?: number;
+    height?: number;
+    scale: number;
+  }> {
+    const cleaned = rawPath.startsWith('file://') ? rawPath.slice(7) : rawPath;
+    const resolved = this.resolveSafeAgentPath(cleaned, expectedAgentId);
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(resolved);
+    } catch {
+      throw notFound('image not found');
+    }
+    const ext = path.extname(resolved).toLowerCase().replace(/^\./, '');
+    const mime = IMAGE_MIME[ext];
+    if (enforceImageMime && !mime) {
+      throw new HttpError(415, 'unsupported image media type');
+    }
+    if (stat.size > MAX_CONNECT_ATT_BYTES) {
+      throw new HttpError(413, 'image exceeds 32 MB limit');
+    }
+    if ((mime === 'image/heic' || mime === 'image/heif') && process.platform === 'darwin') {
+      const convertedBuf = await this.convertHeicForVisionAsync(resolved, stat.size, stat.mtimeMs);
+      if (convertedBuf && convertedBuf.length > 0 && convertedBuf.length <= MAX_CONNECT_ATT_BYTES) {
+        const dims = this.readImageDimensions(convertedBuf);
+        return {
+          dataUrl: `data:image/jpeg;base64,${convertedBuf.toString('base64')}`,
+          ...(dims ? { width: dims.width, height: dims.height } : {}),
+          scale: 1,
+        };
+      }
+    }
+    const buf = await fs.promises.readFile(resolved);
+    const dims = this.readImageDimensions(buf);
+    return {
+      dataUrl: `data:${mime ?? mimeForFilename(resolved)};base64,${buf.toString('base64')}`,
+      ...(dims ? { width: dims.width, height: dims.height } : {}),
+      scale: 1,
+    };
+  }
+
   readImageDataUrl(rawPath: string, enforceImageMime = false, expectedAgentId?: string): {
     dataUrl: string;
     width?: number;
@@ -702,6 +995,18 @@ export class AttachmentService {
     const stat = fs.statSync(resolved);
     if (stat.size > MAX_CONNECT_ATT_BYTES) {
       throw new HttpError(413, 'image exceeds 32 MB limit');
+    }
+    if ((mime === 'image/heic' || mime === 'image/heif') && process.platform === 'darwin') {
+      const cachedJpg = this.getCachedHeicVisionPath(resolved, stat.size, stat.mtimeMs);
+      const convertedBuf = this.readCachedHeicJpgSync(cachedJpg);
+      if (convertedBuf) {
+        const dims = this.readImageDimensions(convertedBuf);
+        return {
+          dataUrl: `data:image/jpeg;base64,${convertedBuf.toString('base64')}`,
+          ...(dims ? { width: dims.width, height: dims.height } : {}),
+          scale: 1,
+        };
+      }
     }
     const buf = fs.readFileSync(resolved);
     const dims = this.readImageDimensions(buf);
@@ -721,18 +1026,81 @@ export class AttachmentService {
     const resolved = this.resolveSafeAgentPath(rawPath, agentId);
     if (!fs.existsSync(resolved)) throw notFound('attachment not found');
     const stat = fs.statSync(resolved);
-    if (isRichDocumentExtension(resolved) && stat.size <= 32 * 1024 * 1024) {
-      const fullBuf = fs.readFileSync(resolved);
-      const doc = extractDocumentText(fullBuf, resolved);
-      if (doc && doc.kind === 'text') {
-        const sliced = doc.text.length > maxBytes ? doc.text.slice(0, maxBytes) : doc.text;
+    let isPdfMagic = false;
+    if (stat.size >= 5) {
+      const head = Buffer.alloc(5);
+      const fdHead = fs.openSync(resolved, 'r');
+      try {
+        if (fs.readSync(fdHead, head, 0, 5, 0) === 5 && head.toString('latin1') === '%PDF-') {
+          isPdfMagic = true;
+        }
+      } finally {
+        fs.closeSync(fdHead);
+      }
+    }
+    if (isRichDocumentExtension(resolved) || isPdfMagic) {
+      if (stat.size <= 32 * 1024 * 1024) {
+        const cached = this.docExtractCache.get(resolved);
+        if (
+          cached &&
+          cached.size === stat.size &&
+          cached.mtimeMs === stat.mtimeMs &&
+          cached.ctimeMs === stat.ctimeMs &&
+          cached.ino === stat.ino
+        ) {
+          this.docExtractCache.delete(resolved);
+          this.docExtractCache.set(resolved, cached);
+          const sliced = sliceUtf8ByByteBudget(cached.text, maxBytes);
+          return {
+            kind: cached.kind,
+            text: sliced.text,
+            truncated: cached.truncated || sliced.truncated,
+            bytes: stat.size,
+          };
+        }
+        const fullBuf = fs.readFileSync(resolved);
+        const doc = extractDocumentText(fullBuf, isPdfMagic ? 'magic-header.pdf' : resolved);
+        const detachedText =
+          doc && doc.kind === 'text' ? Buffer.from(doc.text, 'utf8').toString('utf8') : '';
+        const entry =
+          doc && doc.kind === 'text'
+            ? {
+                size: stat.size,
+                mtimeMs: stat.mtimeMs,
+                ctimeMs: stat.ctimeMs,
+                ino: stat.ino,
+                kind: 'text' as const,
+                text: detachedText,
+                truncated: doc.truncated,
+              }
+            : {
+                size: stat.size,
+                mtimeMs: stat.mtimeMs,
+                ctimeMs: stat.ctimeMs,
+                ino: stat.ino,
+                kind: 'binary' as const,
+                text: '',
+                truncated: Boolean(doc?.truncated),
+              };
+        if (this.docExtractCache.size >= 256) {
+          const oldest = this.docExtractCache.keys().next().value;
+          if (oldest !== undefined) this.docExtractCache.delete(oldest);
+        }
+        this.docExtractCache.set(resolved, entry);
+        const sliced = sliceUtf8ByByteBudget(entry.text, maxBytes);
         return {
-          kind: 'text',
-          text: sliced,
-          truncated: doc.truncated || doc.text.length > maxBytes,
+          kind: entry.kind,
+          text: sliced.text,
+          truncated: entry.truncated || sliced.truncated,
           bytes: stat.size,
         };
       }
+      return {
+        kind: 'binary',
+        text: '',
+        truncated: false,
+        bytes: stat.size,
+      };
     }
     const cap = Math.min(stat.size, maxBytes);
     const buf = Buffer.alloc(cap);
@@ -756,10 +1124,24 @@ export class AttachmentService {
       }
     }
     const isBinary = hasNul || (probeLen > 0 && controlCount / probeLen > 0.3);
+    if (isBinary) {
+      return {
+        kind: 'binary',
+        text: '',
+        truncated: stat.size > cap,
+        bytes: stat.size,
+      };
+    }
+    const textEnd = stat.size > cap ? utf8BoundaryEnd(buf, maxBytes, stat.size) : buf.length;
+    const rawDecoded = buf.subarray(0, textEnd).toString('utf8');
+    // Re-clamp when invalid UTF-8 bytes expand into multi-byte U+FFFD replacement sequences
+    const budgeted = Buffer.byteLength(rawDecoded, 'utf8') > maxBytes
+      ? sliceUtf8ByByteBudget(rawDecoded, maxBytes)
+      : { text: rawDecoded, truncated: false };
     return {
-      kind: isBinary ? 'binary' : 'text',
-      text: isBinary ? '' : buf.toString('utf8'),
-      truncated: stat.size > cap,
+      kind: 'text',
+      text: budgeted.text,
+      truncated: stat.size > textEnd || budgeted.truncated,
       bytes: stat.size,
     };
   }
@@ -841,13 +1223,17 @@ export class AttachmentService {
     if (!fs.existsSync(resolved)) throw notFound('attachment not found');
     const stat = fs.statSync(resolved);
     if (!stat.isFile()) throw notFound('attachment not found');
+    const row = this.db.db
+      .prepare('SELECT file_name FROM attachments WHERE file_path = ? AND agent_id = ? LIMIT 1')
+      .get(resolved, agentId) as { file_name?: string } | undefined;
+    const displayName = row?.file_name?.trim() || path.basename(resolved);
     return {
       absPath: resolved,
       size: stat.size,
       mtimeMs: stat.mtimeMs,
       ctimeMs: stat.ctimeMs,
-      contentType: mimeForFilename(resolved),
-      name: path.basename(resolved),
+      contentType: mimeForFilename(displayName),
+      name: displayName,
     };
   }
 

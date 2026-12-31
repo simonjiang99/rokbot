@@ -1,10 +1,36 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
-import { createHostServer } from '../src/server/app.js';
+import { createHostServer, type HostServer } from '../src/server/app.js';
 import { createOpenAiChatProvider } from '../src/kernel/providers/openai-chat.js';
-import { createProviderAdaptationState } from '../src/kernel/providers/types.js';
+import { createProviderAdaptationState, type ChatMessage } from '../src/kernel/providers/types.js';
+import type { ChatHistory } from '../src/kernel/chat-history.js';
+import type { SummaryStreams } from '../src/kernel/summary-streams.js';
+import type { TurnLifecycle } from '../src/kernel/turn-lifecycle.js';
+import { planContext } from '../src/kernel/context-planner.js';
+import { estimateMessagesTokens } from '../src/kernel/context-pruning.js';
+import { estimateChatMessagesSize } from '../src/kernel/engine/context-cache-tracker.js';
 import { WorkerLoop } from '../src/kernel/worker-loop.js';
+
+interface KernelInternals {
+  history: ChatHistory;
+  summaries: SummaryStreams;
+  turns: TurnLifecycle;
+}
+
+function kernelInternals(server: HostServer): KernelInternals {
+  return server.kernel as unknown as KernelInternals;
+}
+
+function kernelHistory(server: HostServer): ChatHistory {
+  return kernelInternals(server).history;
+}
+
+function isAssistantWithToolCalls(
+  msg: ChatMessage,
+): msg is Extract<ChatMessage, { role: 'assistant' }> {
+  return msg.role === 'assistant' && Boolean(msg.toolCalls?.length);
+}
 
 interface Request {
   messages: { role: string; content: string; reasoning_content?: string }[];
@@ -52,7 +78,6 @@ function wireSession(response: (index: number, request: Request) => Response | {
     profiles: [{ id: 'task', providerId: 'p', model: route?.model ?? 'deepseek-test' }],
     defaultRoute: { profileId: 'task', effort: route?.effort }, botRoutes: {}, botVoiceRoutes: {}, scenarioRoutes: {},
   });
-  server.db.updateAgentFields('main', { executionMode: 'single' });
   server.connectors.setBotToolPermissions('main', { defaultLevel: 'deny', tools: {
     box_read_file: 'allow', box_read_files: 'allow', box_edit_file: 'allow', box_apply_edits: 'allow',
     box_grep: 'allow', box_glob: 'allow', box_exec: 'deny', await_shell: 'deny',
@@ -154,13 +179,13 @@ it.each([true, false])('aligns empty-response recovery with ToolSearch disabled=
   expect(requests).toHaveLength(2);
   const retry = requests[1]!;
   expect(retry.tools.some(t => t.function.name === 'ToolSearch')).toBe(!disabled);
-  if (disabled) expect(JSON.stringify(retry.messages)).not.toMatch(/ToolSearch|DispatchWorkerTask|HostSystemInfo/);
+  if (disabled) expect(JSON.stringify(retry.messages)).not.toMatch(/ToolSearch/);
   else expect(retry.messages.at(-1)?.content).toMatch(/offered tools.*ToolSearch.*only/);
 });
 
 it('keeps unavailable and already offered lookups out of the schema across turns', async () => {
   const probes = [
-    { names: ['DispatchWorkerTask', 'HostSystemInfo'] }, { query: 'box_exec' },
+    { names: ['box_exec', 'await_shell'] }, { query: 'box_exec' },
     { query: 'ToolSearch' }, { query: 'grep' }, { query: 'read files' },
   ];
   const { ask, requests } = wireSession(index => index === 0 ? {
@@ -171,7 +196,7 @@ it('keeps unavailable and already offered lookups out of the schema across turns
   await ask('Which files changed?');
   expect(requests).toHaveLength(3);
   const [first, loop, next] = requests as [Request, Request, Request];
-  expect(first.messages[0]!.content).not.toMatch(/DispatchWorkerTask|HostSystemInfo/);
+  expect(first.messages[0]!.content).not.toMatch(/\bbox_exec\b|\bawait_shell\b/);
   expect(loop.tools).toEqual(first.tools);
   expect(next.tools).toEqual(first.tools);
   expect(next.messages[0]).toEqual(first.messages[0]);
@@ -180,7 +205,7 @@ it('keeps unavailable and already offered lookups out of the schema across turns
   for (const r of receipts) {
     expect(r).toMatchObject({ activated: [], tools: [] });
     expect(r.message).toMatch(/Unavailable|Already available/);
-    expect(JSON.stringify(r)).not.toMatch(/Retry|DispatchWorkerTask|HostSystemInfo/);
+    expect(JSON.stringify(r)).not.toMatch(/Retry|box_exec|await_shell/);
   }
 });
 
@@ -388,7 +413,7 @@ it('excludes synthetic time anchors from overflow retention counts, same-turn mi
   });
   const main = server.db.getAgentRecord('main')!;
   const t0 = Date.parse('2026-12-28T23:59:58+08:00');
-  const build = () => server.kernel.history.buildChatHistory('main', main, { userId, includeUserTimestamps: true });
+  const build = () => kernelHistory(server).buildChatHistory('main', main, { userId, includeUserTimestamps: true });
 
   // #6: leading synthetic anchor must not block orphan-tool cleanup.
   server.db.appendTranscriptEntry('main', {
@@ -448,19 +473,20 @@ it('excludes synthetic time anchors from overflow retention counts, same-turn mi
   server.db.appendTranscriptEntry(agent.id, {
     kind: 'message', id: 'u2', role: 'user', content: 'Latest question', timestampMs: t0 + 11 * 60_000,
   });
-  const liveMessages = server.kernel.history.buildChatHistory(agent.id, agent, { userId, includeUserTimestamps: true });
+  const liveMessages = kernelHistory(server).buildChatHistory(agent.id, agent, { userId, includeUserTimestamps: true });
   // Sanity: system + u1 + a1 + synthetic anchor + a2 + u2 = 6 messages.
   expect(liveMessages).toHaveLength(6);
+  const internals = kernelInternals(server);
   const retries = createTurnRetries({
-    db: server.db, bus: server.bus, turnSteer: server.kernel.turnSteer, history: server.kernel.history,
-    summaries: server.kernel.summaries, summarizer: server.kernel.summarizer, backgroundJobs: server.kernel.backgroundJobs,
+    db: server.db, bus: server.bus, turnSteer: server.kernel.turnSteer, history: internals.history,
+    summaries: internals.summaries, summarizer: server.kernel.summarizer, backgroundJobs: server.kernel.backgroundJobs,
     listSubagents: (id) => server.kernel.listSubagents(id), isDemoLlmMode: () => true,
     invalidateSentPrefixState: (id, reason) => server.kernel.invalidateSentPrefixState(id, reason),
   }, {
     conversation: agent, speaker: agent, signal: new AbortController().signal, messages: liveMessages,
     turnToolNamesUsed: [], addReminder: () => {}, steerHandle: null,
-    turnState: new TurnStateHandle({ maxSteps: 8 }), delivery: new TurnDelivery(server.kernel.turns, agent.id, false),
-    verificationTracker: new TurnVerificationTracker(), isSilenceAllowedTurn: false, dualBrainEnabled: false,
+    turnState: new TurnStateHandle({ maxSteps: 8 }), delivery: new TurnDelivery(internals.turns, agent.id, false),
+    verificationTracker: new TurnVerificationTracker(), isSilenceAllowedTurn: false,
   });
   const compacted = await retries.tryOverflow(
     new ProviderError('Maximum context length exceeded', 400, false, undefined, { code: 'context_length_exceeded' }),
@@ -471,7 +497,7 @@ it('excludes synthetic time anchors from overflow retention counts, same-turn mi
   retries.applyCompaction(compacted!);
   const cmp = server.db.getLatestActiveCompaction(agent.id)!;
   expect(cmp.compactedThroughSeq).toBeGreaterThanOrEqual(Number(u1.seq));
-  const replayed = server.kernel.history.buildChatHistory(agent.id, agent, { userId, includeUserTimestamps: true });
+  const replayed = kernelHistory(server).buildChatHistory(agent.id, agent, { userId, includeUserTimestamps: true });
   expect(replayed[1]!.content).toContain('[Conversation summary of earlier turns]');
   expect(replayed.slice(2).some(m => m.content.includes('FIRST_OLD_PROMPT'))).toBe(false);
   expect(replayed.some(m => m.content.includes('Latest question'))).toBe(true);
@@ -566,7 +592,7 @@ it('prefers relay-reported usage.costUsd on worker steps and max-steps wrap-up',
     origRecordUsage(entry);
   };
   let call = 0;
-  server.router.getPricingForModel = () => ({ inputPerM: 100, outputPerM: 200 });
+  server.router.getPricingForModel = () => ({ input: 100, output: 200 });
   server.router.streamWithFallback = async function* () {
     const idx = call++;
     if (idx === 0) {
@@ -597,8 +623,189 @@ it('prefers relay-reported usage.costUsd on worker steps and max-steps wrap-up',
     userId,
     prompt: 'test cost',
     subagentType: 'generalPurpose',
+    background: false,
     maxSteps: 1,
   }).promise;
   expect(res.ok).toBe(true);
   expect(recorded.filter((r) => r.kind === 'subagent').map((r) => r.costUsd)).toEqual([0.0125, 0.005]);
+});
+
+it('P2 #15-#17: accepts legacy attachment locator aliases, flushes tool calls across distinct requestIds, and preserves replyTo on queued sub- deliveries', async () => {
+  const dataDir = fs.mkdtempSync(path.join(process.cwd(), '.tmp-wire-p2-'));
+  const server = createHostServer({ dataDir, port: 0, forceDemoLlm: true });
+  onTestFinished(async () => {
+    await server.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const { id: userId } = server.auth.setupFirstRun({ password: 'test-password' });
+
+  const bot = server.db.getAgentRecord('main')!;
+  const room = { ...bot, id: 'room-p2-17', name: 'Room', isGroup: true };
+  server.db.insertAgent(room);
+  const baseTs = Date.now() - 10_000;
+
+  // #15: legacy attachment locator aliases accepted while empty objects/arrays rejected
+  server.db.appendTranscriptEntry('main', {
+    kind: 'message',
+    id: 'u-att',
+    role: 'user',
+    content: 'show attachments',
+    timestampMs: baseTs,
+  });
+  server.db.appendTranscriptEntry('main', {
+    kind: 'send-message',
+    id: 'sm-att-valid',
+    requestId: 'sub-att-1',
+    message: {
+      type: 'image',
+      attachments: [{ kind: 'image', imageUrl: 'https://example.test/pic.png' }, {}, []],
+    },
+    timestampMs: baseTs + 1,
+  } as never);
+  server.db.appendTranscriptEntry('main', {
+    kind: 'send-message',
+    id: 'sm-att-empty',
+    requestId: 'sub-att-2',
+    message: {
+      type: 'file',
+      attachments: [{}, { fileName: '   ' }],
+    },
+    timestampMs: baseTs + 2,
+  } as never);
+  const dmMsgs = kernelHistory(server).buildChatHistory('main', bot, { userId });
+  const deliveredLine = dmMsgs.find((m) => m.role === 'assistant' && m.content.includes('[Delivered image]'));
+  expect(deliveredLine).toBeDefined();
+  expect(dmMsgs.some((m) => m.role === 'assistant' && m.content.includes('[Delivered file]'))).toBe(false);
+
+  // #16: distinct requestIds with identical toolBatchId flush into separate assistant toolCall messages
+  server.db.appendTranscriptEntry('main', {
+    kind: 'message',
+    id: 'u-req-split',
+    role: 'user',
+    content: 'run two requests',
+    timestampMs: baseTs + 10,
+  });
+  for (const [idx, reqId] of ['req-A', 'req-B'].entries()) {
+    server.db.appendTranscriptEntry('main', {
+      kind: 'tool-call',
+      id: `tc-${reqId}`,
+      toolCallId: `call-${reqId}`,
+      name: 'ListNotes',
+      input: {},
+      toolBatchId: 'shared-batch-0',
+      toolBatchIndex: idx,
+      requestId: reqId,
+      status: 'done',
+      timestampMs: baseTs + 11 + idx,
+    } as never);
+    server.db.appendTranscriptEntry('main', {
+      kind: 'tool-result',
+      id: `tr-${reqId}`,
+      toolCallId: `call-${reqId}`,
+      requestId: reqId,
+      output: { notes: [] },
+      isError: false,
+      timestampMs: baseTs + 15 + idx,
+    } as never);
+  }
+  const splitMsgs = kernelHistory(server).buildChatHistory('main', bot, { userId });
+  const splitAssistants = splitMsgs.filter(isAssistantWithToolCalls);
+  expect(splitAssistants).toHaveLength(2);
+  expect(splitAssistants[0]!.toolCalls?.map((t) => t.id)).toEqual(['call-req-A']);
+  expect(splitAssistants[1]!.toolCalls?.map((t) => t.id)).toEqual(['call-req-B']);
+
+  // #17: queued sub- delivery during pendingToolCalls retains replyTo context in group room
+  const targetMsg = server.db.appendTranscriptEntry(room.id, {
+    kind: 'message',
+    id: 'u-room-target',
+    role: 'user',
+    content: 'Original question about Q3 metrics',
+    timestampMs: baseTs + 20,
+  });
+  server.db.appendTranscriptEntry(room.id, {
+    kind: 'tool-call',
+    id: 'tc-room-1',
+    toolCallId: 'call-room-1',
+    name: 'ListNotes',
+    input: {},
+    groupSpeakerId: bot.id,
+    requestId: 'req-room-main',
+    status: 'done',
+    timestampMs: baseTs + 21,
+  } as never);
+  server.db.appendTranscriptEntry(room.id, {
+    kind: 'tool-result',
+    id: 'tr-room-1',
+    toolCallId: 'call-room-1',
+    groupSpeakerId: bot.id,
+    requestId: 'req-room-main',
+    output: { notes: [] },
+    isError: false,
+    timestampMs: baseTs + 22,
+  } as never);
+  server.db.appendTranscriptEntry(room.id, {
+    kind: 'send-message',
+    id: 'sm-room-sub',
+    requestId: 'sub-worker-1',
+    author: { id: bot.id, name: bot.name },
+    replyTo: targetMsg.id,
+    message: {
+      type: 'file',
+      attachments: [{ kind: 'file', fileName: 'q3-report.pdf' }],
+    },
+    timestampMs: baseTs + 23,
+  } as never);
+  const roomMsgs = kernelHistory(server).buildChatHistory(room.id, bot, { userId });
+  const subDelivery = roomMsgs.find((m) => m.role === 'assistant' && m.content.includes('q3-report.pdf'));
+  expect(subDelivery?.content).toContain('[Delivered file: q3-report.pdf]');
+  expect(subDelivery?.content).toContain('Original question about Q3 metrics');
+});
+
+it('skips eager window pruning on a warm prefix at ~82% when !rebuildPaysOff, and still emergency-prunes at >=90%', async () => {
+  const sys: ChatMessage = { role: 'system', content: 'You are a helpful assistant.' };
+  const userMsg = (content: string): ChatMessage => ({ role: 'user', content });
+  const assistantMsg = (content: string): ChatMessage => ({ role: 'assistant', content });
+  const toolPair = (id: string, content: string): ChatMessage[] => [
+    { role: 'assistant', content: '', toolCalls: [{ id, name: 'box_read_file', arguments: { path: id } }] },
+    { role: 'tool', toolCallId: id, name: 'box_read_file', content },
+  ];
+  const protectTail = Array.from({ length: 7 }, (_, i) => [
+    assistantMsg('Reply ' + i),
+    userMsg('Follow-up ' + i),
+  ]).flat();
+
+  // Keep payload below historical 8,000-char threshold so only pruneToolMessagesForWindow fires.
+  // Use lowercase ASCII ('a') where estimateChatMessagesSize (~0.3 tok/char) ≈ estimateMessagesTokens (~0.2857 tok/char).
+  const oldPayload = 'a'.repeat(5_500);
+  const fillerMsgs: ChatMessage[] = Array.from({ length: 7 }, (_, i) =>
+    userMsg(`f${i} ` + 'a'.repeat(2_900)),
+  );
+  const raw = [sys, userMsg('start'), ...toolPair('t1', oldPayload), ...fillerMsgs, ...protectTail];
+  const kept = estimateChatMessagesSize(raw);
+  const prunedEst = estimateMessagesTokens(raw);
+  // Sanity: choose window82 so BOTH estimators are above 78% (forcing pruneToolMessagesForWindow to run)
+  // while kept.tokens stays strictly below the 90% hard limit.
+  const window82 = Math.round(kept.tokens / 0.86);
+  expect(prunedEst).toBeGreaterThan(Math.floor(window82 * 0.78));
+  expect(kept.tokens).toBeLessThan(Math.floor(window82 * 0.90));
+
+  const initial = await planContext(raw, { maxContextTokens: 128_000 });
+  const warmState = { ...initial.nextSentState, rebuiltTokens: 500, appends: 1 };
+  const warmPlan = await planContext(raw, {
+    maxContextTokens: window82,
+    previous: warmState,
+  });
+  expect(warmPlan.rebuildReason).toBe('none');
+  expect(warmPlan.messages[3]!.content).toBe(oldPayload);
+  expect(warmPlan.estimatedTokens).toBe(prunedEst);
+
+  // At >=90% of the window, emergency pruning must still fire even when !rebuildPaysOff.
+  const window92 = Math.round(prunedEst / 0.92);
+  expect(prunedEst).toBeGreaterThanOrEqual(Math.floor(window92 * 0.90));
+  const emergencyPlan = await planContext(raw, {
+    maxContextTokens: window92,
+    previous: warmState,
+  });
+  expect(emergencyPlan.rebuildReason).toBe('tool_pruned');
+  expect(emergencyPlan.messages[3]!.content).toContain('pruned old tool output');
 });

@@ -430,8 +430,6 @@ describe('Phase E: Original Host Parity, Prompt Assembler, Silent Tool Approval 
     expect(firstBotIdx).toBeGreaterThan(lastCohortIdx);
     expect(firstConvIdx).toBeGreaterThan(firstBotIdx);
 
-    // Disable dualBrainFrontdesk so this legacy single-brain parity test asserts frontdesk Task tool presence.
-    server.db.setHostSettings(userId, 'admin', { dualBrainFrontdesk: false });
     // Run real turn and verify prompt content & excluded demo tools
     const client = new HostHttpClient({ baseUrl: server.url, token });
     await client.sendPrompt({ agentId: 'main', clientNonce: uuid(), prompt: 'Hi there' });
@@ -755,8 +753,13 @@ describe('Phase E: Original Host Parity, Prompt Assembler, Silent Tool Approval 
       if (lastUser && typeof lastUser.content === 'string') {
         capturedUserMsgs.push(lastUser.content);
       }
-      const lastMsg = body.messages.at(-1);
-      if (lastMsg?.role === 'tool' && lastMsg.tool_call_id === 'tc-sub-1') {
+      const hasSubResult = body.messages.some(
+        (m) => m.role === 'tool' && m.tool_call_id === 'tc-sub-1',
+      );
+      const alreadyFinishedDelegation = body.messages.some(
+        (m) => m.role === 'assistant' && m.content === 'Delegation finished cleanly.',
+      );
+      if (hasSubResult && !alreadyFinishedDelegation) {
         return { text: 'Delegation finished cleanly.' };
       }
       if (lastUser && String(lastUser.content).includes('delegate task')) {

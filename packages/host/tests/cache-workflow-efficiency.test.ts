@@ -6,8 +6,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { classifyAutoReviewAction, type AutoReviewCacheEntry } from '../src/kernel/auto-review.js';
 import {
   CORE_ALWAYS_ON_TOOLS,
-  FRONTDESK_ON_DEMAND_TOOLS,
-  FRONTDESK_SLIM_TOOLS,
   IdleCompactionScheduler,
   SPILL_ON_DEMAND_TOOLS,
   ToolSpillStore,
@@ -124,18 +122,19 @@ describe('Cache, workflow & efficiency optimizations', () => {
     expect(writeSpy).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['box_exec', 'await_shell'])('keeps a compact %s preview and retrieves omitted lines by spill ID', (toolName) => {
+  it.each(['box_exec', 'await_shell'])('keeps a compact %s digest and retrieves omitted lines by spill ID', (toolName) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-command-preview-'));
     tmpDirs.push(dir);
     const spillStore = new ToolSpillStore(dir);
     const log = 'event 📦\n'.repeat(3_000);
     const raw = { exitCode: 1, stdout: `start\n${log}diagnostic=42\n${log}`, stderr: 'build failed' };
     const preview = capToolResultContent(raw, { agentId: 'bot', spillStore, toolName });
+    // RD-119 #4: command output is answered with a digest, not a head/tail of the log.
     expect(preview.length).toBeLessThan(2_400);
     expect(preview).toBe(Buffer.from(preview).toString('utf8'));
-    expect(preview).toContain('{"exitCode":1}\nstdout:\nstart');
-    expect(preview).toMatch(/stderr:\nbuild failed$/);
+    expect(preview).toMatch(new RegExp(`^\\[${toolName} · exit=1 · \\d+ lines · [\\d.]+ KB\\]\\nLines matching error\\|fail\\|warn \\(showing 1 of 1\\):\\n  L6007: build failed\\n`));
     expect(preview).not.toContain('diagnostic=42');
+    expect(preview).not.toContain('event 📦');
     expect(preview).toContain('ReadSpilledOutput');
     const id = /spillId="(sp-[a-f0-9]+)"/.exec(preview)?.[1];
     expect(id).toBeDefined();
@@ -491,14 +490,5 @@ describe('Cache, workflow & efficiency optimizations', () => {
     expect(oldMsg?.images).toBeUndefined();
     expect(readSpy.mock.calls.some(([p]) => String(p).endsWith('old.png'))).toBe(false);
     expect(readSpy.mock.calls.some(([p]) => String(p).endsWith('new-5.png'))).toBe(true);
-  });
-
-  it('#13 trims low-frequency admin tools out of FRONTDESK_SLIM_TOOLS into FRONTDESK_ON_DEMAND_TOOLS', () => {
-    expect(FRONTDESK_SLIM_TOOLS.size).toBeLessThanOrEqual(53);
-    expect(FRONTDESK_SLIM_TOOLS.has('message_agent')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('ManageMemory')).toBe(true);
-    expect(FRONTDESK_ON_DEMAND_TOOLS.has('DeleteAgent')).toBe(true);
-    expect(FRONTDESK_ON_DEMAND_TOOLS.has('ManagePlugin')).toBe(true);
-    expect(FRONTDESK_ON_DEMAND_TOOLS.has('canvas_delete')).toBe(true);
   });
 });

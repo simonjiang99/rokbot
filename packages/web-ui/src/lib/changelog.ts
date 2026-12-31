@@ -19,6 +19,140 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.11',
+    date: '2026-12-31',
+    highlightsZh: [
+      '智能建议总开关与快捷动作开关（#687）：新增建议功能总开关（关闭后隐藏并停用所有建议浮层、快捷短语、习惯学习与补全）以及运行中快捷动作条开关，状态持久同步至本地与服务端。',
+      '非简中界面的 Host 进度文案本地化与 CJK 标题保留（#690、#694）：在英文及其他非简中界面中自动翻译 Host 下发的简中步骤标签，同时保留繁体中文、日文与自然语言任务标题。',
+      '后台调度校准、静默自动化隔离与移动端通知/HTTPS 修复（#685、#689、#691–#693、#695–#697）：重任务自动移交后台执行并稳定工具 Schema 缓存，隔离静默只读自动化不干扰主对话，并修复 Android 后台通知游标初始化与直连 HTTPS 偏好路由。',
+      '「不回复」根因修复、用户插话抢占与触发器配额清理（#702、#705）：恢复工具前开场保障并支持用户消息优先抢占后台唤醒，杜绝主/子任务静默结束并为追补回复自动附带 replyTo 引用；仅统计活跃触发器配额并自动清理已过期/已触发记录。',
+    ],
+    highlightsEn: [
+      'Suggestions Master Switch & Running-Chips Toggle (#687): Adds a master suggestions switch (turning off all suggestion surfaces, quick phrases, habits, and completions) plus a running-chips toggle persisted in UI state and Host settings.',
+      'Localized Host Progress Labels & CJK Preservation (#690, #694): Translates Host-generated Simplified Chinese progress labels in non-zh-CN UIs while preserving Traditional Chinese, Japanese, and natural-language CJK titles.',
+      'Background Delegation, Silent Automation Isolation & Mobile Reliability (#685, #689, #691–#693, #695–#697): Auto-handoffs heavy turns to background workers with stable tool schemas, isolates silent read-only automations, and fixes Android background notification cursor seeding and direct HTTPS routing.',
+      'User-Visible Reply Guarantees, Preemption & Trigger Quota Pruning (#702, #705): Restores pre-tool kickoff safeguards, adds user-priority preemption ahead of queued background wakeups, prevents silent turn/worker endings, attaches catch-up replyTo quoting, and counts only active triggers toward quotas while pruning expired/completed one-shots.',
+    ],
+    items: [
+      {
+        zh: '新增建议功能总开关与运行中快捷动作条开关，并在界面状态与设置中持久化（#687）。',
+        en: 'Adds a master suggestions switch and running-chips toggle persisted in UI state and settings (#687).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '为非简体中文界面翻译 Host 简中步骤标签，同时保留繁体中文、日文与自然语言任务标题（#690、#694）。',
+        en: 'Localizes Host-generated Simplified Chinese step labels for non-zh-CN UIs while preserving zh-TW, Japanese, and natural-language CJK titles (#690, #694).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
+    version: '0.3.10',
+    date: '2026-12-30',
+    highlightsZh: [
+      '直连优先传输、并发分片上传与 Tailcat 韧性加固（#674、#680、#682）：默认走直连 HTTPS 并优先直传，Web、Android 与 Host 上线并发二进制附件上传与故障转移恢复，并优化 Tailcat 诊断精度、回退路由与 Tunnel 拷贝。',
+      '工具权限统一、技能评测反馈闭环与原生鸿蒙支持（#501、#668–#671、#675、#676、#678）：统一工具权限单一事实来源并收紧 ACP 权限审批；新增技能消融评测、独立复核路由与插件平台 v3 / 自动化界面闭环；新增原生 HarmonyOS NEXT 支持。',
+      '非阻塞横向建议条、Android 滚动消除卡顿与稳定性修复（#672、#673、#677、#679、#683）：全端默认恢复非阻塞横向建议条（支持预览与二次点击撤销），Android 新增 Baseline Profile 消除滚动卡顿，并修复流式回复默认值与 Admin UI 模型配置保存模式覆盖问题。',
+    ],
+    highlightsEn: [
+      'Direct-First Transfers, Concurrent Uploads & Tailcat Resilience (#674, #680, #682): Defaults to direct HTTPS and prefers direct transfers over relay, adds concurrent binary uploads with failover recovery across Web, Android, and Host, and hardens Tailcat diagnostics, fallback routing, and tunnel copying.',
+      'Tool Permission Unification, Feedback Loop & HarmonyOS NEXT Support (#501, #668–#671, #675, #676, #678): Establishes a single source of truth for tool permissions and tightens ACP approval checks; adds skill ablation evaluation, independent review routing, and Plugin v3 / automation UI parity; and adds native HarmonyOS NEXT support.',
+      'Horizontal Suggestion Strip, Smooth Android Scrolling & Core Fixes (#672, #673, #677, #679, #683): Restores the non-blocking horizontal suggestion strip by default across Web, Host, Android, and iOS; adds an Android Baseline Profile to eliminate scroll jank; and fixes the `streamingReplies` default, context pruning guards, and Admin UI model profile `contextMode` persistence.',
+    ],
+    items: [
+      {
+        zh: '并发二进制附件上传与故障转移恢复，并优先通过直连 HTTPS 传输文件（#680、#682）。',
+        en: 'Concurrent binary attachment uploads with failover recovery and direct-over-relay HTTPS transfer preference (#680, #682).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '补齐插件平台 v3、ACP 配置与自动化界面闭环，并上线技能消融评测面板（#671、#676、#678）。',
+        en: 'Closes Plugin v3, ACP profile, and automation UI gaps and adds the skill ablation evaluation panel (#671, #676, #678).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '默认恢复非阻塞横向建议条（边缘渐隐、悬停预览、尾部刷新与二次点击撤销）及流式回复默认值修复（#672、#673）。',
+        en: 'Restores the non-blocking horizontal suggestion strip by default (edge fade, hover preview, tail refresh, tap-again undo) and fixes the `streamingReplies` default (#672, #673).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '内置 Tailcat 辅助组件升级直连优先、Tunnel 拷贝加固与回退路由韧性修复（#674、#680、#682）。',
+        en: 'Bundled Tailcat helper upgrades for direct-over-relay preference, tunnel copy hardening, and fallback routing resilience (#674, #680, #682).',
+        platforms: ['desktop'],
+      },
+    ],
+  },
+  {
+    version: '0.3.9',
+    date: '2026-12-30',
+    highlightsZh: [
+      '内核级 ACP v1 一等能力与实时进度胶囊（#651、#656、#657）：抽取共享 `@rokbot/protocol/acp` 传输层并去重 Host / Desktop 客户端，支持管理端自定义 ACP Agent、权限域与沙箱路径配置、LRU 连接池、`elicitation` 表单桥接，以及任务胶囊与抽屉内的实时 ACP 进度展示。',
+      '插件平台 v3 完整落地与桌面插件通道（#649、#650、#654、#655）：上线隔离 `plugin_state` 持久化存储与声明式 `state.*` 原语、`POST /local/plugins/:id/events`、入站 Webhook 插件路由、插件定时器与零代码 `rokbot-schedule` 样例，并打通 Host ↔ Desktop `CuaRelay` 插件工具调用通道与 `httpActions` 自定义 UI。',
+      '首字/首信号延迟优化、流式语音与多端媒体画廊（#647、#648、#652、#653、#658、#662、#663、#664）：语音备忘录/通话/朗读/回放全面支持流式播放、合并配文图片画廊与媒体文字分离交互、非阻塞建议微光、自定义建议提示词、TTFT 提速与打断新任务必回复，并修复 macOS 息屏唤醒后 Dock 图标恢复。',
+    ],
+    highlightsEn: [
+      'First-Class Kernel ACP v1 & Live Progress Capsule (#651, #656, #657): Extracts a shared `@rokbot/protocol/acp` transport deduplicating Host and Desktop, adds user-defined ACP agent profiles with access scopes, OS sandbox extra paths, LRU pooling, `elicitation` form bridging, and live ACP progress in `TaskCapsule` and `ToolDetailDrawer`.',
+      'Plugin Platform v3 & Desktop Plugin Tool Channel (#649, #650, #654, #655): Ships isolated `plugin_state` storage with declarative `state.*` primitives, `POST /local/plugins/:id/events`, inbound webhook plugin routing, plugin schedules with zero-code `rokbot-schedule`, custom UI `httpActions`, and the Host <-> Desktop `CuaRelay` plugin tool channel.',
+      'Lower TTFT, Streaming Audio Playback & Captioned Galleries (#647, #648, #652, #653, #658, #662, #663, #664): Enables streaming playback for voice memos, calls, read-aloud, and replay; merges captioned image galleries; adds non-blocking suggestion shimmer, custom completion prompts, faster TTFT/first-signal latency, guaranteed mid-turn new-task replies, and macOS Dock icon restoration on wake.',
+    ],
+    items: [
+      {
+        zh: 'Kernel ACP v1 进度胶囊与结构化运行抽屉，以及 `@rokbot/protocol/acp` 共享连接层（#656、#657）。',
+        en: 'Kernel ACP v1 live progress capsule, structured run drawer, and shared `@rokbot/protocol/acp` connection layer (#656, #657).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '插件平台 v3：隔离状态 iframe 桥接、连接器 `httpActions` 自定义 UI、Gitea/Forgejo 预设，以及 Host ↔ Desktop `CuaRelay` 插件工具通道（#649、#650、#654、#655）。',
+        en: 'Plugin Platform v3: isolated state iframe bridge, custom UI `httpActions`, Gitea/Forgejo preset, and Host <-> Desktop `CuaRelay` plugin tool channel (#649, #650, #654, #655).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '语音备忘录、通话、朗读与回放流式播放，以及合并配文图片画廊与媒体/文字分离交互（#653、#658）。',
+        en: 'Streaming audio playback across voice memos, calls, read-aloud, and replay, plus merged captioned image galleries and separated media/text interactions (#653, #658).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '预取缓存短路、非阻塞建议微光、自定义 AI 建议/补全提示词与 TTFT/消息渲染修复（#647、#648、#663）。',
+        en: 'Prefetch cache short-circuit, non-blocking suggestion shimmer, customizable AI suggestion/completion prompts, and TTFT/transcript rendering fixes (#647, #648, #663).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '修复 macOS 关窗驻留托盘并在长时间息屏解锁后 Dock 图标消失的问题（#662）。',
+        en: 'Restores macOS regular activation policy and Dock icon visibility on power wake, unlock, and tray hide (#662).',
+        platforms: ['mac'],
+      },
+    ],
+  },
+  {
+    version: '0.3.8',
+    date: '2026-12-30',
+    highlightsZh: [
+      '插件平台 v3 权限与清单统一（#635、#636）：Desktop 插件 SDK 同步支持 `apiVersion: 3`、主机字符串权限与对象权限互转、保留 `tools[].readOnlyHint` 与 `settingsSchema` 互操作，并强化插件工具审批、多租户 `agentId` 鉴权与实时触发器权限校验。',
+      '自动化无人值守审批策略、KV 缓存加固与同级交流隔离（#638、#640、#641、#631）：配套 Host 服务端上线自动化 `unattendedPolicy`（支持只读放行/跳过/超时自动收敛）、确定性工具目录与摘要缓存、实时语音与媒体稳定性加固，以及内部同级协作历史可见性与目标会话隔离。',
+    ],
+    highlightsEn: [
+      'Plugin Platform v3 Permissions & Manifest Unification (#635, #636): Desktop Plugin SDK now supports `apiVersion: 3` with Host scope/object permission normalization, preserves `tools[].readOnlyHint` and `settingsSchema`, and aligns with Host tool approval routing, multi-tenant `agentId` authorization, and live trigger permission checks.',
+      'Unattended Automation Policies, KV Cache Hardening & Internal-Peer Isolation (#638, #640, #641, #631): Pairs with Host upgrades introducing automation `unattendedPolicy` and bounded approval TTLs, immutable tool-catalog/digest caching, hardened voice/media handling, and isolated internal-peer exchange history.',
+    ],
+    items: [
+      {
+        zh: '插件平台 v3：Desktop 插件 SDK 新增 `apiVersion: 3` 支持与 Host/Desktop 权限双向规范化，保留 `readOnlyHint` 与 `settingsSchema`（#636）。',
+        en: 'Plugin Platform v3: Desktop Plugin SDK adds `apiVersion: 3` support with Host/Desktop permission normalization, preserving `readOnlyHint` and `settingsSchema` (#636).',
+        platforms: ['desktop'],
+      },
+      {
+        zh: '插件工具审批、多租户 `agentId` 鉴权与触发器实时权限校验（#635、#636），以及自动化无人值守审批策略与 KV 缓存/语音媒体可靠性加固（#638、#640、#641）。',
+        en: 'Plugin tool approval routing, multi-tenant `agentId` authorization, and live trigger permission enforcement (#635, #636), paired with unattended automation policies and KV cache/voice/media hardening (#638, #640, #641).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '内部同级协作历史记录与目标会话隔离验证对齐（#631）。',
+        en: 'Internal-peer exchange history visibility and target-session isolation alignment (#631).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
     version: '0.3.7',
     date: '2026-12-30',
     highlightsZh: [

@@ -1,3 +1,12 @@
+function uint8ToBase64Local(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 export interface HostUpdatesPlatformUrls {
   android?: string;
   ios?: string;
@@ -902,6 +911,7 @@ export function normalizeSuggestionsSettings(
 ): SuggestionsSettings {
   return {
     ...raw,
+    runningChipsEnabled: raw.runningChipsEnabled !== false,
     updatedAt: normalizeSuggestionUpdatedAt(raw.updatedAt),
   };
 }
@@ -1023,7 +1033,6 @@ export class RokBotApi {
       avatarStyle?: BotAvatarStyleId;
       voiceId?: string;
       voiceSpeed?: number;
-      executionMode?: 'inherit' | 'adaptive' | 'single';
     },
   ): Promise<AgentSummary> {
     return this.transport.rpc('updateAgent', { id, profile });
@@ -1735,16 +1744,91 @@ export class RokBotApi {
     return this.transport.rpc('submitSecret', { agentId, entryId, value });
   }
 
+  private readonly binaryUploadSupportByHost = new Map<string, boolean>();
+
+  private binaryUploadScopeKey(): string {
+    if (this.transport.mode !== 'browser') return `mode:${this.transport.mode}`;
+    const explicit = this.transport.getActiveBaseUrl?.()?.trim().replace(/\/+$/, '');
+    if (explicit) return explicit.toLowerCase();
+    const assetProbe = this.transport.assetUrl?.('/local/attachments/upload')?.trim();
+    if (assetProbe && /^https?:\/\//i.test(assetProbe)) {
+      try {
+        return new URL(assetProbe).origin.toLowerCase();
+      } catch {
+        // fall through
+      }
+    }
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      return window.location.origin.toLowerCase();
+    }
+    return 'browser:default';
+  }
+
+  clearBinaryUploadCache(): void {
+    this.binaryUploadSupportByHost.clear();
+  }
+
+  canParallelBinaryUpload(): boolean {
+    if (this.transport.mode !== 'browser') return false;
+    return this.binaryUploadSupportByHost.get(this.binaryUploadScopeKey()) !== false;
+  }
+
   // Attachments
-  uploadAttachmentChunk(body: {
-    agentId: string;
-    uploadId: string;
-    filename: string;
-    offset: number;
-    totalSize: number;
-    bytesBase64: string;
-  }): Promise<{ committedPath?: string }> {
-    return this.transport.rpc('uploadAttachmentChunk', body, { timeoutMs: 60_000 });
+  async uploadAttachmentChunk(
+    body: {
+      agentId: string;
+      uploadId: string;
+      filename: string;
+      offset: number;
+      totalSize: number;
+      bytesBase64: string;
+      rawBytes?: Uint8Array;
+    },
+    opts?: { signal?: AbortSignal },
+  ): Promise<{ committedPath?: string }> {
+    const raw = body.rawBytes;
+    const scopeKey = this.binaryUploadScopeKey();
+    if (raw && this.transport.mode === 'browser' && this.binaryUploadSupportByHost.get(scopeKey) !== false) {
+      const q = new URLSearchParams({
+        agentId: body.agentId,
+        uploadId: body.uploadId,
+        filename: body.filename,
+        offset: String(body.offset),
+        totalSize: String(body.totalSize),
+      });
+      try {
+        const res = await this.transport.request<{ committedPath?: string }>({
+          method: 'POST',
+          path: `/local/attachments/upload?${q.toString()}`,
+          body: raw,
+          headers: { 'Content-Type': 'application/octet-stream' },
+          timeoutMs: 90_000,
+          signal: opts?.signal,
+        });
+        this.binaryUploadSupportByHost.set(scopeKey, true);
+        return res.data;
+      } catch (err) {
+        const status = (err as { status?: number } | null)?.status;
+        if (status === 404 || status === 405 || status === 501) {
+          this.binaryUploadSupportByHost.set(scopeKey, false);
+        } else {
+          throw err;
+        }
+      }
+    }
+    const base64 = body.bytesBase64 || (raw ? uint8ToBase64Local(raw) : '');
+    return this.transport.rpc(
+      'uploadAttachmentChunk',
+      {
+        agentId: body.agentId,
+        uploadId: body.uploadId,
+        filename: body.filename,
+        offset: body.offset,
+        totalSize: body.totalSize,
+        bytesBase64: base64,
+      },
+      { timeoutMs: 60_000, signal: opts?.signal },
+    );
   }
 
   uploadAttachment(body: {
@@ -1880,6 +1964,7 @@ export class RokBotApi {
       eventTrigger?: Record<string, unknown>;
       prompt: string;
       enabled?: boolean;
+      unattendedPolicy?: 'ask' | 'allow-read-only' | 'allow-all' | 'skip';
       schedule?: { kind: 'cron' | 'webhook' | 'event' | 'manual'; cron?: string; timeZone?: string };
     },
   ): Promise<AutomationSummary & { triggerType?: 'cron' | 'webhook' | 'event' | 'manual' | string; timeZone?: string; eventTrigger?: Record<string, unknown>; webhook?: { id: string } | null }> {
@@ -1897,6 +1982,7 @@ export class RokBotApi {
       eventTrigger?: Record<string, unknown>;
       prompt?: string;
       enabled?: boolean;
+      unattendedPolicy?: 'ask' | 'allow-read-only' | 'allow-all' | 'skip';
       schedule?: { kind: 'cron' | 'webhook' | 'event' | 'manual'; cron?: string; timeZone?: string };
     },
   ): Promise<AutomationSummary & { triggerType?: 'cron' | 'webhook' | 'event' | 'manual' | string; timeZone?: string; eventTrigger?: Record<string, unknown>; webhook?: { id: string } | null }> {
@@ -3151,6 +3237,83 @@ export class RokBotApi {
       method: 'POST',
       path: `/local/plugins/triggers/${encodeURIComponent(id)}/test`,
       body: {},
+    });
+    return r.data;
+  }
+
+  async getPluginState(
+    pluginId: string,
+    key: string,
+    opts?: { scope?: 'user' | 'agent'; agentId?: string },
+  ): Promise<{ ok: boolean; found: boolean; key: string; scope: 'user' | 'agent'; agentId: string | null; value: unknown; updatedAtMs?: number }> {
+    const qs = new URLSearchParams();
+    qs.set('key', key);
+    if (opts?.scope) qs.set('scope', opts.scope);
+    if (opts?.agentId) qs.set('agentId', opts.agentId);
+    const r = await this.transport.request<{
+      ok: boolean;
+      found: boolean;
+      key: string;
+      scope: 'user' | 'agent';
+      agentId: string | null;
+      value: unknown;
+      updatedAtMs?: number;
+    }>({ method: 'GET', path: `/local/plugins/${encodeURIComponent(pluginId)}/state?${qs.toString()}` });
+    return r.data;
+  }
+
+  async listPluginState(
+    pluginId: string,
+    opts?: { scope?: 'user' | 'agent'; agentId?: string; prefix?: string; limit?: number },
+  ): Promise<{ ok: boolean; scope: 'user' | 'agent'; agentId: string | null; entries: Array<{ key: string; value: unknown; scope: 'user' | 'agent'; agentId: string | null; byteSize: number; updatedAtMs: number }> }> {
+    const qs = new URLSearchParams();
+    if (opts?.scope) qs.set('scope', opts.scope);
+    if (opts?.agentId) qs.set('agentId', opts.agentId);
+    if (opts?.prefix) qs.set('prefix', opts.prefix);
+    if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const r = await this.transport.request<{
+      ok: boolean;
+      scope: 'user' | 'agent';
+      agentId: string | null;
+      entries: Array<{ key: string; value: unknown; scope: 'user' | 'agent'; agentId: string | null; byteSize: number; updatedAtMs: number }>;
+    }>({ method: 'GET', path: `/local/plugins/${encodeURIComponent(pluginId)}/state${suffix}` });
+    return r.data;
+  }
+
+  async setPluginState(
+    pluginId: string,
+    key: string,
+    value: unknown,
+    opts?: { scope?: 'user' | 'agent'; agentId?: string },
+  ): Promise<{ ok: boolean; entry: { key: string; value: unknown; scope: 'user' | 'agent'; agentId: string | null; byteSize: number; updatedAtMs: number } }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      entry: { key: string; value: unknown; scope: 'user' | 'agent'; agentId: string | null; byteSize: number; updatedAtMs: number };
+    }>({
+      method: 'PUT',
+      path: `/local/plugins/${encodeURIComponent(pluginId)}/state/${encodeURIComponent(key)}`,
+      body: {
+        value,
+        ...(opts?.scope ? { scope: opts.scope } : {}),
+        ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+      },
+    });
+    return r.data;
+  }
+
+  async deletePluginState(
+    pluginId: string,
+    key: string,
+    opts?: { scope?: 'user' | 'agent'; agentId?: string },
+  ): Promise<{ ok: boolean; deleted: boolean; key: string; scope: 'user' | 'agent'; agentId: string | null }> {
+    const qs = new URLSearchParams();
+    if (opts?.scope) qs.set('scope', opts.scope);
+    if (opts?.agentId) qs.set('agentId', opts.agentId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const r = await this.transport.request<{ ok: boolean; deleted: boolean; key: string; scope: 'user' | 'agent'; agentId: string | null }>({
+      method: 'DELETE',
+      path: `/local/plugins/${encodeURIComponent(pluginId)}/state/${encodeURIComponent(key)}${suffix}`,
     });
     return r.data;
   }
@@ -4578,6 +4741,30 @@ export class RokBotApi {
     return r.data;
   }
 
+  async createSpeechStream(
+    text: string,
+    agentId?: string,
+    voiceId?: string,
+    speed?: number,
+  ): Promise<{ ok?: boolean; streamUrl: string; mimeType?: string; expiresAtMs?: number }> {
+    const r = await this.transport.request<{
+      ok?: boolean;
+      streamUrl: string;
+      mimeType?: string;
+      expiresAtMs?: number;
+    }>({
+      method: 'POST',
+      path: '/local/audio/speech/stream',
+      body: {
+        text,
+        ...(agentId ? { agentId } : {}),
+        ...(voiceId ? { voiceId } : {}),
+        ...(speed !== undefined ? { speed } : {}),
+      },
+    });
+    return r.data;
+  }
+
   async createVoiceSession(
     agentId: string,
     audioProcessing: 'legacy' | 'native-aec-v1' = 'legacy',
@@ -4661,6 +4848,36 @@ export class RokBotApi {
     const r = await this.transport.request<VoiceReplayResponse>({
       method: 'POST',
       path: '/local/voice/replay',
+      body,
+      timeoutMs: 60_000,
+    });
+    return r.data;
+  }
+
+  async createVoiceReplayStream(body: {
+    agentId: string;
+    speaker: 'user' | 'assistant';
+    text: string;
+    voice?: VoicePreference;
+    callId?: string;
+  }): Promise<{
+    ok?: boolean;
+    streamUrl: string;
+    mimeType?: string;
+    source?: 'cache' | 'tts';
+    durationMs?: number;
+    expiresAtMs?: number;
+  }> {
+    const r = await this.transport.request<{
+      ok?: boolean;
+      streamUrl: string;
+      mimeType?: string;
+      source?: 'cache' | 'tts';
+      durationMs?: number;
+      expiresAtMs?: number;
+    }>({
+      method: 'POST',
+      path: '/local/voice/replay/stream',
       body,
       timeoutMs: 60_000,
     });
@@ -5410,6 +5627,43 @@ export class RokBotApi {
     });
   }
 
+  async listAcpAgents(agentId?: string): Promise<{
+    ok: boolean;
+    agents: Array<{
+      id: string;
+      name: string;
+      description?: string;
+      sandbox: string;
+      accessScope?: string;
+      defaultMode?: string;
+      defaultModel?: string;
+      allowedCwds?: string[];
+      presetId?: string;
+    }>;
+    canConfigure: boolean;
+  }> {
+    const qs = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
+    const r = await this.transport.request<{
+      ok: boolean;
+      agents: Array<{
+        id: string;
+        name: string;
+        description?: string;
+        sandbox: string;
+        accessScope?: string;
+        defaultMode?: string;
+        defaultModel?: string;
+        allowedCwds?: string[];
+        presetId?: string;
+      }>;
+      canConfigure: boolean;
+    }>({
+      method: 'GET',
+      path: `/local/acp/agents${qs}`,
+    });
+    return r.data;
+  }
+
   async listAgentSkills(agentId: string): Promise<SkillsListResponse> {
     const r = await this.transport.request<SkillsListResponse>({
       method: 'GET',
@@ -5459,6 +5713,32 @@ export class RokBotApi {
       method: 'POST',
       path: `/local/skills/reviews/${encodeURIComponent(reviewId)}/reject`,
       body: {},
+    });
+    return r.data;
+  }
+
+  async publishSkill(skillId: string): Promise<{ ok: boolean; skill?: Record<string, unknown> }> {
+    const r = await this.transport.request<{ ok: boolean; skill?: Record<string, unknown> }>({
+      method: 'POST',
+      path: `/local/skills/${encodeURIComponent(skillId)}/publish`,
+      body: {},
+    });
+    return r.data;
+  }
+
+  async runSkillEval(skillId: string): Promise<{ ok: boolean; eval?: Record<string, unknown>; skill?: Record<string, unknown> }> {
+    const r = await this.transport.request<{ ok: boolean; eval?: Record<string, unknown>; skill?: Record<string, unknown> }>({
+      method: 'POST',
+      path: `/local/skills/${encodeURIComponent(skillId)}/eval`,
+      body: {},
+    });
+    return r.data;
+  }
+
+  async deleteSkill(skillId: string): Promise<{ ok: boolean; id?: string }> {
+    const r = await this.transport.request<{ ok: boolean; id?: string }>({
+      method: 'DELETE',
+      path: `/local/skills/${encodeURIComponent(skillId)}`,
     });
     return r.data;
   }
@@ -5848,4 +6128,5 @@ export const api = new RokBotApi(createDefaultTransport());
 
 export function resetTransportForTesting(transport: RokBotTransport): void {
   api.transport = transport;
+  api.clearBinaryUploadCache();
 }

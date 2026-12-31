@@ -1,4 +1,5 @@
 import type { PromptRole } from './prompt-assembler.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 
 /** A group relay that made way for a newer turn: who is still addressed, and what it has spent. */
 export interface GroupRelay {
@@ -17,9 +18,25 @@ export interface TurnOptions {
   isOnboarding?: boolean;
   /** Marks unsolicited background/proactive wakes that must enforce opt-in CallUser settings. */
   proactiveTurn?: boolean;
+  /** Metadata for the owning routine run when this turn runs under AutomationScheduler. */
+  automationRun?: AutomationRunContext;
+  /** Set on continuation turns after a routine approval card already expired, preventing re-prompt loops. */
+  approvalExpiredFallback?: boolean;
   pendingWorkKey?: string;
+  /** Transcript seq of this turn's `turn-started` row; fences startup history from concurrent admissions. */
+  turnStartSeq?: number;
+  /** Transcript seq of the triggering user/attachment entry; fences queued turns from seeing later queued turns. */
+  targetUserSeq?: number;
+  /** Transcript entry ID of the triggering user message (used for delayed/catch-up replyTo attribution). */
+  targetUserEntryId?: string;
+  /** Handed-off or catch-up turn that MUST deliver a visible user-facing reply (NO_REPLY forbidden). */
+  requireVisibleReply?: boolean;
+  /** Scheduling priority inside per-conversation turn queue ('user' jumps ahead of queued background turns). */
+  priority?: 'user' | 'background';
   resumeAttempts?: number;
   /** In a group: the members this turn is for, instead of those its prompt mentions. */
   groupSpeakerIds?: string[];
   groupRelay?: GroupRelay;
+  /** Mutable outcome populated by `runBotLoop` so turn settlement knows whether every executed tool was read-only. */
+  turnOutcome?: { allToolsReadOnly: boolean };
 }

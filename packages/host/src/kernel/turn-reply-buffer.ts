@@ -27,9 +27,13 @@ export interface ReplyBufferDeps {
 export interface ReplyOptions extends ToolInteraction {
   streamingRepliesEnabled: boolean;
   isOnboarding?: boolean;
+  isHiddenTurn?: boolean;
   isSilenceAllowedTurn: boolean;
   delivery: TurnDelivery;
   verifyingReply: boolean;
+  defaultReplyTo?: () => string | undefined;
+  hasRecentVisibleReply?: () => boolean;
+  isDuplicateHiddenReply?: (text: string) => boolean;
 }
 
 export function createReplyBuffer(
@@ -43,7 +47,10 @@ export function createReplyBuffer(
   const agentId = conversation.id;
   const audience = { ownerUserId: conversation.ownerUserId, agentId };
   // Verification can replay a previously delivered completion verbatim. Never flash it over SSE.
-  const suppressLive = options.verifyingReply || (delivery.explicitDeliveries > 0 && !delivery.workAfterDelivery);
+  const suppressLive =
+    options.verifyingReply ||
+    (Boolean(options.isHiddenTurn) && Boolean(options.hasRecentVisibleReply?.())) ||
+    (delivery.explicitDeliveries > 0 && !delivery.workAfterDelivery);
   let firstTokenMs: number | null = null;
   let markedComposing = false;
   let lastSseAtMs = 0;
@@ -59,7 +66,7 @@ export function createReplyBuffer(
     flushTimer = undefined;
   }
 
-  function entry(id: string, operation: 'append' | 'update', streaming: boolean, timestampMs: number) {
+  function entry(id: string, operation: 'append' | 'update', streaming: boolean, timestampMs: number, replyTo?: string) {
     return {
       kind: 'send-message' as const,
       id,
@@ -68,6 +75,7 @@ export function createReplyBuffer(
       requestId,
       ...(regeneratedFromEntryId ? { regeneratedFromEntryId } : {}),
       ...(author ? { author } : {}),
+      ...(replyTo ? { replyTo } : {}),
       message: { type: 'text' as const, content: draft.text },
       timestampMs,
     };
@@ -126,14 +134,20 @@ export function createReplyBuffer(
     noteToken();
     draft.timestampMs ??= Date.now();
     if (!live) {
+      delivery.recordStreamingVisible();
       if (!markedComposing && !quietOnboarding) setComposing(true);
       return;
     }
     draft.text = stripLeadingBlankOrInvisible(draft.text);
     draft.entryId = `reply-${uuid().slice(0, 12)}`;
-    const created = db.appendTranscriptEntry(agentId, entry(draft.entryId, 'append', true, draft.timestampMs));
+    const replyTo = options.defaultReplyTo?.();
+    const created = db.appendTranscriptEntry(
+      agentId,
+      entry(draft.entryId, 'append', true, draft.timestampMs, replyTo && replyTo !== draft.entryId ? replyTo : undefined),
+    );
     draft.seq = created.seq ?? null;
     lastSseAtMs = lastDbAtMs = Date.now();
+    delivery.recordStreamingVisible();
     db.updateAgentFields(agentId, { isComposingMessage: true });
     bus.publish('transcript', { type: 'appended', agentId, entry: created }, audience);
   }
@@ -141,6 +155,10 @@ export function createReplyBuffer(
   function remove() {
     cancelTimer();
     const removedId = draft.entryId;
+    if (removedId && draft.finalizedText !== undefined && !removedId.startsWith('kickoff-')) {
+      // Never delete a user-visible message that was already finalized & delivered.
+      return;
+    }
     draft.text = '';
     draft.finalizedText = undefined;
     if (!removedId) return;
@@ -162,7 +180,11 @@ export function createReplyBuffer(
       if (isInitialVisible && hasVisibleText(draft.text)) delivery.recordVisibleReply();
     } else {
       draft.entryId = `reply-${uuid().slice(0, 12)}`;
-      const done = db.appendTranscriptEntry(agentId, entry(draft.entryId, 'append', false, draft.timestampMs ?? Date.now()));
+      const replyTo = options.defaultReplyTo?.();
+      const done = db.appendTranscriptEntry(
+        agentId,
+        entry(draft.entryId, 'append', false, draft.timestampMs ?? Date.now(), replyTo && replyTo !== draft.entryId ? replyTo : undefined),
+      );
       bus.publish('transcript', { type: 'appended', agentId, entry: done }, audience);
       delivery.recordVisibleReply();
     }
@@ -172,11 +194,18 @@ export function createReplyBuffer(
   function flushPreTool() {
     const afterSend = delivery.toolDeliveries > 0;
     const quietOnboarding = options.isOnboarding && afterSend;
+    if (options.streamingRepliesEnabled && draft.entryId && !quietOnboarding && !suppressLive) {
+      cancelTimer();
+      finalize();
+      if (markedComposing) setComposing(false);
+      return;
+    }
     if (options.streamingRepliesEnabled || quietOnboarding || suppressLive || draft.entryId) return;
     if (
       !hasVisibleText(draft.text) ||
       isSilentSentinelText(draft.text, { afterSend, silenceAllowed: options.isSilenceAllowedTurn }) ||
-      delivery.alreadyDelivered(draft.text)
+      delivery.alreadyDelivered(draft.text) ||
+      (options.isHiddenTurn && Boolean(options.isDuplicateHiddenReply?.(draft.text)))
     ) {
       return;
     }

@@ -1,17 +1,51 @@
-import { isValidCron, type AutomationScheduler } from '../../kernel/scheduler.js';
-import { badRequest, notFound, optBool, optStr, str, type Args } from '../../util/http.js';
+import { AUTOMATION_UNATTENDED_POLICIES, isValidCron, type AutomationScheduler, type AutomationUnattendedPolicy } from '../../kernel/scheduler.js';
+import { normalizeExtraAllowedTools } from '../../kernel/tools/role-policy.js';
+import { badRequest, forbidden, notFound, optBool, optStr, str, type Args } from '../../util/http.js';
 import type { RpcCall } from './context.js';
+
+function parseRpcUnattendedPolicy(
+  auto: Args,
+  scope: string,
+  role: 'admin' | 'member',
+): AutomationUnattendedPolicy | undefined {
+  const raw = optStr(auto, 'unattendedPolicy', scope);
+  if (raw === undefined) return undefined;
+  if (!AUTOMATION_UNATTENDED_POLICIES.includes(raw as AutomationUnattendedPolicy)) {
+    throw badRequest(`${scope}.unattendedPolicy: must be ask|allow-read-only|allow-all|skip`);
+  }
+  if (raw === 'allow-all' && role !== 'admin') {
+    throw forbidden('admin permission required for unattendedPolicy=allow-all');
+  }
+  return raw as AutomationUnattendedPolicy;
+}
+
+function parseRpcExtraAllowedTools(
+  auto: Args,
+  scope: string,
+  role: 'admin' | 'member',
+): string[] | undefined {
+  const raw = auto.extraAllowedTools;
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw badRequest(`${scope}.extraAllowedTools: must be an array of tool names`);
+  }
+  const normalized = normalizeExtraAllowedTools(raw);
+  if (normalized.length > 0 && role !== 'admin') {
+    throw forbidden('admin permission required for extraAllowedTools');
+  }
+  return normalized;
+}
 
 type AutomationCall = RpcCall<{ scheduler: AutomationScheduler }>;
 
 export function getAgentAutomations({ deps, method, args, auth }: AutomationCall): unknown {
   const id = str(args, 'id', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, id);
-  return deps.scheduler.listForAgent(id);
+  return deps.scheduler.listForAgent(id, { includePlugin: args.includePlugin === true });
 }
 
-export function listAllAutomations({ deps, auth }: AutomationCall): unknown {
-  return deps.scheduler.listAll(auth.user.id);
+export function listAllAutomations({ deps, args, auth }: AutomationCall): unknown {
+  return deps.scheduler.listAll(auth.user.id, { includePlugin: args.includePlugin === true });
 }
 
 export function createAgentAutomation({ deps, method, args, auth }: AutomationCall): unknown {
@@ -43,6 +77,8 @@ export function createAgentAutomation({ deps, method, args, auth }: AutomationCa
   }
   const prompt = str(auto, 'prompt', scope, { min: 1 });
   const enabled = optBool(auto, 'enabled', scope);
+  const unattendedPolicy = parseRpcUnattendedPolicy(auto, scope, auth.user.role);
+  const extraAllowedTools = parseRpcExtraAllowedTools(auto, scope, auth.user.role);
   return deps.scheduler.createAutomation(id, {
     name,
     triggerType,
@@ -57,6 +93,8 @@ export function createAgentAutomation({ deps, method, args, auth }: AutomationCa
       ? { eventTrigger: auto.eventTrigger as Record<string, unknown> }
       : {}),
     deliveryTarget: optStr(auto, 'deliveryTarget', scope),
+    unattendedPolicy,
+    extraAllowedTools,
     prompt,
     enabled,
   });
@@ -89,6 +127,8 @@ export function updateAgentAutomation({ deps, method, args, auth }: AutomationCa
   if ((triggerType === undefined || triggerType === 'cron') && cron !== undefined && cron.trim().length > 0 && !isValidCron(cron)) {
     throw badRequest(`${method}: invalid cron expression`);
   }
+  const unattendedPolicy = parseRpcUnattendedPolicy(auto, scope, auth.user.role);
+  const extraAllowedTools = parseRpcExtraAllowedTools(auto, scope, auth.user.role);
   const updated = deps.scheduler.updateAutomation(id, automationId, {
     name: optStr(auto, 'name', scope),
     triggerType,
@@ -103,6 +143,8 @@ export function updateAgentAutomation({ deps, method, args, auth }: AutomationCa
       ? { eventTrigger: auto.eventTrigger as Record<string, unknown> }
       : {}),
     deliveryTarget: optStr(auto, 'deliveryTarget', scope),
+    unattendedPolicy,
+    extraAllowedTools,
     prompt: optStr(auto, 'prompt', scope),
     enabled: optBool(auto, 'enabled', scope),
   });

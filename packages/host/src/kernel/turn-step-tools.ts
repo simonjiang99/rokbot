@@ -1,37 +1,55 @@
+import type { PromptRole } from './prompt/types.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 import { StreamingToolPrefetcher } from './engine/tool-framework.js';
 import { pathAccessApprovalReview } from './path-access-approval.js';
 import type { ToolCall, ToolSpec } from './providers/types.js';
+import { isToolDeniedByRolePolicy } from './tools/role-policy.js';
 import type { ToolExecutionResult, ToolRunner } from './tools.js';
 import type { ToolInteraction } from './turn-tool-pause.js';
 
 interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | 'requestId' | 'author'> {
   convId: string;
-  dualBrainEnabled: boolean;
+  isHiddenTurn?: boolean;
+  requireVisibleReply?: boolean;
+  defaultReplyTo?: string | (() => string | undefined);
   offeredTools: ToolSpec[];
   modelSupportsVision: boolean;
   proactiveTurn?: boolean;
+  role?: PromptRole;
+  automationRun?: AutomationRunContext;
+  approvalExpiredFallback?: boolean;
   offeredToolNames: ReadonlySet<string>;
   stepSignal: AbortSignal;
+  promoteSignal?: AbortSignal;
 }
 
 /** Use one execution context for streamed reads, normal reads and journaled writes.
  * Permission checks are repeated at execution time, even for prefetched reads. */
 export function createStepTools(tools: ToolRunner, context: StepToolContext) {
-  const { speaker, userId, convId, requestId, author, dualBrainEnabled, offeredTools, offeredToolNames, stepSignal } = context;
+  const { speaker, userId, convId, requestId, author, isHiddenTurn, offeredTools, offeredToolNames, stepSignal } = context;
   const isReadOnly = (tc: ToolCall) => tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId });
   const checkAutoReview = (tc: ToolCall) => tools.checkAutoReview(speaker.id, userId, tc.name, tc.arguments, requestId);
   const prefetcher = new StreamingToolPrefetcher<ToolExecutionResult>({ maxConcurrency: 8, isReadOnly });
+  let activeModel: { providerId: string; model: string; profileId?: string } | undefined;
 
   function executeApproved(tc: ToolCall, signal: AbortSignal) {
+    const resolvedDefaultReplyTo =
+      typeof context.defaultReplyTo === 'function' ? context.defaultReplyTo() : context.defaultReplyTo;
     return tools.execute(speaker.id, userId, tc.name, tc.arguments, {
       conversationAgentId: convId,
       requestId,
       author,
+      isHiddenTurn,
+      ...(context.requireVisibleReply ? { requireVisibleReply: true } : {}),
+      ...(resolvedDefaultReplyTo ? { defaultReplyTo: resolvedDefaultReplyTo } : {}),
       hostApproved: true,
-      frontdeskOnly: dualBrainEnabled,
       sessionTools: offeredTools,
       modelSupportsVision: context.modelSupportsVision,
       proactiveTurn: context.proactiveTurn,
+      automationRun: context.automationRun,
+      approvalExpiredFallback: context.approvalExpiredFallback,
+      ...(activeModel ? { activeModel } : {}),
+      ...(context.promoteSignal ? { promoteSignal: context.promoteSignal } : {}),
       signal,
     });
   }
@@ -40,8 +58,12 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
     isReadOnly,
     checkAutoReview,
     executeApproved,
+    setActiveModel(model?: { providerId: string; model: string; profileId?: string }) {
+      activeModel = model;
+    },
     prefetch(tc: ToolCall) {
       if (!offeredToolNames.has(tc.name) || !isReadOnly(tc)) return;
+      if (isToolDeniedByRolePolicy(tc.name, context.role, context.automationRun)) return;
       const review = checkAutoReview(tc);
       const allowed = !review.required && !review.blocked && !stepSignal.aborted &&
         !pathAccessApprovalReview(tools, speaker.id, userId, tc.name, tc.arguments);

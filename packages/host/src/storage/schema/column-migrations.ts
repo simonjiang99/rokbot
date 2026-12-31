@@ -36,10 +36,21 @@ export function migrateLegacyColumns(db: Database.Database): void {
   ensureColumn(db, 'automations', 'trigger_description', 'TEXT');
   ensureColumn(db, 'automations', 'event_trigger_json', 'TEXT');
   ensureColumn(db, 'automations', 'delivery_target', 'TEXT');
+  ensureColumn(db, 'automations', 'unattended_policy', "TEXT NOT NULL DEFAULT 'ask'");
+  ensureColumn(db, 'automations', 'extra_allowed_tools_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'automations', 'plugin_id', 'TEXT');
+  ensureColumn(db, 'automations', 'plugin_payload_json', 'TEXT');
+  try {
+    db.exec('CREATE INDEX IF NOT EXISTS idx_automations_plugin ON automations(plugin_id)');
+  } catch {
+    // non-fatal
+  }
   ensureColumn(db, 'skills', 'description', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'skills', 'version', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'skills', 'author_type', "TEXT NOT NULL DEFAULT 'user'");
   ensureColumn(db, 'skills', 'turn_id', 'TEXT');
+  ensureColumn(db, 'skills', 'status', "TEXT NOT NULL DEFAULT 'active'");
+  ensureColumn(db, 'skills', 'eval_json', 'TEXT');
   ensureColumn(db, 'trays', 'category', "TEXT NOT NULL DEFAULT 'system'");
   ensureColumn(db, 'trays', 'severity', "TEXT NOT NULL DEFAULT 'warning'");
   ensureColumn(db, 'trays', 'resource_id', 'TEXT');
@@ -76,6 +87,9 @@ export function migrateLegacyColumns(db: Database.Database): void {
   ensureColumn(db, 'auto_approve_rules', 'owner_user_id', 'TEXT');
   ensureColumn(db, 'webhooks', 'owner_user_id', 'TEXT');
   ensureColumn(db, 'webhooks', 'headers_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, 'webhooks', 'plugin_id', 'TEXT');
+  ensureColumn(db, 'webhooks', 'plugin_event', 'TEXT');
+  ensureColumn(db, 'registered_computers', 'plugin_tools_json', "TEXT NOT NULL DEFAULT '[]'");
   try {
     db.exec(
       `UPDATE webhooks

@@ -11,7 +11,6 @@ import type {
 
 export type BenchTier = 'deterministic' | 'live';
 export type BenchSuite = 'core' | 'full';
-export type ExecutionModeOpt = 'adaptive' | 'single';
 export type MockTtsMode = 'ok' | 'timeout' | 'http400';
 
 export type AutoApproveDecision = 'allow-once' | 'allow' | 'deny';
@@ -220,7 +219,6 @@ export interface BenchCaseContext {
   /** Built CLI for the target under test, absent for external hosts. */
   cliPath: string | null;
   tier: BenchTier;
-  mode: ExecutionModeOpt;
   agentId: string;
   workspaceDir: string;
   dataDir: string | null;
@@ -243,7 +241,10 @@ export interface BenchCaseContext {
       waitForWorkers?: boolean;
     },
   ) => Promise<SseTurnMetrics>;
-  firePromptAsync: (prompt: string) => Promise<{ clientNonce: string; sentAtMs: number }>;
+  firePromptAsync: (
+    prompt: string,
+    opts?: { replyTo?: string },
+  ) => Promise<{ clientNonce: string; sentAtMs: number; entryId?: string }>;
   waitForAgentSettle: (
     sinceEntryIds: Set<string>,
     startedAtMs: number,
@@ -412,7 +413,7 @@ export interface HostTargetSpec {
   ref: string;
   commitSha?: string;
   url?: string;
-  mode: ExecutionModeOpt;
+  mode: string;
 }
 
 export interface WireSummary {

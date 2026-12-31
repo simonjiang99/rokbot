@@ -5,8 +5,9 @@ import { newToken } from '../../util/ids.js';
 import { stripThinkTagBlocks } from '../../kernel/providers/think-tag-filter.js';
 import { hasVisibleText, stripInvisibleChars } from '../../util/silent-reply.js';
 import { uuid } from '../../util/ids.js';
+import { harmonyRunScope, recordHarmonyRunState, type HarmonyRunOutcome } from '../harmony-runs.js';
 import type { UserRole, AgentRecord } from '../db-types.js';
-import { normalizeAgentExecutionMode, normalizeAvatarStyle, formatTaskShortTitle, isChatEntry, extensionToKind, safeJsonParse, LEGACY_TASK_COUNTER_RE, pickLeadOpenTask } from '../db-helpers.js';
+import { normalizeAvatarStyle, formatTaskShortTitle, isChatEntry, extensionToKind, safeJsonParse, LEGACY_TASK_COUNTER_RE, pickLeadOpenTask } from '../db-helpers.js';
 import type { BoundOperation, SqliteStore, JsonScopes, ProgressHooks } from './context.js';
 import type { SearchIndex } from '../search.js';
 import type { deleteMemoryItemsForOwner } from './memory-v3.js';
@@ -98,8 +99,8 @@ export function insertAgent(self: AgentStore, rec: AgentRecord, memberIds: strin
            is_active, is_running, is_composing_message, has_unread, unread_count,
            last_viewed_at_ms, last_activity_at_ms, awaiting_user_response_json, active_progress_json,
            notifications_enabled, notify_on_updates_enabled, is_hidden_from_sidebar, origin, is_group,
-           execution_mode, voice_json, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           voice_json, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         rec.id,
@@ -128,7 +129,6 @@ export function insertAgent(self: AgentStore, rec: AgentRecord, memberIds: strin
         rec.isHiddenFromSidebar ? 1 : 0,
         rec.origin,
         rec.isGroup ? 1 : 0,
-        normalizeAgentExecutionMode(rec.executionMode),
         JSON.stringify(rec.voice),
         rec.createdAtMs,
         rec.updatedAtMs,
@@ -141,7 +141,12 @@ export function insertAgent(self: AgentStore, rec: AgentRecord, memberIds: strin
   tx();
 }
 
-export function updateAgentFields(self: AgentStore, id: string, patch: Partial<AgentRecord>): AgentRecord | null {
+export function updateAgentFields(
+  self: AgentStore,
+  id: string,
+  patch: Partial<AgentRecord>,
+  runOutcome?: HarmonyRunOutcome,
+): AgentRecord | null {
   const cur = self.getAgentRecord(id);
   if (!cur) return null;
   const next: AgentRecord = {
@@ -158,7 +163,7 @@ export function updateAgentFields(self: AgentStore, id: string, patch: Partial<A
          has_unread = ?, unread_count = ?, last_viewed_at_ms = ?, last_activity_at_ms = ?,
          awaiting_user_response_json = ?, active_progress_json = ?,
          notifications_enabled = ?, notify_on_updates_enabled = ?,
-         is_hidden_from_sidebar = ?, execution_mode = ?, voice_json = ?, updated_at_ms = ?
+         is_hidden_from_sidebar = ?, voice_json = ?, updated_at_ms = ?
        WHERE id = ?`,
     )
     .run(
@@ -184,11 +189,13 @@ export function updateAgentFields(self: AgentStore, id: string, patch: Partial<A
       next.notificationsEnabled ? 1 : 0,
       next.notifyOnUpdatesEnabled ? 1 : 0,
       next.isHiddenFromSidebar ? 1 : 0,
-      normalizeAgentExecutionMode(next.executionMode),
       JSON.stringify(next.voice),
       next.updatedAtMs,
       id,
     );
+  if (cur.isRunning !== next.isRunning) {
+    recordHarmonyRunState(self, next.ownerUserId, id, next.isRunning, runOutcome);
+  }
   return self.getAgentRecord(id);
 }
 
@@ -208,9 +215,11 @@ export function deleteAgents(self: AgentStore, ids: string[]): string[] {
   const deleted: string[] = [];
   const tx = self.db.transaction(() => {
     const del = self.db.prepare('DELETE FROM agents WHERE id = ?');
+    const delSettings = self.db.prepare('DELETE FROM host_settings WHERE scope = ?');
     for (const id of ids) {
       const res = del.run(id);
       if (res.changes > 0) {
+        delSettings.run(harmonyRunScope(id));
         self.search.removeAgent(id);
         self.deleteMemoryItemsForOwner('agent', id);
         deleted.push(id);
@@ -283,7 +292,7 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
     if (newestChat.kind === 'message') {
       const rawText = String((newestChat as { content?: string }).content ?? '');
       const text = isUserChat ? rawText : stripThinkTagBlocks(rawText);
-      lastEntry = { kind: 'text', text };
+      lastEntry = { kind: 'text', text: text.slice(0, 300) };
       lastMessagePreview = text.slice(0, 200);
     } else if (newestChat.kind === 'send-message') {
       const msg = (newestChat as { message?: Record<string, unknown> }).message ?? {};
@@ -309,7 +318,7 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
       } else {
         const rawPreview = stripThinkTagBlocks(String(msg.content ?? msg.text ?? msg.title ?? ''));
         const text = hasVisibleText(rawPreview) ? rawPreview : stripInvisibleChars(rawPreview).trim();
-        lastEntry = { kind: 'text', text };
+        lastEntry = { kind: 'text', text: text.slice(0, 300) };
         lastMessagePreview = text.slice(0, 200);
       }
     } else if (newestChat.kind === 'user-attachment') {
@@ -386,23 +395,30 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
     const planStatus = typeof ap.planStatus === 'string' ? ap.planStatus : '';
     const goalStatus = typeof ap.goalStatus === 'string' ? ap.goalStatus : '';
     const hasLiveStep = Boolean(rec.isRunning && ap.liveStep && typeof ap.liveStep === 'object');
+    const hasRetryStep = Boolean(rec.isRunning && ap.retryStep && typeof ap.retryStep === 'object');
     const hasPlanSignal = planStatus === 'awaiting_approval' || planStatus === 'planning';
     const hasGoalSignal = goalStatus === 'active' || goalStatus === 'blocked';
+    const hasAwaitingUserSignal = rec.awaitingUserResponse != null;
     const hasAnySignal =
       open > 0 ||
       blocked > 0 ||
       liveWorkers > 0 ||
       liveJobs > 0 ||
       hasLiveStep ||
+      hasRetryStep ||
       pendingApprovals > 0 ||
       hasPlanSignal ||
-      hasGoalSignal;
+      hasGoalSignal ||
+      hasAwaitingUserSignal;
     if (!hasAnySignal) {
       activeProgress = null;
     } else {
       let next: Record<string, unknown> = { ...ap };
       if (!rec.isRunning && next.liveStep !== undefined) {
         delete next.liveStep;
+      }
+      if (!rec.isRunning && next.retryStep !== undefined) {
+        delete next.retryStep;
       }
       const totalBg = liveWorkers + liveJobs;
       const nextLane: 'main' | 'worker' | 'hybrid' | undefined =
@@ -411,7 +427,7 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
         next = {
           ...next,
           phase:
-            pendingApprovals > 0 || planStatus === 'awaiting_approval' || goalStatus === 'blocked' || blocked > 0
+            pendingApprovals > 0 || planStatus === 'awaiting_approval' || goalStatus === 'blocked' || blocked > 0 || hasAwaitingUserSignal
               ? 'blocked'
               : open > 0 || hasGoalSignal || hasPlanSignal
                 ? 'waiting'
@@ -506,7 +522,6 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
     origin: rec.origin,
     isMain: self.getMainAgentId(rec.ownerUserId) === rec.id,
     isGroup: rec.isGroup,
-    executionMode: normalizeAgentExecutionMode(rec.executionMode),
     memberIds,
   };
 }
@@ -675,7 +690,6 @@ function mapAgentRecord(self: AgentStore, r: Record<string, unknown>): AgentReco
     isHiddenFromSidebar: Boolean(r.is_hidden_from_sidebar),
     origin: String(r.origin ?? 'user'),
     isGroup: Boolean(r.is_group),
-    executionMode: normalizeAgentExecutionMode(r.execution_mode),
     voice: safeJsonParse(String(r.voice_json ?? '{}'), {}),
     createdAtMs: Number(r.created_at_ms),
     updatedAtMs: Number(r.updated_at_ms),

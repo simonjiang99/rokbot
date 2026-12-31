@@ -1,3 +1,4 @@
+import type { ScenarioKey } from '@rokbot/protocol';
 import type { ConnectorsManager } from '../../connectors/manager.js';
 import type { HostDatabase } from '../../storage/db.js';
 import type { ApprovalCoordinator } from '../approval-coordinator.js';
@@ -10,8 +11,8 @@ import type {
   ToolExecutionJournal, ToolSpillStore, WorkingStateProjector, WorktreeInfo,
 } from '../engine/index.js';
 import type { PromptAssembler, PromptRole } from '../prompt-assembler.js';
-import type { ChatMessage } from '../providers/types.js';
-import type { ModelRouter } from '../router.js';
+import type { ChatMessage, ToolSpec } from '../providers/types.js';
+import type { ModelRouter, TurnRouteSnapshot } from '../router.js';
 import type { SummaryStreams } from '../summary-streams.js';
 import type { ToolResultPublisher } from '../tool-results.js';
 import type { ToolRunner } from '../tools.js';
@@ -37,7 +38,6 @@ export interface WorkerLoopDeps {
   workingState: WorkingStateProjector;
   autoReviewCache: Map<string, AutoReviewCacheEntry>;
   isDemoLlmMode: () => boolean;
-  isDualBrainFrontdeskEnabled: (userId: string, agentId?: string) => boolean;
   getSentPrefixState: (key: string) => SentPrefixState | null;
   resolvePromptBoxEnv: ResolvePromptBoxEnv;
   syncActiveProgress: (agentId: string, opts?: { publish?: boolean }) => void;
@@ -72,7 +72,25 @@ export interface WorkerParams {
   origin?: 'chat' | 'voice';
   voiceCallId?: string;
   peerDelegation?: PeerDelegationMeta;
+  /** Optional explicit routing scenario override (e.g. 'review' for independent model reviews). */
+  scenario?: ScenarioKey;
   initialImages?: Array<{ mimeType: string; base64: string }>;
+  /** Seamless hand-off originated from an unanswered user turn: wakeup MUST deliver a visible reply. */
+  requireParentReport?: boolean;
+  targetUserEntryId?: string;
+  targetUserSeq?: number;
+  targetUserPrompt?: string;
+  /** Seamless main-turn hand-off state (preserves messages, tools, route, and warm KV cache prefix). */
+  handoff?: {
+    messages: ChatMessage[];
+    sentState: SentPrefixState | null;
+    tools: ToolSpec[];
+    routeSnapshot: TurnRouteSnapshot;
+    providerId?: string;
+    profileId?: string;
+    model?: string;
+    maxRemainingSteps: number;
+  };
 }
 
 export interface WorkerHandle {

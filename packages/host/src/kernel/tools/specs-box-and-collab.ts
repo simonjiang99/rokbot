@@ -4,6 +4,8 @@ import type { ToolSpec } from '../providers/types.js';
 export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'ListPlugins',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Diagnostics',
     description: 'List installed RokBot plugins (and optionally browse marketplace plugins).',
     parameters: {
       type: 'object',
@@ -15,6 +17,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ManagePlugin',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Diagnostics',
     description:
       'Enable, disable, reload, install, or uninstall a RokBot plugin (admin role required). Optionally updates plugin config.',
     parameters: {
@@ -29,11 +33,13 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'notes_list',
+    readOnlyHint: true,
     description: 'Legacy alias of ListNotes: list saved Library documents/notes for the current bot.',
     parameters: { type: 'object', properties: {} },
   },
   {
     name: 'notes_save',
+    readOnlyHint: false,
     description: 'Legacy alias of WriteNote: create or update a persistent Library document/note for the current bot.',
     parameters: {
       type: 'object',
@@ -48,7 +54,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'doc_extract_text',
-    description: 'Read DOCX, XLSX, PPTX, PDF or text attachments.',
+    readOnlyHint: true,
+    description: 'Read DOCX/XLSX/PPTX/PDF/text.',
     parameters: {
       type: 'object',
       properties: { path: { type: 'string' }, maxChars: { type: 'number' } },
@@ -57,7 +64,9 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'search_transcripts',
-    description: 'Search accessible bot transcripts.',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Past chat',
+    description: 'Search bot transcripts.',
     parameters: {
       type: 'object',
       properties: {
@@ -70,6 +79,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'spawn_subagent',
+    readOnlyHint: false,
     description: 'Background Task. Returns taskId. Approvals bubble by default.',
     parameters: {
       type: 'object',
@@ -86,6 +96,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'message_subagent',
+    readOnlyHint: false,
     description:
       'Steer a running subagent or resume a completed session.',
     parameters: {
@@ -105,6 +116,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'TeamTasks',
+    readOnlyHint: false,
     description:
       'Shared task board for complex multi-agent work only. Claim with expectedVersion. NEVER use for casual chat, simple questions or quick edits.',
     parameters: {
@@ -124,8 +136,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ReadSpilledOutput',
-    description:
-      'Read spill from line 1 or grep by regex/substring. Default 200 lines, max 500 or 32 KiB.',
+    readOnlyHint: true,
+    description: 'Read/grep spill (def 200, max 500 lines/32 KiB).',
     parameters: {
       type: 'object',
       properties: {
@@ -140,8 +152,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ToolSearch',
-    description:
-      'Load extras by name or query.',
+    readOnlyHint: true,
+    description: 'Load deferred tools.',
     parameters: {
       type: 'object',
       properties: {
@@ -153,6 +165,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ManagePlan',
+    readOnlyHint: false,
     description:
       'Manage first-class Plan Mode (enter read-only exploration, update plan text, submit for review, approve, reject, exit, or inspect status). ONLY use when the user explicitly asks to plan first or for complex multi-file architectural changes. NEVER use for casual chat, simple questions, or quick single-turn edits.',
     parameters: {
@@ -168,6 +181,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ManageGoal',
+    readOnlyHint: false,
     description:
       'Manage a durable long-horizon completion goal for this conversation (supports same-session autonomous rounds or Ralph fresh-worker iteration with CAS versioning and circuit breakers). ONLY use for long-running/overnight tasks or when the user explicitly requests autonomous goal tracking. NEVER use for casual chat, simple questions, or quick single-turn edits.',
     parameters: {
@@ -187,6 +201,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'RunRalphLoop',
+    readOnlyHint: false,
     description:
       'Run a foreground sequence of fresh-context worker rounds toward one immutable objective, passing only the previous handoff and structured workspace state. ONLY use for complex multi-round engineering/research objectives when explicitly requested. NEVER use for casual chat or simple single-turn tasks.',
     parameters: {
@@ -202,12 +217,14 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ListBackgroundJobs',
+    readOnlyHint: true,
     description: 'List managed background shell jobs started in this conversation.',
     parameters: { type: 'object', properties: {} },
   },
   {
     name: 'ReadBackgroundJob',
-    description: 'Read job status and buffered output.',
+    readOnlyHint: true,
+    description: 'Read job status/output.',
     parameters: {
       type: 'object',
       properties: {
@@ -222,7 +239,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'StopBackgroundJob',
-    description: 'Terminate a running managed background shell job.',
+    readOnlyHint: false,
+    description: 'Stop background shell job.',
     parameters: {
       type: 'object',
       properties: {
@@ -233,6 +251,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'RunWorkflow',
+    readOnlyHint: false,
     description:
       'Run a declarative multi-agent DAG workflow (subagent, parallel fan-out with {{item}}, reduce with {{steps.<id>}}). ONLY use for complex multi-step fan-out/reduce workflows when explicitly requested. NEVER use for casual chat or single-turn questions.',
     parameters: {
@@ -263,6 +282,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'McpListResources',
+    readOnlyHint: true,
     description: 'List MCP resources exposed by an enabled connector.',
     parameters: {
       type: 'object',
@@ -274,6 +294,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'McpReadResource',
+    readOnlyHint: true,
     description: 'Read a specific MCP resource URI from an enabled connector.',
     parameters: {
       type: 'object',
@@ -286,6 +307,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'McpListPrompts',
+    readOnlyHint: true,
     description: 'List reusable MCP prompt templates exposed by an enabled connector.',
     parameters: {
       type: 'object',
@@ -297,6 +319,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'wake_parent',
+    readOnlyHint: false,
     description: 'Deliver a completion summary or blocker update back to a parent conversation.',
     parameters: {
       type: 'object',
@@ -309,6 +332,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'group_broadcast_note',
+    readOnlyHint: false,
     description: 'Append a coordination note to group workspace memory or trigger follow-up group context.',
     parameters: {
       type: 'object',
@@ -318,6 +342,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'proactive_schedule_hint',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Routines',
     description: 'Update proactive outreach promptHint or schedule note for this bot.',
     parameters: {
       type: 'object',
@@ -330,6 +356,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'await_shell',
+    readOnlyHint: false,
     description: 'Execute or wait for completion of a shell command with extended polling budget.',
     parameters: {
       type: 'object',
@@ -343,6 +370,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'await_subagent',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Workers',
     description: 'Await a subagent result.',
     parameters: {
       type: 'object',
@@ -355,6 +384,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'steer_subagent',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Workers',
     description: 'Queue a steering instruction to be delivered to a running background subagent on its next step.',
     parameters: {
       type: 'object',
@@ -367,6 +398,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'stop_subagent',
+    readOnlyHint: false,
     description: 'Abort a running background subagent.',
     parameters: {
       type: 'object',
@@ -379,6 +411,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'list_subagents',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Workers',
     description: 'List active and recent subagents spawned by this bot.',
     parameters: {
       type: 'object',
@@ -387,8 +421,9 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'DispatchWorkerTask',
+    readOnlyHint: false,
     description:
-      'Delegate in parallel. Background by default (required on Frontdesk, reply briefly then stop). Completion wakes you. Fork shares context. Worktree isolates files. Approvals bubble by default.',
+      'Offload genuinely heavy/long/parallel work (broad refactors, full builds/tests, long shell, deep research, browser/GUI) to bg branch; handle quick focused edits/searches directly. Default: background=true, fork=true (shared cache); reply briefly, stop. Wakes on done.',
     parameters: {
       type: 'object',
       properties: {
@@ -397,7 +432,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         fork: { type: 'boolean' },
         worktree: { type: 'boolean' },
         background: { type: 'boolean' },
-        reuseSticky: { type: 'boolean', description: 'Resume recent worker.' },
+        reuseSticky: { type: 'boolean' },
         maxSteps: { type: 'number' },
         bubbleApprovals: { type: 'boolean' },
       },
@@ -406,36 +441,35 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'CheckWorkerStatus',
-    description: 'Check live status, active activity, elapsed time, and recent steps of running or recent worker tasks.',
+    readOnlyHint: true,
+    description: 'Check worker status and recent steps.',
     parameters: {
       type: 'object',
       properties: {
-        subagentId: { type: 'string', description: 'Optional specific worker/subagent ID.' },
+        subagentId: { type: 'string' },
       },
     },
   },
   {
     name: 'MessageWorker',
-    description:
-      'Steer a running worker or resume the latest sticky worker with NEW instructions. Never use this to wait or say "继续". Completion wakes the parent automatically.',
+    readOnlyHint: false,
+    description: 'Steer running or resume sticky worker with new instructions (never to wait). Wakes on done.',
     parameters: {
       type: 'object',
       properties: {
-        subagentId: { type: 'string', description: 'Optional worker ID; defaults to the latest sticky worker.' },
-        message: { type: 'string', description: 'Follow-up instruction for the worker.' },
-        awaitResult: { type: 'boolean', description: 'Ignored in Dual-Brain Frontdesk mode (always asynchronous).' },
+        subagentId: { type: 'string' },
+        message: { type: 'string' },
+        awaitResult: { type: 'boolean' },
         timeoutMs: { type: 'number' },
-        bubbleApprovals: {
-          type: 'boolean',
-          description: 'When true, interactive approval requests raise a card in the conversation instead of failing the tool.',
-        },
+        bubbleApprovals: { type: 'boolean' },
       },
       required: ['message'],
     },
   },
   {
     name: 'CancelWorker',
-    description: 'Cancel a running worker (or the active worker for this conversation when subagentId is omitted).',
+    readOnlyHint: false,
+    description: 'Cancel running worker (active if omitted).',
     parameters: {
       type: 'object',
       properties: {
@@ -447,7 +481,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Bot team management tools (local-state-tools.mjs parity)
   {
     name: 'ListAgents',
-    description: 'List accessible bots and groups with IDs.',
+    readOnlyHint: true,
+    description: 'List bots/groups and IDs.',
     parameters: {
       type: 'object',
       properties: {},
@@ -455,6 +490,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'CreateAgent',
+    readOnlyHint: false,
     description:
       'Create a new teammate bot in RokBot for the user. Use this directly whenever the user asks to create a new bot/assistant in their workspace.',
     parameters: {
@@ -478,6 +514,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'UpdateAgent',
+    readOnlyHint: false,
     description: 'Update another accessible bot profile (name, title, description, instructions, avatar shape/color/style, voice).',
     parameters: {
       type: 'object',
@@ -503,6 +540,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'DeleteAgent',
+    readOnlyHint: false,
     description: 'Delete a non-primary bot owned by the current user. Refuses deleting the primary "main" bot.',
     parameters: {
       type: 'object',
@@ -515,6 +553,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Bot self-management tools
   {
     name: 'UpdateProfile',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Self',
     description: 'Update this bot own profile (name, title, description, instructions, avatar shape/color/style, voice, notification/sidebar settings).',
     parameters: {
       type: 'object',
@@ -536,6 +576,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'UpdateAvatar',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Self',
     description: 'Set this bot avatar image from a PNG, JPEG, or WebP file on the box (/workspace or /home/box) or agent attachment storage.',
     parameters: {
       type: 'object',
@@ -547,6 +589,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'UpdateSkill',
+    readOnlyHint: false,
     description: 'Create or update a reusable skill saved directly on this bot.',
     parameters: {
       type: 'object',
@@ -562,6 +605,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'DeleteSkill',
+    readOnlyHint: false,
     description: 'Delete a skill belonging to this bot by its ID.',
     parameters: {
       type: 'object',
@@ -574,7 +618,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Group chat orchestration tools (local-group-tools.mjs parity)
   {
     name: 'CreateGroupChat',
-    description: 'Group 1-6 accessible non-group bots from ListAgents.',
+    readOnlyHint: false,
+    description: 'Group 1-6 bots from ListAgents.',
     parameters: {
       type: 'object',
       properties: {
@@ -590,7 +635,9 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ListGroupBots',
-    description: 'List accessible groups and members.',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Teams',
+    description: 'List groups/members.',
     parameters: {
       type: 'object',
       properties: {},
@@ -598,7 +645,9 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ReadGroupChat',
-    description: 'Recent group messages (20, max 50).',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Teams',
+    description: 'Group history (20, max 50).',
     parameters: {
       type: 'object',
       properties: {
@@ -610,21 +659,25 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'PostToGroupChat',
-    description: 'Post as this bot. replyTo quotes an entry ID.',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Teams',
+    description: 'Post to group; replyTo quotes ID.',
     parameters: {
       type: 'object',
       properties: {
         groupId: { type: 'string' },
         message: { type: 'string' },
         replyTo: { type: 'string' },
-        triggerReplies: { type: 'boolean', description: 'Wake group members.' },
+        triggerReplies: { type: 'boolean' },
       },
       required: ['groupId', 'message'],
     },
   },
   {
     name: 'ManageGroupMembers',
-    description: 'Change group membership (1-6 non-group bots).',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Teams',
+    description: 'Edit group members (1-6 bots).',
     parameters: {
       type: 'object',
       properties: {
@@ -638,6 +691,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Notes, routines & host system tools (local-notes/routine/system-tools.mjs parity)
   {
     name: 'ListNotes',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Notes',
     description: 'List conversation note previews.',
     parameters: {
       type: 'object',
@@ -646,6 +701,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ReadNote',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Notes',
     description: 'Read a note by ID or title.',
     parameters: {
       type: 'object',
@@ -657,7 +714,9 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'WriteNote',
-    description: 'Save or update a conversation note.',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Notes',
+    description: 'Save/update note.',
     parameters: {
       type: 'object',
       properties: {
@@ -671,6 +730,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'SearchNotes',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Notes',
     description: 'Search note titles and content.',
     parameters: {
       type: 'object',
@@ -683,7 +744,9 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'DeleteNote',
-    description: 'Delete a conversation note.',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Notes',
+    description: 'Delete note.',
     parameters: {
       type: 'object',
       properties: {
@@ -694,6 +757,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'DeleteRoutine',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Routines',
     description: 'Delete a scheduled routine/automation on this bot by ID.',
     parameters: {
       type: 'object',
@@ -705,6 +770,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'SetRoutineEnabled',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Routines',
     description: 'Pause or resume a scheduled routine/automation on this bot.',
     parameters: {
       type: 'object',
@@ -717,6 +784,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'InspectRoutineSchedule',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Routines',
     description: 'Inspect schedule, enabled state, next run time, and last run status for routines on this bot.',
     parameters: {
       type: 'object',
@@ -727,6 +796,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'HostSystemInfo',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Diagnostics',
     description: 'Return read-only, non-secret runtime metadata about this RokBot Host (platform, arch, uptime, box mode, timezone, active model).',
     parameters: {
       type: 'object',
@@ -736,8 +807,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Precision code/file tools on the cloud computer (box)
   {
     name: 'box_edit_file',
-    description:
-      'Exact UTF-8 edit. Unique unless replaceAll. Optional SHA covers whole file.',
+    readOnlyHint: false,
+    description: 'Exact UTF-8 edit (unique unless replaceAll). Optional SHA.',
     parameters: {
       type: 'object',
       properties: {
@@ -746,13 +817,14 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         newString: { type: 'string' },
         replaceAll: { type: 'boolean' },
         expectedSha256: { type: 'string' },
-        force: { type: 'boolean', description: 'Bypass stale/read-first guard.' },
+        force: { type: 'boolean' },
       },
       required: ['path', 'oldString', 'newString'],
     },
   },
   {
     name: 'box_apply_patch',
+    readOnlyHint: false,
     description:
       'Ordered exact edits or creates. Optional SHA of original file. Roll back on failure.',
     parameters: {
@@ -780,6 +852,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ListTurnFileChanges',
+    readOnlyHint: true,
     description: 'List file snapshots recorded for recent mutating turns in this conversation.',
     parameters: {
       type: 'object',
@@ -790,6 +863,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'RollbackTurnFiles',
+    readOnlyHint: false,
     description: 'Rollback file changes recorded for specific turn requestId(s) using saved pre-write snapshots.',
     parameters: {
       type: 'object',
@@ -801,7 +875,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_glob',
-    description: 'Glob under path. Defaults to /workspace, 100 results (max 500).',
+    readOnlyHint: true,
+    description: 'Glob path (def /workspace, 100, max 500).',
     parameters: {
       type: 'object',
       properties: {
@@ -814,7 +889,8 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_grep',
-    description: 'Extended regex over file/dir. Defaults to /workspace, 100 lines (max 300).',
+    readOnlyHint: true,
+    description: 'Regex search (def /workspace, 100, max 300).',
     parameters: {
       type: 'object',
       properties: {
@@ -823,6 +899,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         glob: { type: 'string' },
         caseInsensitive: { type: 'boolean' },
         contextLines: { type: 'number' },
+        filesOnly: { type: 'boolean' },
         maxResults: { type: 'number' },
       },
       required: ['pattern'],
@@ -830,6 +907,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_browser_navigate',
+    readOnlyHint: false,
     description:
       'Open a URL (http/https/about:blank) or navigate history in the cloud computer Chromium browser via CDP and return title, URL, and text preview.',
     parameters: {
@@ -843,6 +921,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_browser_snapshot',
+    readOnlyHint: true,
     description:
       'Capture the current cloud computer browser DOM text and numbered interactive element refs (`e1`, `e2`, ...) for reliable clicking and typing.',
     parameters: {
@@ -855,6 +934,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_browser_act',
+    readOnlyHint: false,
     description:
       'Interact with the cloud computer browser page: click, type, press a key, select an option, scroll, wait, upload files, or capture a full/element PNG screenshot. Prefer `ref` from `box_browser_snapshot`.',
     parameters: {
@@ -877,6 +957,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_browser_eval',
+    readOnlyHint: false,
     description:
       'Evaluate a JavaScript expression inside the active cloud computer browser page and return its JSON value (capped at 16 KB).',
     parameters: {
@@ -889,6 +970,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_browser_tabs',
+    readOnlyHint: false,
     description:
       'Manage multiple browser tabs in the cloud computer Chromium instance: list, open a new tab, switch active tab, or close a tab.',
     parameters: {
@@ -903,6 +985,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_browser_console',
+    readOnlyHint: false,
     description:
       'Capture browser console logs/warnings, uncaught JS exceptions, failed network requests, and HTTP >= 400 responses from the active tab.',
     parameters: {
@@ -915,6 +998,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'render_pdf',
+    readOnlyHint: false,
     description:
       'Create a vector PDF from Markdown, Canvas or VMPrint JSON. Supports CJK without Box. Sends to chat by default.',
     parameters: {
@@ -935,6 +1019,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'oasis_browse',
+    readOnlyHint: true,
     description:
       'L1 zero-screenshot browser: open a URL, raw HTML, or Canvas in Oasis and return a compact spatial SDL sketch with revision-locked `@eN` handles (0 vision tokens).',
     parameters: {
@@ -950,6 +1035,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'oasis_act',
+    readOnlyHint: false,
     description:
       'L1 zero-screenshot Oasis action: fail-closed revision-locked click, type, fillForm, press, scroll, find, diff, back, forward, reload, eval, or close.',
     parameters: {
@@ -974,6 +1060,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'oasis_print_pdf',
+    readOnlyHint: false,
     description:
       'Render a live web page, raw HTML, or Canvas into a crisp vector PDF using Oasis’s built-in VMPrint typesetter and send it directly to chat.',
     parameters: {
@@ -993,6 +1080,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'oasis_render_png',
+    readOnlyHint: false,
     description:
       'Render a web page, HTML snippet, Canvas, or a single `@eN` element crop to a crisp PNG via Oasis and send it directly to chat.',
     parameters: {
@@ -1008,6 +1096,104 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         sendToChat: { type: 'boolean' },
         caption: { type: 'string' },
       },
+    },
+  },
+  // First-class Kernel ACP tools (Issue #634 Phase 1)
+  {
+    name: 'acp_list_agents',
+    readOnlyHint: true,
+    description: 'List enabled external ACP (Agent Client Protocol) agent profiles configured on this Host and built-in presets.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'acp_run',
+    readOnlyHint: false,
+    description: 'Run a prompt on an external ACP coding agent (e.g. Claude Code, Codex, Gemini CLI, OpenCode, Antigravity) inside a scoped workspace.',
+    parameters: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Enabled ACP agent profile ID from acp_list_agents.' },
+        prompt: { type: 'string', description: 'Task prompt to send to the ACP agent.' },
+        cwd: { type: 'string', description: 'Optional working directory (must satisfy profile allowedCwds).' },
+        mode: { type: 'string', description: 'Optional ACP session mode ID override.' },
+        model: { type: 'string', description: 'Optional ACP model ID override.' },
+        timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds (default 600000).' },
+        background: { type: 'boolean', description: 'When true, return immediately while the ACP run executes in background.' },
+        sessionId: { type: 'string', description: 'Optional existing ACP sessionId to resume via session/load.' },
+        images: { type: 'array', items: { type: 'string' }, description: 'Optional image file paths (inside workspace or attachments) to send as ACP image blocks.' },
+        resourceLinks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['uri'],
+            properties: {
+              uri: { type: 'string' },
+              name: { type: 'string' },
+              mimeType: { type: 'string' },
+            },
+          },
+          description: 'Optional resource_link blocks forwarded to the ACP agent.',
+        },
+      },
+      required: ['profileId', 'prompt'],
+    },
+  },
+  {
+    name: 'acp_send',
+    readOnlyHint: false,
+    description: 'Send a follow-up prompt to an existing ACP run/session owned by this Bot.',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'Existing ACP run ID from acp_run.' },
+        prompt: { type: 'string', description: 'Follow-up prompt to send.' },
+        mode: { type: 'string', description: 'Optional ACP session mode ID override.' },
+        model: { type: 'string', description: 'Optional ACP model ID override.' },
+        timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds (default 600000).' },
+        images: { type: 'array', items: { type: 'string' }, description: 'Optional image file paths (inside workspace or attachments) to send as ACP image blocks.' },
+        resourceLinks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['uri'],
+            properties: {
+              uri: { type: 'string' },
+              name: { type: 'string' },
+              mimeType: { type: 'string' },
+            },
+          },
+          description: 'Optional resource_link blocks forwarded to the ACP agent.',
+        },
+      },
+      required: ['runId', 'prompt'],
+    },
+  },
+  {
+    name: 'acp_status',
+    readOnlyHint: true,
+    description: 'Inspect status, streamed result, plan, tool calls, and token usage for one or recent ACP runs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'Optional single ACP run ID.' },
+        limit: { type: 'number', description: 'Optional max recent runs to return (default 15, max 50).' },
+      },
+    },
+  },
+  {
+    name: 'acp_cancel',
+    readOnlyHint: false,
+    description: 'Cancel a running external ACP agent run.',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'ACP run ID to cancel.' },
+        reason: { type: 'string', description: 'Optional cancellation reason.' },
+      },
+      required: ['runId'],
     },
   },
 ];

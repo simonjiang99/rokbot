@@ -1,4 +1,4 @@
-import type { ExecutionMode, TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
@@ -33,6 +33,7 @@ import type {
 import type { WorkerActivity } from './worker-activity.js';
 import { computeActiveTranscriptWindow, type ChatHistory, type ResolvePromptBoxEnv } from './chat-history.js';
 import type { SummaryStreams } from './summary-streams.js';
+import { loadModelVisibleActiveTranscript } from './transcript-filter.js';
 import type { WorkerDelegation } from './worker-delegation.js';
 
 interface ContextMaintenanceDeps {
@@ -52,7 +53,6 @@ interface ContextMaintenanceDeps {
   resolvePromptBoxEnv: ResolvePromptBoxEnv;
   invalidateSentPrefixState: (agentId: string) => void;
   interruptAgentRun: (agentId: string) => void;
-  resolveAgentExecutionMode: (userId: string, agentId?: string) => ExecutionMode;
   history: ChatHistory;
   summaries: SummaryStreams;
   delegation: WorkerDelegation;
@@ -107,7 +107,8 @@ export class ContextMaintenance {
 
     const latestCmp = this.deps.db.getLatestActiveCompaction(agentId);
     const lastCompactionAtMs = latestCmp?.timestampMs ?? null;
-    const activeEntries = this.deps.db.getActiveTranscriptAfterSeq(
+    const activeEntries = loadModelVisibleActiveTranscript(
+      this.deps.db,
       agentId,
       latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0,
       Math.max(500, computeActiveTranscriptWindow(contextWindowTokens).limit),
@@ -581,7 +582,6 @@ export class ContextMaintenance {
       legacyToolBloat,
       stickyWorkerId,
       workers,
-      executionMode: agent ? this.deps.resolveAgentExecutionMode(agent.ownerUserId, agentId) : 'adaptive',
       lastForkParity: this.deps.observations.lastForkParityByAgent.get(agentId) ?? null,
       microCompaction: this.deps.observations.lastMicroCompactionByAgent.get(agentId) ?? null,
       ...(opts?.workerId ? { selectedWorkerId: opts.workerId } : {}),
@@ -605,7 +605,7 @@ export class ContextMaintenance {
       const before = this.inspectContext(agentId, false);
       const latestCmp = this.deps.db.getLatestActiveCompaction(agentId);
       const boundary = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
-      const activeEntries = this.deps.db.getActiveTranscriptAfterSeq(agentId, boundary, 2000);
+      const activeEntries = loadModelVisibleActiveTranscript(this.deps.db, agentId, boundary, 2000);
       const keepRecentMessages = opts?.keepRecentMessages ?? 12;
       const splitSeq = findSafeSlimSplitSeq(activeEntries, keepRecentMessages);
 
@@ -957,15 +957,45 @@ export class ContextMaintenance {
 
       const before = this.inspectContext(agentId, false);
       await this.deps.memoryExtractor.flushBeforeCompaction(agentId);
-      const entries = this.deps.db.getTranscriptTail(agentId, undefined, 500).entries;
+      const latestCmp = this.deps.db.getLatestActiveCompaction(agentId);
+      const boundary = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
+      const entries = loadModelVisibleActiveTranscript(this.deps.db, agentId, boundary, 500, {
+        excludeTurnMarkers: true,
+      });
+      if (entries.length === 0) {
+        return {
+          ok: true,
+          compacted: false,
+          interruptedActiveRun,
+          snapshot: before,
+          message: latestCmp?.summary ?? '',
+        };
+      }
+      const compactedThroughSeq = entries.reduce(
+        (maxSeq, item) => (typeof item.seq === 'number' && item.seq > maxSeq ? item.seq : maxSeq),
+        boundary,
+      );
+      const priorSummary = latestCmp?.summary?.trim();
+      const entriesToSummarize: SummarizableEntry[] = priorSummary
+        ? [
+            {
+              kind: 'message',
+              role: 'assistant',
+              content: `[Previous compacted context summary]\n${priorSummary}`,
+            },
+            ...(entries as unknown as SummarizableEntry[]),
+          ]
+        : (entries as unknown as SummarizableEntry[]);
       const { summary } = await this.deps.summarizer.summarizeNow({
         agentId,
-        entries: entries as unknown as SummarizableEntry[],
+        entries: entriesToSummarize,
         tokensBefore: before.usedTokens,
         useLlm: !this.deps.isDemoLlmMode(),
         warmPrefix: this.deps.isDemoLlmMode() ? undefined : this.deps.history.buildWarmCompactionPrefix(agentId),
         streamSummaryFn: (p) => this.deps.summaries.streamSummaryText(p),
-        fallbackSummary: `Compacted ${entries.length} entries (${before.usedTokens} tokens).`,
+        fallbackSummary: priorSummary
+          ? `${priorSummary}\n\nCompacted ${entries.length} additional entries (${before.usedTokens} tokens).`
+          : `Compacted ${entries.length} entries (${before.usedTokens} tokens).`,
       });
 
       const tokensAfter = Math.max(200, Math.ceil(summary.length / 4) + 180);
@@ -976,6 +1006,7 @@ export class ContextMaintenance {
         summary,
         isSummary: true,
         compactedEntriesCount: entries.length,
+        ...(compactedThroughSeq > 0 ? { compactedThroughSeq } : {}),
         tokensBefore: before.usedTokens,
         tokensAfter,
         forced: force,

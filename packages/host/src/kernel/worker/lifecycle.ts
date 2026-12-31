@@ -76,6 +76,8 @@ export class WorkerSession {
   tokensUsed = 0;
   stepsCompleted = 0;
   toolCallCount = 0;
+  deliveredToUser = false;
+  endAfterSendToUser = false;
 
   constructor(
     readonly deps: WorkerLoopDeps,
@@ -102,6 +104,10 @@ export class WorkerSession {
         ...(params.origin ? { origin: params.origin } : {}),
         ...(params.voiceCallId ? { voiceCallId: params.voiceCallId } : {}),
         ...(params.peerDelegation ? { peerDelegation: params.peerDelegation } : {}),
+        ...(params.requireParentReport ? { requireParentReport: true } : {}),
+        ...(params.targetUserEntryId ? { targetUserEntryId: params.targetUserEntryId } : {}),
+        ...(params.targetUserSeq ? { targetUserSeq: params.targetUserSeq } : {}),
+        ...(params.targetUserPrompt ? { targetUserPrompt: params.targetUserPrompt } : {}),
       },
       execute,
     );
@@ -232,6 +238,9 @@ export class WorkerSession {
       }
     }
     const result = finalText || 'Subagent task completed.';
+    if (this.deliveredToUser && this.params.background) {
+      this.deps.workerActivity.backgroundWakeSkip.add(ctx.subagentId);
+    }
     this.persist(ctx, 'done', messages, { result });
     return { ok: true, result };
   }

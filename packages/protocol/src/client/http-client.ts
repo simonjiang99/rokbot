@@ -1086,6 +1086,16 @@ export class HostHttpClient {
     });
   }
 
+  prefetchSuggestions(
+    body: Omit<SuggestionsRequest, 'prefetch'>,
+    options?: RequestOptions,
+  ): Promise<{ accepted: boolean; cached?: boolean; agentId?: string; requestId?: string }> {
+    return this.request('POST', '/local/suggestions', {
+      ...options,
+      body: { ...body, prefetch: true },
+    });
+  }
+
   getInlineCompletion(
     body: { agentId: string; text: string; locale?: string },
     options?: RequestOptions,
@@ -1632,6 +1642,20 @@ export class HostHttpClient {
 
   rejectSkillReview(reviewId: string, options?: RequestOptions): Promise<unknown> {
     return this.request('POST', `/local/skills/reviews/${encodeURIComponent(reviewId)}/reject`, {
+      ...options,
+      body: {},
+    });
+  }
+
+  publishSkill(skillId: string, options?: RequestOptions): Promise<unknown> {
+    return this.request('POST', `/local/skills/${encodeURIComponent(skillId)}/publish`, {
+      ...options,
+      body: {},
+    });
+  }
+
+  runSkillEval(skillId: string, options?: RequestOptions): Promise<unknown> {
+    return this.request('POST', `/local/skills/${encodeURIComponent(skillId)}/eval`, {
       ...options,
       body: {},
     });

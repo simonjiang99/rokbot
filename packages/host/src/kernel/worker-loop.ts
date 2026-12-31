@@ -47,19 +47,25 @@ export class WorkerLoop {
     if ('record' in admission) return admission;
     const { speaker, conv } = admission;
     const isFork = params.fork === true;
+    const isHandoff = Boolean(params.handoff);
+    const inheritParentRoute = isFork || isHandoff;
     const configuredCuaRoute = this.deps.db.getModelConfigRow().config.scenarioRoutes?.computerUse;
-    const subScenario: ScenarioKey | undefined = isFork
+    const subScenario: ScenarioKey | undefined = inheritParentRoute
       ? undefined
-      : params.subagentType === 'computerUse' && configuredCuaRoute?.profileId
-        ? 'computerUse'
-        : 'subagent';
-    let routeSnapshot = this.deps.router.snapshotRoute(speaker.id, subScenario);
+      : params.scenario
+        ? params.scenario
+        : params.subagentType === 'computerUse' && configuredCuaRoute?.profileId
+          ? 'computerUse'
+          : 'subagent';
+    let routeSnapshot = params.handoff?.routeSnapshot ?? this.deps.router.snapshotRoute(speaker.id, subScenario);
     let subCandidate = this.deps.router.resolveCandidates(speaker.id, subScenario, routeSnapshot)[0];
     const cachedForkParent = isFork ? this.deps.getSentPrefixState(`${conv.id}:${speaker.id}:chat`) : null;
     let pinnedModel =
-      params.pinnedModelOverride ?? (isFork && cachedForkParent?.model ? cachedForkParent.model : subCandidate?.model);
+      params.pinnedModelOverride ??
+      params.handoff?.model ??
+      (isFork && cachedForkParent?.model ? cachedForkParent.model : subCandidate?.model);
     const computeSubFastEffortOverride = (cand: typeof subCandidate): string | undefined => {
-      if (isFork) return undefined;
+      if (inheritParentRoute) return undefined;
       if (params.subagentType !== 'computerUse' || process.env.ROKBOT_CUA_FAST_EFFORT === '0') return undefined;
       if (subScenario === 'computerUse' && configuredCuaRoute?.effort && configuredCuaRoute.effort !== 'default') {
         return undefined;
@@ -83,9 +89,8 @@ export class WorkerLoop {
 
     return session.run(async (ctx) => {
       const shouldAdaptRoute =
-        !isFork && !params.resumeSessionId && !params.pinnedModelOverride && subScenario !== 'computerUse';
-      const shouldPreclassifyDomain =
-        !isFork || (this.deps.isDualBrainFrontdeskEnabled(params.userId, conv.id) && !conv.isGroup);
+        !inheritParentRoute && !params.resumeSessionId && !params.pinnedModelOverride && subScenario !== 'computerUse';
+      const shouldPreclassifyDomain = !inheritParentRoute;
       const [adaptedSnapshotRes, preclassifiedDomain] = await Promise.all([
         shouldAdaptRoute
           ? this.deps.router
@@ -98,18 +103,18 @@ export class WorkerLoop {
           : Promise.resolve(null),
         shouldPreclassifyDomain
           ? (async () => {
-              const domainGate =
+              const hasDomainGate =
                 !params.resumeSessionId &&
                 !this.deps.isDemoLlmMode() &&
-                this.deps.db.getModelConfigRow().config.scenarioRoutes?.decisionGate?.profileId
-                  ? await this.deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null)
-                  : null;
+                Boolean(this.deps.db.getModelConfigRow().config.scenarioRoutes?.decisionGate?.profileId);
               return await classifyWorkerToolDomain({
                 // "Continue" should keep the original worker domain, without
                 // another decision-provider request on a sticky resume.
                 promptText: params.resumeOriginalPrompt ?? params.prompt,
                 subagentType: params.subagentType,
-                decisionProvider: domainGate?.provider ?? null,
+                resolveDecisionProvider: hasDomainGate
+                  ? async () => (await this.deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null))?.provider ?? null
+                  : undefined,
                 timeoutMs: 450,
                 signal: ctx.signal,
               });
@@ -128,7 +133,7 @@ export class WorkerLoop {
       );
       const { messages, initialForkSentState } = context;
 
-      const maxSteps = Math.max(1, Math.min(64, params.maxSteps ?? 24));
+      const maxSteps = Math.max(1, Math.min(64, params.handoff?.maxRemainingSteps ?? params.maxSteps ?? 24));
       const subWindowLimit = subCandidate?.contextWindowTokens ?? 128_000;
       const autoCompactWorker = autoCompactionThreshold(subCandidate) > 0;
       const turnState = new TurnStateHandle({ maxSteps });
@@ -136,8 +141,8 @@ export class WorkerLoop {
       let loopBrokeEarly = false;
       let lastStepExecutedToolCalls = false;
       let lastCandidateInfo = {
-        providerId: subCandidate?.providerId ?? 'prov-default',
-        profileId: subCandidate?.profileId ?? 'prof-default',
+        providerId: params.handoff?.providerId ?? subCandidate?.providerId ?? 'prov-default',
+        profileId: params.handoff?.profileId ?? subCandidate?.profileId ?? 'prof-default',
         model: pinnedModel ?? 'unknown',
       };
       session.persist(ctx, 'running', messages);
@@ -434,7 +439,13 @@ export class WorkerLoop {
         );
         ctx.recordStep();
         session.stepsCompleted += 1;
-        if (textAccum.trim()) finalText = textAccum.trim();
+        if (textAccum.trim()) {
+          finalText = textAccum.trim();
+          // New text after an earlier non-terminal SendToUser means the parent still owes a final report.
+          if (session.deliveredToUser && !session.endAfterSendToUser) {
+            session.deliveredToUser = false;
+          }
+        }
         if (toolCalls.length === 0 || ctx.signal.aborted) {
           stepTools.discardAll();
           loopBrokeEarly = true;
@@ -453,6 +464,10 @@ export class WorkerLoop {
 
         session.persist(ctx, 'running', messages);
         lastStepExecutedToolCalls = toolCalls.length > 0;
+        if (session.endAfterSendToUser) {
+          loopBrokeEarly = true;
+          break;
+        }
         const loopCheck = checkForAgentMessageLooping({
           currentMessages: messages,
           isToolCall: true,
@@ -501,7 +516,7 @@ export class WorkerLoop {
                 ...(context.shareParentCacheKey ? { forkShareParentCache: true } : {}),
               },
             },
-            'subagent',
+            subScenario,
             routeSnapshot,
             wrapPlan.selectMessagesForProvider,
           )) {

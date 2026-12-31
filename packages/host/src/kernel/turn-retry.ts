@@ -4,19 +4,20 @@ import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
 import { hasVisibleText, isExplicitSilentReply, isSilentSentinelText } from '../util/silent-reply.js';
 import { isSyntheticTimeAnchorMessage, type ChatHistory } from './chat-history.js';
+import { isContextReminder } from './context-planner.js';
 import { autoCompactionThreshold, compactMessagesInPlaceForOverflow } from './compaction.js';
 import {
-  createFrontdeskEmptyResponseNudgePrompt, createLoopReminderMessage, createUnbackedPromiseNudgePrompt,
-  DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT,
+  createLoopReminderMessage, DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT,
   detectPhantomDispatchText, EMPTY_RESPONSE_NUDGE_PROMPT, LENGTH_CONTINUATION_PROMPT,
   LENGTH_REASONING_TRUNCATION_PROMPT, promisesLaterReport, schedulesFutureWork,
-  STREAM_INTERRUPTION_CONTINUATION_PROMPT,
+  STREAM_INTERRUPTION_CONTINUATION_PROMPT, UNBACKED_PROMISE_NUDGE_PROMPT,
   type BackgroundJobManager, type SubagentRecord, type SummarizationOrchestrator,
   type TurnStateHandle, type TurnSteerController, type TurnSteerHandle, type TurnVerificationTracker,
 } from './engine/index.js';
 import { isInputTokenLimitError, ProviderError } from './providers/index.js';
 import type { ChatMessage } from './providers/types.js';
 import type { SummaryStreams } from './summary-streams.js';
+import { loadModelVisibleActiveTranscript } from './transcript-filter.js';
 import type { TurnDelivery } from './turn-delivery.js';
 import type { TurnOptions } from './turn-options.js';
 import type { ReplyDraft } from './turn-reply-buffer.js';
@@ -58,19 +59,27 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
   turnState: TurnStateHandle;
   delivery: TurnDelivery;
   verificationTracker: TurnVerificationTracker;
+  isHiddenTurn?: boolean;
   isSilenceAllowedTurn: boolean;
-  dualBrainEnabled: boolean;
+  isDuplicateHiddenReply?: (text: string) => boolean;
 }) {
   const {
     conversation, speaker, turnOpts, signal, messages, turnToolNamesUsed, addReminder, steerHandle,
-    turnState, delivery, verificationTracker, isSilenceAllowedTurn, dualBrainEnabled,
+    turnState, delivery, verificationTracker, isHiddenTurn, isSilenceAllowedTurn,
+    isDuplicateHiddenReply,
   } = params;
   const convId = conversation.id;
+  const isPotentiallyExcludableAutomation =
+    turnOpts?.role === 'automation' && Boolean(turnOpts?.hiddenPrompt) && !conversation.isGroup;
+  let turnLocalCompacted = false;
+  let hiddenTurn = Boolean(isHiddenTurn);
+  let silenceAllowed = isSilenceAllowedTurn;
   let verificationReply: string | undefined;
   let pendingDraft: ReplyDraft | undefined;
   let unbackedPromiseNudged = false;
   let phantomDispatchRetries = 0;
   let inlineCompactionRetries = 0;
+  let lastStopWasIntentionalSilence = false;
   let lastCompactionSnapshot: {
     previousBoundary: number;
     entries: TolerantTranscriptEntry[];
@@ -99,7 +108,8 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     // Reuse the retained transcript slice across repeated overflows in this turn so
     // prompts or attachments admitted during an earlier summary are never swept into
     // `compactedThroughSeq` when they were absent from `messages`.
-    const previousCmp = !conversation.isGroup && !lastCompactionSnapshot
+    const skipSharedPersistence = conversation.isGroup || isPotentiallyExcludableAutomation;
+    const previousCmp = !skipSharedPersistence && !lastCompactionSnapshot
       ? deps.db.getLatestActiveCompaction(convId)
       : null;
     const previousBoundary = lastCompactionSnapshot
@@ -107,8 +117,8 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       : (previousCmp?.compactedThroughSeq ?? previousCmp?.seq ?? 0);
     const activeBeforeCmp = lastCompactionSnapshot
       ? lastCompactionSnapshot.entries
-      : !conversation.isGroup
-        ? deps.db.getActiveTranscriptAfterSeq(convId, previousBoundary, 500, {
+      : !skipSharedPersistence
+        ? loadModelVisibleActiveTranscript(deps.db, convId, previousBoundary, 500, {
             excludeTurnMarkers: true,
           })
         : [];
@@ -128,7 +138,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     // The synthetic summary and Host nudges have no corresponding transcript rows.
     // One assistant message may cover a prose row plus multiple tool-call rows.
     const retainedCount = (compacted.retainedTail ?? []).reduce((count, m) => {
-      if (m.role === 'user' && (m.turnContinuation || isSyntheticTimeAnchorMessage(m))) return count;
+      if (m.role === 'user' && (m.turnContinuation || isSyntheticTimeAnchorMessage(m) || isContextReminder(m))) return count;
       if (m.role === 'assistant' && m.toolCalls?.length) {
         return count + m.toolCalls.length + (m.content.trim() ? 1 : 0);
       }
@@ -136,9 +146,14 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     }, 0);
     clearMidStreamContinuation();
     messages.splice(0, messages.length, ...compacted.messages);
-    // A member's in-flight context can contain private reminders and tool
-    // results. Only normal room compaction may advance the shared checkpoint.
+    // A member's or hidden automation's in-flight context can contain private reminders,
+    // hidden prompts, and tool results. Only normal interactive DM compaction may advance
+    // the shared checkpoint or invalidate parent prefix state.
     if (conversation.isGroup) return;
+    if (isPotentiallyExcludableAutomation) {
+      turnLocalCompacted = true;
+      return;
+    }
     deps.invalidateSentPrefixState(convId, 'overflow');
     // Map the retained message count back onto the transcript snapshot captured
     // before asynchronous summarization began, so any prompt or attachment
@@ -211,7 +226,8 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       verificationEcho ||
       postExplicitDeliveryWithoutNewWork ||
       delivery.alreadyDelivered(raw) ||
-      isSilentSentinelText(raw, { afterSend: delivery.toolDeliveries > 0, silenceAllowed: isSilenceAllowedTurn });
+      (hiddenTurn && Boolean(isDuplicateHiddenReply?.(raw))) ||
+      isSilentSentinelText(raw, { afterSend: delivery.toolDeliveries > 0, silenceAllowed });
     if (hasVisibleText(raw) && !suppressPartial) {
       // Keep already-generated partial text readable and ensure streaming=false is persisted.
       stream.reply.finalize();
@@ -233,11 +249,16 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
   function settle(
     stream: StepStream,
     offeredToolNames: ReadonlySet<string>,
-    opts?: { hasDeferredTools?: boolean },
+    opts?: { hasDeferredTools?: boolean; toolResults?: ReadonlyMap<string, Record<string, unknown>> },
   ): 'retry' | 'stop' | 'tools' {
+    lastStopWasIntentionalSilence = false;
     const { reply, toolCalls, loopDetected: stepLoopDetected, stopReason: stepStopReason } = stream;
     const raw = reply.draft.text;
-    const stepCallsSendToUser = toolCalls.some((tc) => tc.name === 'SendToUser');
+    const stepCallsNonSilentSendToUser = toolCalls.some((tc) => {
+      if (tc.name !== 'SendToUser') return false;
+      const body = String(tc.arguments?.content ?? tc.arguments?.message ?? '');
+      return hasVisibleText(body) && !isSilentSentinelText(body, { silenceAllowed });
+    });
     const postExplicitDeliveryWithoutNewWork =
       delivery.explicitDeliveries > 0 &&
       !delivery.workAfterDelivery &&
@@ -249,7 +270,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       toolCalls.length === 0 &&
       !signal.aborted &&
       !postExplicitDeliveryWithoutNewWork &&
-      !(isSilenceAllowedTurn && delivery.visible && !delivery.workAfterDelivery) &&
+      !(silenceAllowed && delivery.visible && !delivery.workAfterDelivery) &&
       turnState.canRetryLengthTruncation(stepStopReason, false);
 
     // Finalize open text entry (or hold truncated draft while retrying length continuation in the same turn)
@@ -257,22 +278,46 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     if (!willRetryLength) verificationReply = undefined;
     const silentSentinelOpts = {
       afterSend: delivery.toolDeliveries > 0,
-      silenceAllowed: isSilenceAllowedTurn,
+      silenceAllowed,
     };
+    const duplicateHiddenReply =
+      hiddenTurn &&
+      hasVisibleText(raw) &&
+      !stepCallsNonSilentSendToUser &&
+      Boolean(isDuplicateHiddenReply?.(raw));
     const suppressTrailingText =
       verificationEcho ||
       !hasVisibleText(raw) ||
-      stepCallsSendToUser ||
+      stepCallsNonSilentSendToUser ||
       postExplicitDeliveryWithoutNewWork ||
       alreadyDelivered ||
+      duplicateHiddenReply ||
       (Boolean(turnOpts?.isOnboarding) && delivery.toolDeliveries > 0) ||
       isSilentSentinelText(raw, silentSentinelOpts);
+    const willPhantomRemove =
+      !stepLoopDetected &&
+      !signal.aborted &&
+      toolCalls.length === 0 &&
+      !willRetryLength &&
+      !suppressTrailingText &&
+      !isSilenceAllowedTurn &&
+      !deps.isDemoLlmMode() &&
+      hasVisibleText(raw) &&
+      !deps.listSubagents(convId).some((s) => s.status === 'running') &&
+      !deps.backgroundJobs.listJobs(convId).some((j) => j.status === 'running') &&
+      ((phantomDispatchRetries === 0 &&
+        turnToolNamesUsed.length === 0 &&
+        delivery.explicitDeliveries === 0 &&
+        detectPhantomDispatchText(raw)) ||
+        (!unbackedPromiseNudged &&
+          promisesLaterReport(raw) &&
+          !schedulesFutureWork(turnToolNamesUsed)));
     if (willRetryLength) {
       if (!suppressTrailingText) pendingDraft = reply.draft;
       else if (reply.draft.entryId) reply.remove();
     } else if (suppressTrailingText) {
       reply.remove();
-    } else {
+    } else if (!willPhantomRemove) {
       reply.finalize();
     }
 
@@ -307,9 +352,10 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     const canRetryAfterEmpty =
       !delivery.visible ||
       (delivery.workAfterDelivery && !delivery.hasVoiceReply);
-    const intentionalSilentReply = isExplicitSilentReply(raw, silentSentinelOpts);
+    const intentionalSilentReply =
+      !turnOpts?.requireVisibleReply && isExplicitSilentReply(raw, silentSentinelOpts);
     if (
-      !isSilenceAllowedTurn &&
+      !silenceAllowed &&
       !verificationEcho &&
       !intentionalSilentReply &&
       canRetryAfterEmpty &&
@@ -319,18 +365,16 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     ) {
       addReminder({
         role: 'user',
-        content: dualBrainEnabled && offeredToolNames.has('DispatchWorkerTask')
-          ? createFrontdeskEmptyResponseNudgePrompt([...offeredToolNames])
-          : opts?.hasDeferredTools
-            ? DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT
-            : EMPTY_RESPONSE_NUDGE_PROMPT,
+        content: opts?.hasDeferredTools
+          ? DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT
+          : EMPTY_RESPONSE_NUDGE_PROMPT,
       });
       turnState.recordEmptyResponseRetry();
       return 'retry';
     }
     // No Phantom Dispatch guardrail: never let the model promise deferred work when zero tools/workers were started.
     if (
-      !isSilenceAllowedTurn &&
+      !silenceAllowed &&
       !deps.isDemoLlmMode() &&
       phantomDispatchRetries === 0 &&
       turnToolNamesUsed.length === 0 &&
@@ -355,7 +399,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     }
     // Catch unbacked "I'll get back to you / 稍后告诉你" promises when no background work is running.
     if (
-      !isSilenceAllowedTurn &&
+      !silenceAllowed &&
       !deps.isDemoLlmMode() &&
       !unbackedPromiseNudged &&
       hasVisibleText(textAccum) &&
@@ -365,18 +409,19 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       !deps.backgroundJobs.listJobs(convId).some((j) => j.status === 'running')
     ) {
       unbackedPromiseNudged = true;
+      if (textEntryId) {
+        reply.remove();
+        delivery.visible = false;
+      }
       messages.push({ role: 'assistant', content: textAccum });
       addReminder({
         role: 'user',
-        content: createUnbackedPromiseNudgePrompt({
-          dualBrainFrontdesk: dualBrainEnabled && offeredToolNames.has('DispatchWorkerTask'),
-          offeredToolNames: [...offeredToolNames],
-        }),
+        content: UNBACKED_PROMISE_NUDGE_PROMPT,
       });
       return 'retry';
     }
     // Before exiting cleanly, gently nudge verification if code/config edits were not verified.
-    if (!isSilenceAllowedTurn) {
+    if (!silenceAllowed) {
       const verifyNudge = verificationTracker.shouldNudgeVerification({
         offeredToolNames,
         remainingSteps: turnState.maxSteps - turnState.stepIndex - 1,
@@ -400,6 +445,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       return 'retry';
     }
     if (textEntryId && hasVisibleText(textAccum)) delivery.reportDelivered(turnState.stepIndex);
+    lastStopWasIntentionalSilence = !turnOpts?.requireVisibleReply && intentionalSilentReply;
     return 'stop';
   }
 
@@ -409,10 +455,20 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     beginStep() {
       if (!skipPerStepCounterReset) turnState.resetPerStepCounters();
       skipPerStepCounterReset = false;
+      lastStopWasIntentionalSilence = false;
     },
-    onSteer() {
+    onSteer(isGroupTurn = false) {
       verificationReply = undefined;
       unbackedPromiseNudged = false;
+      phantomDispatchRetries = 0;
+      turnState.emptyResponseRetries = 0;
+      turnState.loopNudgesInjected = 0;
+      turnState.unofferedToolRetriesThisTurn = 0;
+      hiddenTurn = false;
+      silenceAllowed = isGroupTurn;
+      lastStopWasIntentionalSilence = false;
+      clearMidStreamContinuation();
+      pendingDraft = undefined;
     },
     takeDraft() {
       const draft = pendingDraft;
@@ -420,5 +476,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       return draft;
     },
     get verifyingReply() { return verificationReply !== undefined; },
+    get turnLocalCompacted() { return turnLocalCompacted; },
+    get stoppedByIntentionalSilence() { return lastStopWasIntentionalSilence; },
   };
 }

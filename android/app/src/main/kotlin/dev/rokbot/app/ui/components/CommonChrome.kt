@@ -334,6 +334,10 @@ private val avatarDataUriByteCache = object : android.util.LruCache<String, Byte
     override fun sizeOf(key: String, value: ByteArray): Int = value.size
 }
 
+internal fun clearAvatarDataUriByteCache() {
+    synchronized(avatarDataUriByteCache) { avatarDataUriByteCache.evictAll() }
+}
+
 internal fun avatarDataMemKey(source: String): String {
     return "avatar_mem:${source.length}:${fastStringFingerprint(source)}"
 }
@@ -1359,10 +1363,14 @@ private class RokBotPressScaleNode(
     override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
         val placeable = measurable.measure(constraints)
         return layout(placeable.width, placeable.height) {
-            placeable.placeWithLayer(0, 0) {
-                val s = scaleAnim.value
-                scaleX = s
-                scaleY = s
+            val s = scaleAnim.value
+            if (s == 1f && !scaleAnim.isRunning) {
+                placeable.place(0, 0)
+            } else {
+                placeable.placeWithLayer(0, 0) {
+                    scaleX = s
+                    scaleY = s
+                }
             }
         }
     }

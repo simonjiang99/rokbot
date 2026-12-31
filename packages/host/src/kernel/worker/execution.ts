@@ -107,6 +107,27 @@ export function createWorkerToolStep(
       const out = execRes.output as { activated?: unknown } | undefined;
       if (Array.isArray(out?.activated) && out.activated.length) context.discover(out.activated);
     }
+    if (!execRes.isError && tc.name === 'SendToUser') {
+      const outRec =
+        execRes.output && typeof execRes.output === 'object' && !Array.isArray(execRes.output)
+          ? (execRes.output as Record<string, unknown>)
+          : undefined;
+      if (outRec?.suppressedSilent !== true) {
+        session.deliveredToUser = true;
+      }
+      if (tc.arguments?.end_turn === true || outRec?.endTurn === true) {
+        session.endAfterSendToUser = true;
+      }
+    } else if (
+      tc.name !== 'SendToUser' &&
+      tc.name !== 'ReactToMessage' &&
+      tc.name !== 'UpdateTrackedTasks' &&
+      tc.name !== 'CreateTrackedTasks' &&
+      tc.name !== 'ListTrackedTasks'
+    ) {
+      session.deliveredToUser = false;
+      session.endAfterSendToUser = false;
+    }
     if (params.background) {
       session.toolCallCount += 1;
       deps.pendingWorkLedger.updateSubagentProgress(conv.id, ctx.subagentId, {
@@ -139,6 +160,7 @@ export function createWorkerToolStep(
       await deps.results.publishToolArtifacts(conv.id, conv.ownerUserId, ctx.subagentId, execRes, subAuthor);
       deps.db.updateAgentFields(conv.id, { lastActivityAtMs: Date.now() });
     }
+    await deps.turnAttachments.prewarmHeicForToolResult?.(execRes);
     const collectedVision = deps.turnAttachments.collectVisionFrames(execRes);
     if (collectedVision.length > 0) {
       subVisionFrames.push(...collectedVision);

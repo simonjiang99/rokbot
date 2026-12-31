@@ -5,8 +5,10 @@ import { autoCompactionThreshold } from './compaction.js';
 import type { ContextObservations } from './context-observations.js';
 import type { ContextPlan, SentPrefixState } from './context-planner.js';
 import { estimateChatMessagesSize, partitionDeferredTools } from './engine/index.js';
+import { resolveRoleToolPolicy } from './tools/role-policy.js';
+import { unwrapImmutableToolCatalog } from './tools/tool-lookup.js';
 import { resolvePromptCacheRetentionMs } from './prompt-retention.js';
-import type { ChatMessage } from './providers/types.js';
+import type { ChatMessage, ToolSpec } from './providers/types.js';
 import type { ModelRouter, ResolvedCandidate, TurnRouteSnapshot } from './router.js';
 import type { ToolRunner } from './tools.js';
 import type { TurnOptions } from './turn-options.js';
@@ -14,6 +16,23 @@ import { createStepTools } from './turn-step-tools.js';
 import type { ToolInteraction } from './turn-tool-pause.js';
 
 const CUA_MIDTURN_SWITCH_MAX_WARM_TOKENS = 64_000;
+
+interface CachedStepToolSurface {
+  offeredTools: ToolSpec[];
+  offeredToolNames: Set<string>;
+  hasDeferredTools: boolean;
+}
+
+const STEP_TOOL_SURFACE_CACHE_MAX_VARIANTS = 8;
+const stepToolSurfaceCache = new WeakMap<readonly ToolSpec[], Map<string, CachedStepToolSurface>>();
+
+function createToolSurfaceCacheKey(
+  activatedSet: ReadonlySet<string>,
+  partOpts: ReturnType<ChatHistory['getDeferredPartitionOptions']>,
+): string {
+  const act = activatedSet.size > 0 ? [...activatedSet].join('\0') : '';
+  return `${partOpts.enabled ? 1 : 0}|${partOpts.threshold ?? ''}|${partOpts.hideHeavyTools ? 1 : 0}|${partOpts.managedShell ? 1 : 0}|${partOpts.memoryEnabled ? 1 : 0}|${partOpts.isGroup ? 1 : 0}|${act}`;
+}
 
 export interface StepRequestDeps {
   db: HostDatabase;
@@ -35,12 +54,14 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   scenario?: ScenarioKey;
   routeSnapshot: TurnRouteSnapshot;
   lastStepWasCuaVisual: boolean;
-  dualBrainEnabled: boolean;
+  dedupeHiddenReplies?: boolean;
   turnOpts?: TurnOptions;
   shareParentPrefixForAutomation?: boolean;
   stepSignal: AbortSignal;
+  promoteSignal?: AbortSignal;
+  defaultReplyTo?: () => string | undefined;
 }) {
-  const { speaker, userId, requestId, author, dualBrainEnabled, messages, stepSignal,
+  const { speaker, userId, requestId, author, messages, stepSignal,
     sentState, lastStepWasCuaVisual, scenario, routeSnapshot } = params;
   const convId = params.conversation.id;
   const cuaFastEffortEnabled = process.env.ROKBOT_CUA_FAST_EFFORT !== '0';
@@ -106,38 +127,59 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
     params.turnOpts?.proactiveTurn || params.turnOpts?.role === 'automation' || params.turnOpts?.isOnboarding,
   );
   const toolListingProactiveTurn = isProactiveTurn && !params.shareParentPrefixForAutomation;
-  const allPermittedTools = deps.tools.getToolsForAgent(speaker.id, {
+  const basePermittedTools = deps.tools.getToolsForAgent(speaker.id, {
     conversationAgentId: convId,
     userId,
     modelSupportsVision: visionKey,
     proactiveTurn: toolListingProactiveTurn,
   });
+  const isAutomationTurn = params.turnOpts?.role === 'automation' || Boolean(params.turnOpts?.automationRun);
+  const rolePolicy = resolveRoleToolPolicy(params.turnOpts?.role, params.turnOpts?.automationRun);
+  const hideDeniedInIsolatedAutomation = isAutomationTurn && !params.shareParentPrefixForAutomation && rolePolicy.deny.size > 0;
+  const allPermittedTools = hideDeniedInIsolatedAutomation
+    ? basePermittedTools.filter((t) => !rolePolicy.deny.has(t.name))
+    : basePermittedTools;
   const activatedSet = deps.history.getEffectiveActivatedTools(convId);
-  const partitionedTools = partitionDeferredTools(
-    allPermittedTools,
-    activatedSet,
-    deps.history.getDeferredPartitionOptions(convId, speaker, false, userId),
-  );
-  const frontdeskResolved = dualBrainEnabled
-    ? deps.history.resolveDualBrainFrontdeskTools(
-        allPermittedTools,
-        activatedSet,
-        partitionedTools.deferredCatalog,
-      )
-    : null;
-  const offeredTools = frontdeskResolved ? frontdeskResolved.offeredTools : partitionedTools.activeTools;
-  const hasDeferredTools = offeredTools.some(t => t.name === 'ToolSearch' && (!t.source || t.source === 'builtin')) && (frontdeskResolved
-    ? frontdeskResolved.onDemandCatalog.length > 0
-    : partitionedTools.deferredActive);
-  // Permitted direct calls do not change the schema. Only ToolSearch
-  // explicitly activates additional schemas after permission filtering.
-  const offeredToolNames = frontdeskResolved
-    ? frontdeskResolved.offeredToolNames
-    : new Set(allPermittedTools.map((t) => t.name));
+  const partOpts = deps.history.getDeferredPartitionOptions(convId, speaker, false, userId);
+  const surfaceKey = createToolSurfaceCacheKey(activatedSet, partOpts);
+  const catalogIdentity = unwrapImmutableToolCatalog(allPermittedTools);
+  let bySurface = stepToolSurfaceCache.get(catalogIdentity);
+  let cachedSurface = bySurface?.get(surfaceKey);
+  if (!cachedSurface) {
+    const partitionedTools = partitionDeferredTools(allPermittedTools, activatedSet, partOpts);
+    const offeredTools = partitionedTools.activeTools;
+    const hasDeferredTools =
+      offeredTools.some(t => t.name === 'ToolSearch' && (!t.source || t.source === 'builtin')) &&
+      partitionedTools.deferredActive;
+    // Permitted direct calls do not change the schema. Only ToolSearch
+    // explicitly activates additional schemas after permission filtering.
+    const offeredToolNames = new Set(allPermittedTools.map((t) => t.name));
+    cachedSurface = { offeredTools, offeredToolNames, hasDeferredTools };
+    if (!bySurface) {
+      bySurface = new Map();
+      stepToolSurfaceCache.set(catalogIdentity, bySurface);
+    } else if (bySurface.size >= STEP_TOOL_SURFACE_CACHE_MAX_VARIANTS) {
+      const oldestKey = bySurface.keys().next().value;
+      if (oldestKey !== undefined) bySurface.delete(oldestKey);
+    }
+    bySurface.set(surfaceKey, cachedSurface);
+  } else if (bySurface && bySurface.size > 1) {
+    bySurface.delete(surfaceKey);
+    bySurface.set(surfaceKey, cachedSurface);
+  }
+  const { offeredTools, offeredToolNames, hasDeferredTools } = cachedSurface;
   const stepTools = createStepTools(deps.tools, {
-    speaker, userId, convId, requestId, author, dualBrainEnabled, offeredTools, offeredToolNames, stepSignal,
+    speaker, userId, convId, requestId, author,
+    isHiddenTurn: params.dedupeHiddenReplies ?? Boolean(params.turnOpts?.hiddenPrompt),
+    requireVisibleReply: Boolean(params.turnOpts?.requireVisibleReply),
+    defaultReplyTo: params.defaultReplyTo,
+    offeredTools, offeredToolNames, stepSignal,
+    ...(params.promoteSignal ? { promoteSignal: params.promoteSignal } : {}),
     modelSupportsVision: visionKey,
     proactiveTurn: isProactiveTurn,
+    role: params.turnOpts?.role,
+    automationRun: params.turnOpts?.automationRun,
+    approvalExpiredFallback: params.turnOpts?.approvalExpiredFallback,
   });
   const activeApiFormat = activeCandidate?.provider?.apiFormat ?? activeCandidate?.providerConfig?.apiFormat ?? '';
   const activeScope = `${activeCandidate?.providerId ?? initialCandidate.providerId}\n${activeCandidate?.model ?? initialCandidate.model}`;

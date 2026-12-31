@@ -1,7 +1,7 @@
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
 import { ApprovalExpirySweeper, type ApprovalExpiryDeps } from './approval-expiry.js';
-import { backgroundCompletionNotice, publishBackgroundActivity } from './background-completion.js';
+import { BackgroundJobWakeups } from './background-completion.js';
 import { autoCompactionThreshold, type AutoCompactionController } from './compaction.js';
 import type { ContextObservations } from './context-observations.js';
 import {
@@ -59,6 +59,12 @@ export function createIdleCompaction(deps: {
         const candidate = deps.router.resolveCandidates(agentId)[0];
         return autoCompactionThreshold(candidate) === 0 ? null : candidate?.contextWindowTokens ?? 128_000;
       },
+      getSummaryThresholdTokens: (agentId) => {
+        const candidate = deps.router.resolveCandidates(agentId)[0];
+        if (candidate?.contextMode === 'manual') return null;
+        const raw = Number(candidate?.summaryThresholdTokens ?? 0);
+        return Number.isFinite(raw) && raw > 0 ? raw : null;
+      },
       getMinIdleMs: (agentId) => {
         if (idleTtlOverrideMs !== null) return idleTtlOverrideMs;
         const cand = deps.router.resolveCandidates(agentId)[0];
@@ -91,13 +97,17 @@ export function createIdleCompaction(deps: {
         const candidate = deps.router.resolveCandidates(agentId)[0];
         if (autoCompactionThreshold(candidate) === 0) return micro.compacted;
         const win = candidate?.contextWindowTokens ?? 128_000;
+        // autoCompactionThreshold maps "unset" to a fixed 96k default; read the raw value so the
+        // half-window fallback stays reachable when no threshold is configured.
+        const configuredThreshold = Number(candidate?.summaryThresholdTokens ?? 0);
+        const threshold = configuredThreshold > 0 ? configuredThreshold : Math.floor(win * 0.5);
         const res =
-          remainingEstimated >= Math.floor(win * 0.5)
+          remainingEstimated >= threshold
             ? deps.compactIfNeeded({
                 agentId,
                 ownerUserId: rec.ownerUserId,
                 estimatedTokens: remainingEstimated,
-                summaryThresholdTokens: Math.floor(win * 0.5),
+                summaryThresholdTokens: threshold,
               })
             : { compacted: false };
         if (res.compacted) deps.invalidateSentPrefixState(agentId);
@@ -116,26 +126,25 @@ export function createIdleCompaction(deps: {
 export function createBackgroundServices(deps: {
   db: HostDatabase;
   bus: EventBus;
+  turns: TurnLifecycle;
   toolSpills: ToolSpillStore;
   pendingWorkLedger: PendingWorkLedger;
   syncActiveProgress: (agentId: string, opts: { publish: boolean }) => void;
   runHiddenTurn: RunHiddenTurn;
 }) {
+  let backgroundWakeups!: BackgroundJobWakeups;
   const backgroundJobs = new BackgroundJobManager({
     spillStore: deps.toolSpills,
-    onJobExited: (job) => {
-      if (!deps.db.db.open || deps.pendingWorkLedger.shuttingDown) return;
-      const conv = deps.db.getAgentRecord(job.agentId);
-      if (!conv) return;
-      publishBackgroundActivity(deps.db, deps.bus, conv.ownerUserId, job);
-      deps.syncActiveProgress(job.agentId, { publish: true });
-      if (job.status === 'completed' || job.status === 'failed' || job.status === 'timed_out') {
-        const wakeupNotice = backgroundCompletionNotice(backgroundJobs, job);
-        void deps.runHiddenTurn(job.agentId, conv.ownerUserId, wakeupNotice, {
-          role: 'parent', contextNotice: true, backgroundJobId: job.jobId,
-        }).catch(() => undefined);
-      }
-    },
+    onJobExited: (job) => backgroundWakeups.handleJobExited(job),
+  });
+  backgroundWakeups = new BackgroundJobWakeups({
+    db: deps.db,
+    bus: deps.bus,
+    jobs: backgroundJobs,
+    turns: deps.turns,
+    pendingWorkLedger: deps.pendingWorkLedger,
+    syncActiveProgress: deps.syncActiveProgress,
+    runHiddenTurn: deps.runHiddenTurn,
   });
   const backgroundWatchdog = new BackgroundWorkWatchdog(
     deps.pendingWorkLedger,
@@ -163,7 +172,7 @@ export function createBackgroundServices(deps: {
       });
     },
   );
-  return { backgroundJobs, backgroundWatchdog };
+  return { backgroundJobs, backgroundWatchdog, backgroundWakeups };
 }
 
 export function createProactiveEngine(deps: {

@@ -34,19 +34,127 @@ export function isPidAlive(pid) {
   }
 }
 
+function resolveDataDir(home, env = process.env) {
+  const instEnv = readInstanceEnv(home);
+  const raw = env.ROKBOT_DATA_DIR?.trim() || instEnv.ROKBOT_DATA_DIR?.trim() || '';
+  return raw ? path.resolve(home, expandHome(raw)) : path.join(home, 'data');
+}
+
+function readNativeHostVersion(entryPath) {
+  const root = nativeHostRootDir(entryPath);
+  for (const file of ['package.json', '.rokbot-installed.json']) {
+    try {
+      const full = path.join(root, file);
+      if (!fs.existsSync(full)) continue;
+      const parsed = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const ver = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+      if (ver) return ver;
+    } catch {
+      // ignore invalid metadata
+    }
+  }
+  return null;
+}
+
+function parseSemver(raw) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(raw || '').trim());
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split('.') : null,
+  };
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  for (const key of ['major', 'minor', 'patch']) {
+    if (pa[key] !== pb[key]) return pa[key] < pb[key] ? -1 : 1;
+  }
+  if (!pa.prerelease && !pb.prerelease) return 0;
+  if (!pa.prerelease) return 1;
+  if (!pb.prerelease) return -1;
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const sa = pa.prerelease[i];
+    const sb = pb.prerelease[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    const aNum = /^\d+$/.test(sa);
+    const bNum = /^\d+$/.test(sb);
+    if (aNum && bNum) {
+      const na = Number(sa);
+      const nb = Number(sb);
+      if (na !== nb) return na < nb ? -1 : 1;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else if (sa !== sb) {
+      return sa < sb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+function isDefaultInstanceHostEntry(home, entryPath) {
+  if (!home || !entryPath) return false;
+  const norm = normalizePathForCompare(entryPath);
+  const defaultEntries = [
+    path.join(home, 'host', 'dist', 'cli.standalone.mjs'),
+    path.join(home, 'host', 'cli.standalone.mjs'),
+  ];
+  return defaultEntries.some((cand) => norm === normalizePathForCompare(cand));
+}
+
+function pickNewerManaged(selfCand, instCand) {
+  const selfExists = Boolean(selfCand?.entry && fs.existsSync(selfCand.entry));
+  const instExists = Boolean(instCand?.entry && fs.existsSync(instCand.entry));
+  if (selfExists && !instExists) return selfCand;
+  if (!selfExists && instExists) return instCand;
+  if (!selfExists && !instExists) return null;
+  const vSelf = readNativeHostVersion(selfCand.entry);
+  const vInst = readNativeHostVersion(instCand.entry);
+  const cmp = vSelf && vInst ? compareSemver(vSelf, vInst) : null;
+  if (cmp !== null && cmp < 0) return instCand;
+  return selfCand;
+}
+
 export function findNativeHostEntry(home, state = {}, env = process.env) {
-  const candidates = [];
-  if (env.ROKBOT_HOST_BIN?.trim()) candidates.push({ entry: path.resolve(env.ROKBOT_HOST_BIN.trim()), source: 'env:ROKBOT_HOST_BIN' });
-  if (state?.hostEntry) candidates.push({ entry: path.resolve(state.hostEntry), source: 'state' });
-  candidates.push(
-    { entry: path.join(home, 'data', 'host-dist-active', 'dist', 'cli.standalone.mjs'), source: 'self-updated' },
+  if (env.ROKBOT_HOST_BIN?.trim()) {
+    const envEntry = path.resolve(env.ROKBOT_HOST_BIN.trim());
+    if (fs.existsSync(envEntry)) return { entry: envEntry, source: 'env:ROKBOT_HOST_BIN' };
+  }
+  const dataDir = resolveDataDir(home, env);
+  const selfUpdatedCandidate = {
+    entry: path.join(dataDir, 'host-dist-active', 'dist', 'cli.standalone.mjs'),
+    source: 'self-updated',
+  };
+  const instanceCandidates = [
     { entry: path.join(home, 'host', 'dist', 'cli.standalone.mjs'), source: 'instance' },
     { entry: path.join(home, 'host', 'cli.standalone.mjs'), source: 'instance' },
-    { entry: path.resolve(process.cwd(), 'packages', 'host', 'dist', 'cli.standalone.mjs'), source: 'cwd' },
-  );
-  for (const c of candidates) {
-    if (c.entry && fs.existsSync(c.entry)) return c;
+  ];
+  const existingInstance = instanceCandidates.find((c) => fs.existsSync(c.entry)) || null;
+
+  if (state?.hostEntry) {
+    const stateEntry = path.resolve(state.hostEntry);
+    if (normalizePathForCompare(stateEntry) === normalizePathForCompare(selfUpdatedCandidate.entry)) {
+      const picked = pickNewerManaged(selfUpdatedCandidate, existingInstance);
+      if (picked) return picked;
+    } else if (isDefaultInstanceHostEntry(home, stateEntry)) {
+      const picked = pickNewerManaged(selfUpdatedCandidate, { entry: stateEntry, source: 'state' });
+      if (picked) return picked;
+    } else if (fs.existsSync(stateEntry)) {
+      return { entry: stateEntry, source: 'state' };
+    }
+  } else {
+    const picked = pickNewerManaged(selfUpdatedCandidate, existingInstance);
+    if (picked) return picked;
   }
+
+  const cwdEntry = path.resolve(process.cwd(), 'packages', 'host', 'dist', 'cli.standalone.mjs');
+  if (fs.existsSync(cwdEntry)) return { entry: cwdEntry, source: 'cwd' };
   return null;
 }
 
@@ -162,18 +270,24 @@ function readDepsSignature(pkgPath) {
   }
 }
 
+export async function probeHealthOnce(origin, { timeoutMs = 1_200 } = {}) {
+  try {
+    const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (res.ok) {
+      const body = await res.json().catch(() => ({}));
+      if (body?.ok) return body;
+    }
+  } catch {
+    // unreachable
+  }
+  return null;
+}
+
 export async function waitForHealth(origin, { timeoutMs = 25_000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(2_000) });
-      if (res.ok) {
-        const body = await res.json().catch(() => ({}));
-        if (body?.ok) return body;
-      }
-    } catch {
-      // retry
-    }
+    const body = await probeHealthOnce(origin, { timeoutMs: 2_000 });
+    if (body) return body;
     await new Promise((r) => setTimeout(r, 300));
   }
   return null;
@@ -214,9 +328,13 @@ export function isManagedNativeHostEntry(home, foundOrEntry) {
   const resolvedHome = normalizePathForCompare(home);
   const rawRootResolved = path.resolve(rawRoot);
   const rawRootReal = normalizePathForCompare(rawRoot);
+  const customActiveRoot = path.join(resolveDataDir(home), 'host-dist-active');
   const candidateManagedRoots = [
     path.join(home, 'host'),
     path.join(home, 'data', 'host-dist-active'),
+    ...(path.resolve(customActiveRoot) !== path.resolve(path.join(home, 'data', 'host-dist-active'))
+      ? [customActiveRoot]
+      : []),
   ];
   for (const candidate of candidateManagedRoots) {
     if (isSymlinkPath(candidate)) continue;
@@ -367,6 +485,10 @@ export async function startNativeHost(home, state = {}, { wait = true, onProgres
     const health = await waitForHealth(origin, { timeoutMs: 2_000 });
     return { alreadyRunning: true, pid: existingPid, entry: found.entry, origin, health };
   }
+  const liveHealth = await probeHealthOnce(origin, { timeoutMs: 800 });
+  if (liveHealth) {
+    return { alreadyRunning: true, pid: null, unmanaged: true, entry: found.entry, origin, health: liveHealth };
+  }
 
   ensureNativeHostDeps(found.entry, { home, source: found.source, onProgress });
 
@@ -380,6 +502,7 @@ export async function startNativeHost(home, state = {}, { wait = true, onProgres
   const port = String(env.ROKBOT_PUBLIC_PORT || env.PORT || state?.port || DEFAULT_NATIVE_PORT);
   const boxMode = env.ROKBOT_BOX_MODE || state?.boxMode || 'host';
   const webDist = path.join(path.dirname(found.entry), '..', 'web-dist');
+  const managedPidPath = pidFile(home);
 
   const args = [found.entry, '--host', host, '--port', port, '--data', dataDir, '--box-mode', boxMode];
   if (fs.existsSync(path.join(webDist, 'index.html'))) {
@@ -394,14 +517,28 @@ export async function startNativeHost(home, state = {}, { wait = true, onProgres
       ...env,
       ROKBOT_DATA_DIR: dataDir,
       ROKBOT_BOX_MODE: boxMode,
+      ROKBOT_PID_FILE: managedPidPath,
     },
   });
   fs.closeSync(logFd);
   if (!child.pid) fail('启动原生 Host 失败：未获得 PID');
-  writePrivateFile(pidFile(home), `${child.pid}\n`);
+  let exitCode = null;
+  child.once('exit', (code) => {
+    exitCode = code ?? 1;
+  });
+  writePrivateFile(managedPidPath, `${child.pid}\n`);
   child.unref();
 
   const health = wait ? await waitForHealth(origin, { timeoutMs: 25_000 }) : null;
+  if (wait && (exitCode !== null || !isPidAlive(child.pid))) {
+    try {
+      const currentPid = fs.readFileSync(managedPidPath, 'utf8').trim();
+      if (currentPid === String(child.pid)) fs.rmSync(managedPidPath, { force: true });
+    } catch {
+      // ignore
+    }
+    fail(`原生 Host 启动后提前退出（可能是端口冲突或 EADDRINUSE）。请查看日志：${logPath}`);
+  }
   if (wait && !health) {
     fail(`原生 Host 启动超时（${origin}）。请查看日志：${logPath}`);
   }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -108,10 +109,101 @@ func Start(config Config) (*Tunnel, error) {
 	return t, nil
 }
 
+func isManagedPublicDERPHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h == "ipn.dev" || strings.HasSuffix(h, ".ipn.dev") ||
+		h == "tailscale.com" || strings.HasSuffix(h, ".tailscale.com")
+}
+
+func isLiteralIP(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || strings.EqualFold(trimmed, "none") {
+		return false
+	}
+	_, err := netip.ParseAddr(trimmed)
+	return err == nil
+}
+
+func sanitizeDERPRegion(reg *tailcfg.DERPRegion, onlyManagedHosts bool) *tailcfg.DERPRegion {
+	if reg == nil {
+		return nil
+	}
+	cloned := reg.Clone()
+	for _, n := range cloned.Nodes {
+		if n == nil || strings.TrimSpace(n.HostName) == "" {
+			continue
+		}
+		if onlyManagedHosts && !isManagedPublicDERPHost(n.HostName) {
+			continue
+		}
+		if isLiteralIP(n.IPv4) {
+			n.IPv4 = ""
+		}
+		if isLiteralIP(n.IPv6) {
+			n.IPv6 = ""
+		}
+	}
+	return cloned
+}
+
+func sanitizeDERPMap(dm *tailcfg.DERPMap, onlyManagedHosts bool) *tailcfg.DERPMap {
+	if dm == nil {
+		return nil
+	}
+	cloned := dm.Clone()
+	for id, reg := range cloned.Regions {
+		cloned.Regions[id] = sanitizeDERPRegion(reg, onlyManagedHosts)
+	}
+	return cloned
+}
+
+func regionNeedsIPSanitization(reg *tailcfg.DERPRegion, onlyManagedHosts bool) bool {
+	if reg == nil {
+		return false
+	}
+	for _, n := range reg.Nodes {
+		if n == nil || strings.TrimSpace(n.HostName) == "" {
+			continue
+		}
+		if onlyManagedHosts && !isManagedPublicDERPHost(n.HostName) {
+			continue
+		}
+		if isLiteralIP(n.IPv4) || isLiteralIP(n.IPv6) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeTailcatAddressForForward(address tailcat.Addr) tailcat.Addr {
+	info, err := tailcat.ParseAddr(address)
+	if err != nil || len(info.Region) == 0 {
+		return address
+	}
+	changed := false
+	regions := make([]*tailcfg.DERPRegion, len(info.Region))
+	for i, reg := range info.Region {
+		if regionNeedsIPSanitization(reg, true) {
+			regions[i] = sanitizeDERPRegion(reg, true)
+			changed = true
+		} else {
+			regions[i] = reg
+		}
+	}
+	if !changed {
+		return address
+	}
+	info.Region = regions
+	return info.Addr()
+}
+
 func (t *Tunnel) forward(config Config) error {
 	address, port, err := ParseLink(config.Link)
 	if err != nil {
 		return err
+	}
+	if config.DERPMapURL == "" {
+		address = sanitizeTailcatAddressForForward(address)
 	}
 	t.client = &tailcat.Client{Server: address, Key: t.Identity.Private, Logf: discard, DERPMapURL: config.DERPMapURL}
 	// Binding is synchronous; connecting is asynchronous, including on cold launch.
@@ -154,9 +246,34 @@ func (t *Tunnel) serve(config Config) error {
 		t.server.Region = &tailcfg.DERPRegion{RegionID: 999, RegionCode: "custom", RegionName: "Custom relay",
 			Nodes: []*tailcfg.DERPNode{{Name: "custom", RegionID: 999, HostName: u.Hostname(), DERPPort: port}}}
 	} else if len(t.Identity.Public.Region) > 0 && config.DERPMapURL == "" {
-		t.server.Region = t.Identity.Public.Region[0]
+		t.server.Region = sanitizeDERPRegion(t.Identity.Public.Region[0], true)
 	} else if config.DERPMapURL == "" {
-		t.server.RegionID = t.Identity.Public.RegionID
+		pickCtx, pickCancel := context.WithTimeout(t.ctx, 15*time.Second)
+		if dm, fetchErr := tailcat.FetchDERPMap(pickCtx, tailcat.ExpandForServer); fetchErr == nil && dm != nil {
+			sanitized := sanitizeDERPMap(dm, true)
+			if t.Identity.Public.RegionID > 0 {
+				if reg := sanitized.Regions[t.Identity.Public.RegionID]; reg != nil {
+					t.server.Region = reg
+				}
+			}
+			if t.server.Region == nil {
+				if bestID, pickErr := tailcat.PickBestRegion(pickCtx, sanitized); pickErr == nil && bestID > 0 {
+					t.server.Region = sanitized.Regions[bestID]
+				}
+			}
+			if t.server.Region == nil {
+				for _, id := range sanitized.RegionIDs() {
+					if reg := sanitized.Regions[id]; reg != nil && len(reg.Nodes) > 0 {
+						t.server.Region = reg
+						break
+					}
+				}
+			}
+		}
+		pickCancel()
+		if t.server.Region == nil {
+			t.server.RegionID = t.Identity.Public.RegionID
+		}
 	}
 	ctx, cancel := context.WithTimeout(t.ctx, 35*time.Second)
 	defer cancel()
@@ -177,7 +294,17 @@ func (t *Tunnel) serve(config Config) error {
 	t.state.State = "ready"
 	t.state.Listening = true
 	go t.accept(t.listener, func(ctx context.Context) (net.Conn, error) {
-		return (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", config.Target)
+		dialer := &net.Dialer{Timeout: 15 * time.Second}
+		u, dialErr := dialer.DialContext(ctx, "tcp", config.Target)
+		if dialErr != nil && ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return nil, dialErr
+			case <-time.After(150 * time.Millisecond):
+			}
+			return dialer.DialContext(ctx, "tcp", config.Target)
+		}
+		return u, dialErr
 	})
 	return nil
 }
@@ -220,11 +347,14 @@ func (t *Tunnel) accept(listener net.Listener, dial func(context.Context) (net.C
 			u, err := dial(ctx)
 			cancel()
 			if err != nil {
+				discard("dial failed: %v", err)
 				t.mu.Lock()
 				t.state.Error = "Destination connection failed"
 				t.mu.Unlock()
 				return
 			}
+			setNoDelayIfTCP(c)
+			setNoDelayIfTCP(u)
 			t.mu.Lock()
 			t.state.Forwarded++
 			t.state.Error = ""
@@ -235,13 +365,13 @@ func (t *Tunnel) accept(listener net.Listener, dial func(context.Context) (net.C
 			defer t.untrack(u)
 			done := make(chan struct{})
 			go func() {
-				io.Copy(u, c)
+				copyBuffered(u, c)
 				if h, ok := u.(interface{ CloseWrite() error }); ok {
 					h.CloseWrite()
 				}
 				close(done)
 			}()
-			io.Copy(c, u)
+			copyBuffered(c, u)
 			c.Close()
 			u.Close()
 			<-done
@@ -249,33 +379,92 @@ func (t *Tunnel) accept(listener net.Listener, dial func(context.Context) (net.C
 	}
 }
 
+const tunnelCopyBufBytes = 256 * 1024
+
+var tunnelCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, tunnelCopyBufBytes)
+		return &b
+	},
+}
+
+func copyBuffered(dst io.Writer, src io.Reader) (int64, error) {
+	if wt, ok := src.(io.WriterTo); ok {
+		return wt.WriteTo(dst)
+	}
+	if rf, ok := dst.(io.ReaderFrom); ok {
+		return rf.ReadFrom(src)
+	}
+	bp := tunnelCopyPool.Get().(*[]byte)
+	defer tunnelCopyPool.Put(bp)
+	return io.CopyBuffer(dst, src, *bp)
+}
+
+func setNoDelayIfTCP(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+}
+
+func monitorPollInterval(state, path string, nonDirectCycles int) time.Duration {
+	if state == "ready" && path != "direct" {
+		switch {
+		case nonDirectCycles >= 1 && nonDirectCycles <= 2:
+			return 2 * time.Second
+		case nonDirectCycles >= 3 && nonDirectCycles <= 4:
+			return 4 * time.Second
+		}
+	}
+	return 10 * time.Second
+}
+
 func (t *Tunnel) monitor() {
+	consecutiveFailures := 0
+	nonDirectCycles := 0
 	for {
 		ctx, cancel := context.WithTimeout(t.ctx, 12*time.Second)
 		_, err := t.client.Ping(ctx)
 		state, path := "connecting", "unknown"
 		if err == nil {
+			consecutiveFailures = 0
 			state = "ready"
 			ping, e := t.client.DiscoPing(ctx)
-			if e == nil && ping != nil {
-				if ping.Endpoint != "" {
-					path = "direct"
-				} else if ping.DERPRegionID != 0 {
+			if e == nil && ping != nil && ping.Endpoint != "" {
+				path = "direct"
+				nonDirectCycles = 0
+			} else {
+				if e == nil && ping != nil && ping.DERPRegionID != 0 {
 					path = "relay"
 				}
+				if nonDirectCycles < 100 {
+					nonDirectCycles++
+				}
 			}
+		} else {
+			consecutiveFailures++
+			discard("monitor ping failed (%d): %v", consecutiveFailures, err)
 		}
 		cancel()
+		var effectiveState, effectivePath string
 		t.mu.Lock()
 		if !t.closed {
-			t.state.State = state
-			t.state.Path = path
+			if err != nil && t.state.State == "ready" && consecutiveFailures < 2 {
+				// Keep "ready" across a single transient relay ping drop.
+				if t.state.Path != "direct" && nonDirectCycles < 100 {
+					nonDirectCycles++
+				}
+			} else {
+				t.state.State = state
+				t.state.Path = path
+			}
+			effectiveState = t.state.State
+			effectivePath = t.state.Path
 		}
 		t.mu.Unlock()
 		select {
 		case <-t.ctx.Done():
 			return
-		case <-time.After(10 * time.Second):
+		case <-time.After(monitorPollInterval(effectiveState, effectivePath, nonDirectCycles)):
 		}
 	}
 }

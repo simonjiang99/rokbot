@@ -10,7 +10,6 @@ import WebSocket from 'ws';
 import type {
   AutoApproveDecision,
   AutoApproveOption,
-  ExecutionModeOpt,
   SseTurnMetrics,
   TranscriptEntryLike,
   VoiceCallResult,
@@ -185,6 +184,7 @@ export async function spawnHostProcess(opts: {
           ...process.env,
           ROKBOT_DEMO_LLM: '0',
           ROKBOT_DATA_DIR: dataDir,
+          ROKBOT_BENCH_WIRE_META: '1',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
@@ -590,7 +590,6 @@ export class HostBenchClient {
   async createAgent(opts: {
     name: string;
     instructions?: string;
-    executionMode?: ExecutionModeOpt;
     workspaceDir?: string;
   }): Promise<string> {
     const res = await this.rpc<{ agent: { id: string } }>('createAgent', {
@@ -600,13 +599,6 @@ export class HostBenchClient {
       isKickstartRequested: false,
     });
     const agentId = res.agent.id;
-    if (opts.executionMode) {
-      try {
-        await this.rpc('updateAgent', { id: agentId, executionMode: opts.executionMode });
-      } catch {
-        // Older commits may not support executionMode on updateAgent
-      }
-    }
     if (opts.workspaceDir) {
       await this.setBotWorkspaceDir(agentId, opts.workspaceDir);
     }
@@ -632,6 +624,17 @@ export class HostBenchClient {
     });
     if (!resp.ok) return {};
     return (await resp.json()) as Record<string, unknown>;
+  }
+
+  async getSessionProjection(agentId: string): Promise<Record<string, unknown>> {
+    try {
+      const res = (await this.rpc('getSessionProjection', { agentId })) as {
+        projection?: Record<string, unknown>;
+      };
+      return res?.projection ?? {};
+    } catch {
+      return {};
+    }
   }
 
   async compactContext(
@@ -818,18 +821,22 @@ export class HostBenchClient {
     const listener = (evt: SseEventEnvelope) => {
       if (evt.channel === 'transcript' && evt.payload.agentId === agentId) {
         const entry = evt.payload.entry as TranscriptEntryLike | undefined;
+        if (entry?.kind === 'tool-progress') return;
         if (entry?.id && sinceEntryIds.has(entry.id)) return;
         sseEventCount += 1;
         sseTimestamps.push(evt.atMs);
 
         if (entry) {
-          if (firstActivityAtMs === null && entry.kind !== 'turn-started' && entry.kind !== 'message') {
+          if (
+            firstActivityAtMs === null &&
+            entry.kind !== 'turn-started' &&
+            entry.kind !== 'message'
+          ) {
             firstActivityAtMs = evt.atMs;
           }
           if (
             entry.kind === 'tool-call' ||
             entry.kind === 'tool-result' ||
-            entry.kind === 'tool-progress' ||
             entry.kind === 'progress' ||
             entry.kind === 'worker-progress' ||
             entry.streaming === true
@@ -916,16 +923,24 @@ export class HostBenchClient {
 
         if (!isRunning) {
           let workersRunning = 0;
+          let bgJobsRunning = 0;
           if (waitForWorkers) {
-            const ctx = await this.inspectContext(agentId);
+            const [ctx, proj] = await Promise.all([
+              this.inspectContext(agentId),
+              this.getSessionProjection(agentId),
+            ]);
             const workers = Array.isArray(ctx.workers)
               ? (ctx.workers as Array<{ status?: string; inFlight?: boolean }>)
               : [];
             workersRunning = workers.filter(
               (w) => w.inFlight === true || w.status === 'running' || w.status === 'queued',
             ).length;
+            const bgJobs = Array.isArray(proj.backgroundJobs)
+              ? (proj.backgroundJobs as Array<{ status?: string }>)
+              : [];
+            bgJobsRunning = bgJobs.filter((j) => j.status === 'running').length;
           }
-          if (workersRunning === 0) {
+          if (workersRunning === 0 && bgJobsRunning === 0) {
             const settleWindowMs =
               sawRunning || firstTokenAtMs !== null || firstActivityAtMs !== null ? 280 : 1200;
             if (idleSinceMs === null) {

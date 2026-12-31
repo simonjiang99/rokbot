@@ -1,22 +1,18 @@
 import type { AgentRecord } from '../storage/db.js';
 import type { ChatHistory } from './chat-history.js';
 import { contextReminder, isContextReminder, stablePrefixMessageDigest } from './context-planner.js';
-import { classifyTurnDispatchLane } from './engine/index.js';
-import type { Usage } from './providers/types.js';
+import { formatSemanticToolStep } from './engine/index.js';
+import type { ChatMessage, Usage } from './providers/types.js';
 import { formatReplyToContext } from './reply-context.js';
 import type { TurnAttachments } from './turn-attachments.js';
 import { finishBotTurn } from './turn-completion.js';
-import { applyDispatchHint } from './turn-dispatch-hint.js';
 import type { TurnGeneration } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
 import { runTurnSteps } from './turn-steps.js';
-import type { WorkerDelegation } from './worker-delegation.js';
 
 type BotLoopDeps = Parameters<typeof runTurnSteps>[0] & Parameters<typeof finishBotTurn>[0] & {
   syncTurnAttachmentsToBox: TurnAttachments['syncTurnAttachmentsToBox'];
   buildChatHistory: ChatHistory['buildChatHistory'];
-  isDualBrainFrontdeskEnabled: (userId: string, agentId: string) => boolean;
-  getRecentStickyWorker: WorkerDelegation['getRecentStickyWorker'];
 };
 
 /** Build one speaker's history and pin the route before entering the model/tool loop. */
@@ -34,7 +30,15 @@ export async function runBotLoop(
   const { signal } = turn;
   turn.assertLive();
   const convId = conversation.id;
-  const rawTail = deps.db.getTranscriptTail(convId, undefined, 20).entries;
+  const userFenceSeq =
+    typeof turnOpts?.targetUserSeq === 'number' && turnOpts.targetUserSeq > 0
+      ? turnOpts.targetUserSeq
+      : turnOpts?.turnStartSeq;
+  const rawTailAll = deps.db.getTranscriptTail(convId, undefined, 20).entries;
+  const rawTail =
+    typeof userFenceSeq === 'number' && userFenceSeq > 0
+      ? rawTailAll.filter((e) => typeof e.seq !== 'number' || e.seq <= userFenceSeq)
+      : rawTailAll;
   const syncedAttachments = await deps.syncTurnAttachmentsToBox(convId, rawTail);
   turn.assertLive();
   const scenario = turnOpts?.role === 'automation' ? ('automation' as const) : undefined;
@@ -83,6 +87,7 @@ export async function runBotLoop(
     isOnboarding: turnOpts?.isOnboarding,
     proactiveTurn,
     externalMemorySection,
+    ...(typeof userFenceSeq === 'number' && userFenceSeq > 0 ? { maxUserSeq: userFenceSeq } : {}),
   });
   const lastMsg = messages[messages.length - 1];
   if (turnOpts?.contextNotice && turnOpts.hiddenPrompt?.trim() && lastMsg?.role === 'user') {
@@ -103,8 +108,55 @@ export async function runBotLoop(
     }));
   }
   const isHiddenTurn = Boolean(turnOpts?.hiddenPrompt);
+  const requireVisibleReply = Boolean(turnOpts?.requireVisibleReply);
   const isSilenceAllowedTurn =
-    isHiddenTurn || isGroup || Boolean(turnOpts?.isOnboarding) || turnOpts?.role === 'automation';
+    !requireVisibleReply &&
+    (isHiddenTurn || isGroup || Boolean(turnOpts?.isOnboarding) || turnOpts?.role === 'automation');
+  if (!isGroup && !isHiddenTurn && !turnOpts?.isOnboarding && turnOpts?.role !== 'automation') {
+    const liveWorkers = deps.db.getLiveWorkersForAgent?.(convId) ?? [];
+    const liveJobs = (deps.db.getLiveBackgroundJobsForAgent?.(convId) ?? []).filter((j) => j.status === 'running');
+    if (liveWorkers.length > 0 || liveJobs.length > 0) {
+      const now = Date.now();
+      const lines: string[] = [
+        '<system-reminder>',
+        'Active background work is currently running for this conversation:',
+      ];
+      for (const w of liveWorkers.slice(0, 8)) {
+        const sec = Math.max(1, Math.round(w.elapsedMs / 1000));
+        const stepInfo = w.toolCallCount > 0 ? `, step ${w.toolCallCount}` : '';
+        const actInfo = w.lastActivity ? `, activity: ${w.lastActivity}` : '';
+        lines.push(`- Worker \`${w.workId}\`: "${w.title}" (${sec}s elapsed${stepInfo}${actInfo})`);
+      }
+      for (const j of liveJobs.slice(0, 8)) {
+        const sec = Math.max(1, Math.round((now - j.startedAtMs) / 1000));
+        const label = formatSemanticToolStep('box_exec', j.command, 'en');
+        lines.push(`- Background shell job \`${j.jobId}\`: ${label} (${sec}s elapsed)`);
+      }
+      lines.push(
+        '',
+        'Guidelines:',
+        '- Do NOT duplicate or redo work already running in the background unless explicitly asked.',
+        '- If the user asks about progress or why an earlier request has not replied yet, answer naturally in first person from the live status above (never expose internal IDs, raw tool names, or worker jargon like "子任务"/"worker").',
+        '- To modify or add instructions to a running task, call `MessageWorker` (or `CancelWorker` / `StopBackgroundJob` to stop it).',
+        '- If the user asks an unrelated question or new task, handle it directly right now; background work continues independently and wakes you automatically when done.',
+        '</system-reminder>',
+      );
+      const bgReminder: ChatMessage = contextReminder({ role: 'user', content: lines.join('\n') });
+      let lastUserIdx = -1;
+      for (let mi = messages.length - 1; mi >= 0; mi--) {
+        const m = messages[mi]!;
+        if (m.role === 'user' && !isContextReminder(m)) {
+          lastUserIdx = mi;
+          break;
+        }
+      }
+      if (lastUserIdx >= 0) {
+        messages.splice(lastUserIdx, 0, bgReminder);
+      } else {
+        messages.push(bgReminder);
+      }
+    }
+  }
   const author = isGroup ? { id: speaker.id, name: speaker.name, kind: 'agent' as const } : undefined;
   // Pin the main conversation thread's effective route at turn start (KV cache + persona stability).
   // Adaptive difficulty routing runs strictly when launching delegated/background worker sub-threads.
@@ -122,37 +174,26 @@ export async function runBotLoop(
       break;
     }
   }
-  const routeSnapshot = deps.router.snapshotRoute(speaker.id, scenario);
-  const dualBrainEnabled =
-    deps.isDualBrainFrontdeskEnabled(userId, convId) &&
-    !isGroup &&
-    !turnOpts?.isOnboarding &&
-    turnOpts?.role !== 'automation';
-  if (dualBrainEnabled && !isHiddenTurn) {
-    const sticky = deps.getRecentStickyWorker(convId);
-    const laneGate =
-      !deps.isDemoLlmMode() && deps.db.getModelConfigRow().config.scenarioRoutes?.decisionGate?.profileId
-        ? await deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null)
-        : null;
-    const laneCls = await classifyTurnDispatchLane({
-      promptText: lastUserPromptText,
-      hasRecentStickyWorker: Boolean(sticky),
-      recentWorkerSummary: sticky?.summary,
-      decisionProvider: laneGate?.provider ?? null,
-      timeoutMs: 450,
-      signal,
+  if (requireVisibleReply && turnOpts?.targetUserEntryId) {
+    const targetRef = turnOpts.targetUserEntryId.trim();
+    const replyReminder = contextReminder({
+      role: 'user',
+      content: `<system_reminder>This turn MUST deliver a clear visible answer to the user's earlier message (entryId: ${targetRef}). If newer messages arrived in between, use SendToUser(replyTo: "${targetRef}") or quote the message with \`> excerpt\` so it is clear which message you are replying to. NEVER output NO_REPLY or end silently.</system_reminder>`,
     });
-    turn.assertLive();
-    applyDispatchHint(deps.db, convId, messages, laneCls.lane, sticky);
+    messages.push(replyReminder);
   }
+  const routeSnapshot = deps.router.snapshotRoute(speaker.id, scenario);
 
-  const { loopBrokeEarly, sentState, agg } = await runTurnSteps(deps, {
+  const { loopBrokeEarly, sentState, agg, allToolsReadOnly } = await runTurnSteps(deps, {
     conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId, turn, turnOpts,
     messages, scenario, prefixCacheScenario: shareParentPrefixForAutomation ? undefined : scenario,
     shareParentPrefixForAutomation,
     ephemeralTailHash,
-    routeSnapshot, dualBrainEnabled, lastUserPromptText, isHiddenTurn, isSilenceAllowedTurn,
+    routeSnapshot, lastUserPromptText, isHiddenTurn, isSilenceAllowedTurn,
   });
+  if (turnOpts?.turnOutcome) {
+    turnOpts.turnOutcome.allToolsReadOnly = allToolsReadOnly;
+  }
 
   finishBotTurn(deps, {
     conversation, userId, signal, loopBrokeEarly, isHiddenTurn, isCron: turnOpts?.role === 'automation',

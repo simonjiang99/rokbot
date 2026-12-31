@@ -209,6 +209,10 @@ interface UiState {
   pendingJumpSeq: number;
   composerSuggestionsVisible: boolean;
   suggestionsDisplayStyle: 'popover' | 'strip';
+  /** Master switch from host suggestions settings (`enabled`). */
+  suggestionsEnabled: boolean;
+  /** Host setting `runningChipsEnabled`: show the quick-actions bar while a bot is running. */
+  runningChipsEnabled: boolean;
   botColorInChatEnabled: boolean;
   streamingReplies: boolean;
   defaultBotAvatarStyle: BotAvatarStyleId;
@@ -279,6 +283,8 @@ interface UiState {
   setPendingJumpEntryId: (entryId: string | null) => void;
   setComposerSuggestionsVisible: (visible: boolean) => void;
   setSuggestionsDisplayStyle: (style: 'popover' | 'strip') => void;
+  setSuggestionsEnabled: (enabled: boolean) => void;
+  setRunningChipsEnabled: (enabled: boolean) => void;
   setBotColorInChatEnabled: (enabled: boolean) => void;
   setStreamingReplies: (enabled: boolean) => void;
   setDefaultBotAvatarStyle: (style: BotAvatarStyleId) => void;
@@ -335,6 +341,16 @@ function readStoredBotColorInChat(): boolean {
     return v === '1' || v === 'true';
   } catch {
     return false;
+  }
+}
+
+function readStoredBoolFlag(key: string, fallback: boolean): boolean {
+  try {
+    const v = localStorage.getItem(key);
+    if (v === null) return fallback;
+    return v === '1' || v === 'true';
+  } catch {
+    return fallback;
   }
 }
 
@@ -424,13 +440,19 @@ export const useUiStore = create<UiState>((set, get) => ({
   composerSuggestionsVisible: false,
   suggestionsDisplayStyle: (() => {
     try {
-      return typeof localStorage !== 'undefined' && localStorage.getItem('rokbot.suggestionsDisplayStyle') === 'strip'
-        ? 'strip'
-        : 'popover';
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('rokbot.suggestionsDisplayStyle');
+        return localStorage.getItem('rokbot.suggestionsDisplayStyle.v2') === 'popover'
+          ? 'popover'
+          : 'strip';
+      }
+      return 'strip';
     } catch {
-      return 'popover';
+      return 'strip';
     }
   })(),
+  suggestionsEnabled: readStoredBoolFlag('rokbot.suggestionsEnabled', true),
+  runningChipsEnabled: readStoredBoolFlag('rokbot.runningChipsEnabled', true),
   botColorInChatEnabled: readStoredBotColorInChat(),
   streamingReplies: (() => {
     try {
@@ -610,11 +632,28 @@ export const useUiStore = create<UiState>((set, get) => ({
   setComposerSuggestionsVisible: (composerSuggestionsVisible) => set({ composerSuggestionsVisible }),
   setSuggestionsDisplayStyle: (suggestionsDisplayStyle) => {
     try {
-      localStorage.setItem('rokbot.suggestionsDisplayStyle', suggestionsDisplayStyle);
+      localStorage.removeItem('rokbot.suggestionsDisplayStyle');
+      localStorage.setItem('rokbot.suggestionsDisplayStyle.v2', suggestionsDisplayStyle);
     } catch {
       // ignore
     }
     set({ suggestionsDisplayStyle });
+  },
+  setSuggestionsEnabled: (suggestionsEnabled) => {
+    try {
+      localStorage.setItem('rokbot.suggestionsEnabled', suggestionsEnabled ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    set({ suggestionsEnabled });
+  },
+  setRunningChipsEnabled: (runningChipsEnabled) => {
+    try {
+      localStorage.setItem('rokbot.runningChipsEnabled', runningChipsEnabled ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    set({ runningChipsEnabled });
   },
   setBotColorInChatEnabled: (botColorInChatEnabled) => {
     try {

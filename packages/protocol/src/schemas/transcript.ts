@@ -62,8 +62,10 @@ export const TranscriptAttachmentSchema = z
     height: z.number().nonnegative().optional(),
     peaks: z.array(z.number()).optional(),
     transcript: z.string().optional(),
+    caption: z.string().optional(),
     audioStatus: z.enum(['synthesizing', 'ready', 'failed']).optional(),
     audioError: z.string().optional(),
+    liveStreamUrl: z.string().optional(),
   })
   .passthrough();
 export type TranscriptAttachment = z.infer<typeof TranscriptAttachmentSchema>;
@@ -116,6 +118,7 @@ export const SendMessageTranscriptEntrySchema = z.object({
   ...BaseTranscriptFields,
   kind: z.literal('send-message'),
   streaming: z.boolean().optional(),
+  interjectionTargetId: z.string().optional(),
   message: SendMessagePayloadSchema,
   formResolution: z.record(z.string(), z.unknown()).nullable().optional(),
   credentialResolution: z.record(z.string(), z.unknown()).nullable().optional(),
@@ -344,6 +347,8 @@ export const TurnStartedTranscriptEntrySchema = z.object({
   turnId: z.string().optional(),
   model: z.string().optional(),
   profileId: z.string().optional(),
+  steeredEntryIds: z.array(z.string()).optional(),
+  targetUserSeq: z.number().int().positive().optional(),
 }).passthrough();
 export type TurnStartedTranscriptEntry = z.infer<typeof TurnStartedTranscriptEntrySchema>;
 
@@ -355,6 +360,8 @@ export const TurnEndedTranscriptEntrySchema = z.object({
   status: z.enum(['ok', 'completed', 'error', 'cancelled', 'interrupted']),
   error: z.string().optional(),
   durationMs: z.number().nonnegative().optional(),
+  steeredEntryIds: z.array(z.string()).optional(),
+  targetUserSeq: z.number().int().positive().optional(),
   usage: z
     .object({
       input: z.number().int().nonnegative(),

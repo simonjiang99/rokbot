@@ -153,7 +153,7 @@ export const ADMIN_UI_CAP_MODELS_EVENTS_ROUTING_JS = `
         try {
           var pRes = await api('/model/profiles/' + encodeURIComponent(activeDefProf.id), {
             method: 'PATCH',
-            body: JSON.stringify({ contextWindowTokens: ctxTok, summaryThresholdTokens: sumTok, contextMode: 'manual' })
+            body: JSON.stringify({ contextWindowTokens: ctxTok, summaryThresholdTokens: sumTok })
           });
           if (pRes.config) state.modelResp = Object.assign({}, state.modelResp, pRes);
           if (pRes.syncedCatalogs) state.syncedCatalogs = pRes.syncedCatalogs;
@@ -486,21 +486,6 @@ export const ADMIN_UI_CAP_MODELS_EVENTS_ROUTING_JS = `
     if (saveBotRoutesBtn) saveBotRoutesBtn.onclick = saveRoutingHandler;
     var saveAdaptiveRoutingBtn = document.getElementById('saveAdaptiveRoutingBtn');
     if (saveAdaptiveRoutingBtn) saveAdaptiveRoutingBtn.onclick = saveRoutingHandler;
-
-    var execModeSelect = document.getElementById('executionModeSelect');
-    if (execModeSelect) execModeSelect.onchange = async function () {
-      var mode = this.value === 'single' ? 'single' : 'adaptive';
-      try {
-        state.tenantSettings = await api('/tenant-settings', {
-          method: 'PUT',
-          body: JSON.stringify({ executionMode: mode })
-        });
-        toast(t('已更新默认执行模式：', 'Updated default execution mode: ') + mode, 'success');
-        render();
-      } catch (e) {
-        toast(e.message, 'danger');
-      }
-    };
 
     var loadPromptDetail = async function (role) {
       try {
