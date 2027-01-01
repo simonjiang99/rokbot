@@ -19,6 +19,68 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.13',
+    date: '2027-01-01',
+    highlightsZh: [
+      'Bot 活动面板重设计、自然引用与语音离屏续播（#747、#748）：重设计左下角 Bot 活动面板并过滤过期任务与失效验证摘要；语音条滑出屏幕后继续稳定播放，并将 1:1 replyTo 引用调整为克制自然的真人习惯。',
+      '声明式 HTTP 工具收口、ManageMemory 标签与插件调度（#740、#744、#746）：将声明式 HTTP 工具统一收口至 tools[].handler.op = http.request（保留 httpActions 兼容别名），支持 parameters/description/readOnlyHint 与 schedule.update，并为 ManageMemory 补齐 tags 参数。',
+      '性能、稳定与跨端安全全面打磨（#738、#741–#743、#745）：修复阻塞式 fs open 与 macOS TCC 路径卡顿、用量页缓冲推理 Token 速度失真、内嵌设置 App 目录卡片截断及 iOS 输入框打字乱序/光标跳动；全面加固 KV 前缀稳定性、流式延迟、沙箱隔离、IPC/URL/鉴权与并发竞态。',
+    ],
+    highlightsEn: [
+      'Bot Activity Panel Redesign, Natural Quoting & Off-Screen Voice Playback (#747, #748): Redesigns the bottom-left bot activity panel and filters stale tasks and outdated verification summaries; keeps voice memo playback alive across off-screen scrolling and makes 1:1 replyTo quotes natural like human chat.',
+      'Declarative HTTP Tools, ManageMemory Tags & Schedule Updates (#740, #744, #746): Unifies declarative HTTP tools under tools[].handler.op = http.request (preserving httpActions compatibility), adds parameters/description/readOnlyHint and schedule.update, and adds tags support to ManageMemory.',
+      'Performance, Stability & Cross-Platform Hardening (#738, #741-#743, #745): Fixes blocking fs open and macOS TCC event-loop stalls, buffered reasoning usage token speed distortion, embedded settings app catalog card truncation, and iOS composer text scrambling/caret jumps; hardens KV prefix stability, streaming latency, sandboxing, IPC/URL/auth checks, and concurrency races.',
+    ],
+    items: [
+      {
+        zh: '重设计左下角 Bot 活动面板并过滤过期任务，支持语音条离屏后继续播放（#747、#748）。',
+        en: 'Redesigned bottom-left bot activity panel with stale task filtering and persistent off-screen voice memo playback (#747, #748).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '插件工作台支持 tools[].handler.op = http.request 声明式配置，修复内嵌设置 App 目录卡片截断与用量页 Token 速度失真（#738、#743、#746）。',
+        en: 'Supports declarative tools[].handler.op = http.request editing in Plugin Studio, fixes embedded settings app catalog card truncation, and corrects usage token speeds (#738, #743, #746).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '新增 URL 安全校验、聊天/发件箱竞态修复与桌面端 IPC、回环源/CSRF、唤醒及更新器生命周期加固（#745）。',
+        en: 'Adds strict URL safety validation, chat/outbox race fixes, and Desktop IPC, loopback origin/CSRF, power-wake, and updater lifecycle hardening (#745).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
+    version: '0.3.12',
+    date: '2026-12-31',
+    highlightsZh: [
+      '长会话压缩与记忆连续性升级（#709、#718、#728、#729、#731、#734）：上线全局压缩默认配置与三态 contextMode，按模型窗口比例自动分档压缩阈值并支持回退摘要路由；连续压缩保留 priorSummary 并引入 Anchored Iterative Summarization（结构化持久段 + ADD/SUPERSEDE），同时增强 search_transcripts 对压缩前历史的检索召回。',
+      '/fresh 软归档新话题与全端引用/审批/乐观气泡体验统一（#717、#722、#724、#732）：/fresh 改用 topic_epoch 软归档并支持可选 carrySummary 种子与显式彻底删除；Web、Android 与 iOS 统一切换为 Whisper Hairline 无边框引用回复样式、展示工作线程审批来源，并基于受理写入条目实现乐观气泡精确消解与删除回滚。',
+      '后台调度、Webhook 与桌面/移动端控制打磨（#706、#710、#716、#719、#723、#727、#730、#733）：新增后台工作线程空闲唤醒与 SendToUser.reason、agy-remote 默认运行态与完成自动唤醒、自动化自作用域 Routine 放行、入站 Webhook 自定义认证头、/admin/ ETag/304、溢出工具输出存根回放与 64 KB 语义压缩、桌面端清空快捷键与自定义 CUA 急停键，以及 Android 任务卡片防误触与撤销恢复。',
+    ],
+    highlightsEn: [
+      'Long-Session Compaction & Recall Upgrades (#709, #718, #728, #729, #731, #734): Adds global compaction defaults with tri-state contextMode, scales default thresholds by model context window with summarization route fallback, preserves priorSummary across compactions and introduces Anchored Iterative Summarization (structured sections + ADD/SUPERSEDE), and enhances search_transcripts for pre-compaction recall.',
+      'Soft-Archived Topics & Cross-Client Reply/Approval/Reconciliation Parity (#717, #722, #724, #732): Upgrades /fresh to topic_epoch soft archiving with optional carrySummary seeding and explicit permanent deletion; ships Whisper Hairline borderless quote-reply UI, worker approval source cards, and entry-backed optimistic bubble reconciliation and deletion rollback across Web, Android, and iOS.',
+      'Worker Scheduling, Webhooks & Desktop/Android Hardening (#706, #710, #716, #719, #723, #727, #730, #733): Adds idle-deferred worker wakeups and SendToUser.reason, agy-remote live working status and completion wakeups, self-scoped routine management in automations, custom inbound webhook auth headers, /admin/ ETag/304, spilled-only tool stubs and 64 KB compression, shortcut clearing and configurable CUA emergency stop on Desktop, and Android task tap safeguards with undo/restore.',
+    ],
+    items: [
+      {
+        zh: '支持 /fresh topic_epoch 软归档话题分隔、可选 carrySummary 种子与显式彻底删除（#732）。',
+        en: 'Adds /fresh topic_epoch soft-archived topic dividers, optional carrySummary seeding, and explicit permanent deletion (#732).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '统一切换 Whisper Hairline 无边框引用回复样式，审批卡片展示工作线程来源，并基于受理写入条目精确消解乐观气泡（#717、#722、#724）。',
+        en: 'Ships Whisper Hairline borderless quote-reply UI, worker approval source badges, and entry-backed optimistic bubble reconciliation (#717, #722, #724).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '支持清空桌面端全局快捷键与自定义 CUA 急停快捷键，并新增入站 Webhook 自定义认证头配置（#716、#727）。',
+        en: 'Supports clearing global shortcuts, customizing the CUA emergency stop shortcut, and configuring custom inbound webhook auth headers (#716, #727).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
     version: '0.3.11',
     date: '2026-12-31',
     highlightsZh: [

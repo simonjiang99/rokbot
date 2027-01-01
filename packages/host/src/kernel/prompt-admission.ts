@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { HostDatabase } from '../storage/db.js';
+import { sanitizeTranscriptEntryForRead } from '../storage/db-helpers.js';
 import { conflict, HttpError } from '../util/http.js';
 import { sha256Hex, uuid } from '../util/ids.js';
 import type { AutomationRunContext } from './scheduler/types.js';
@@ -23,12 +24,40 @@ export interface SendPromptInput {
 }
 
 type Attachment = { file_path: string; file_name: string };
-type Acceptance = { accepted: true };
+type Acceptance = { accepted: true; entries?: TolerantTranscriptEntry[] };
+
+function loadAdmittedEntries(db: HostDatabase, agentId: string, clientNonce: string): TolerantTranscriptEntry[] {
+  const rows = db.db.prepare(
+    "SELECT payload_json FROM transcript_entries WHERE agent_id = ? AND client_nonce = ? AND kind IN ('message', 'user-attachment') AND branched = 0 ORDER BY seq ASC",
+  ).all(agentId, clientNonce) as Array<{ payload_json: string }>;
+  const entries: TolerantTranscriptEntry[] = [];
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.payload_json) as TolerantTranscriptEntry;
+      entries.push(sanitizeTranscriptEntryForRead(parsed));
+    } catch {
+      // Skip malformed rows instead of failing the whole acknowledgement.
+    }
+  }
+  return entries;
+}
 
 // Fixed field order and effective filenames make explicitly supplied defaults
 // equivalent to omitted fields. Agent and owner are part of the database key.
 function fingerprint(prompt: string, attachments: Attachment[], replyTo?: string, direct = false): string {
   return sha256Hex(JSON.stringify([prompt, attachments, replyTo || null, direct]));
+}
+
+function parseStoredAcceptance(responseJson: string): Acceptance {
+  try {
+    const parsed = JSON.parse(responseJson) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ...(parsed as Record<string, unknown>), accepted: true } as Acceptance;
+    }
+  } catch {
+    // Fall back to canonical acceptance envelope when persisted JSON is malformed.
+  }
+  return { accepted: true };
 }
 
 function legacyFingerprint(db: HostDatabase, agentId: string, nonce: string): string | null {
@@ -39,9 +68,22 @@ function legacyFingerprint(db: HostDatabase, agentId: string, nonce: string): st
   let prompt: string | undefined;
   let replyTo: string | undefined;
   for (const row of rows) {
-    const entry = JSON.parse(row.payload_json);
+    let entry: {
+      kind?: unknown;
+      file_path?: string;
+      file_name?: string;
+      replyTo?: string;
+      role?: unknown;
+      content?: string;
+    };
+    try {
+      entry = JSON.parse(row.payload_json);
+    } catch {
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
     if (entry.kind === 'user-attachment') {
-      attachments.push({ file_path: entry.file_path, file_name: entry.file_name });
+      attachments.push({ file_path: entry.file_path ?? '', file_name: entry.file_name ?? '' });
       if (replyTo === undefined && typeof entry.replyTo === 'string' && entry.replyTo.trim()) {
         replyTo = entry.replyTo.trim();
       }
@@ -80,7 +122,12 @@ export function admitPrompt(db: HostDatabase, ledger: PendingWorkLedger, input: 
         db.db.prepare('UPDATE send_nonces SET payload_fingerprint = ? WHERE user_id = ? AND client_nonce = ? AND agent_id = ?')
           .run(digest, userId, clientNonce, agentId);
       }
-      return { response: JSON.parse(existing.response_json) as Acceptance, dispatch: null };
+      const stored = parseStoredAcceptance(existing.response_json);
+      const replayedEntries = loadAdmittedEntries(db, agentId, clientNonce);
+      return {
+        response: replayedEntries.length ? { ...stored, entries: replayedEntries } : stored,
+        dispatch: null,
+      };
     }
 
     const now = Date.now();
@@ -115,17 +162,23 @@ export function admitPrompt(db: HostDatabase, ledger: PendingWorkLedger, input: 
       db.setJsonScope(`draft:${userId}:${agentId}`, { agentId, text: '', replyTo: null, updatedAtMs: now }, { requireWrite: true });
     }
     const pending = ledger.stageAdmittedTurn(agentId, userId, promptText, now);
-    return { response, dispatch: { agent, promptText, appended, createdUserEntry, updated, now, pending } };
+    const admittedResponse: Acceptance = appended.length
+      ? { ...response, entries: appended.map(sanitizeTranscriptEntryForRead) }
+      : response;
+    return { response: admittedResponse, dispatch: { agent, promptText, appended, createdUserEntry, updated, now, pending } };
   }).immediate();
   admitted.dispatch?.pending.commit();
   return admitted;
 }
 
-export function promptAcceptanceStatus(db: HostDatabase, clientNonce: string, userId: string, agentId?: string) {
+export function promptAcceptanceStatus(db: HostDatabase, clientNonce: string, userId: string, agentId?: string): Acceptance | null {
   const rows = db.db.prepare(`
-    SELECT n.response_json FROM send_nonces n JOIN agents a ON a.id = n.agent_id AND a.owner_user_id = n.user_id
+    SELECT n.agent_id, n.response_json FROM send_nonces n JOIN agents a ON a.id = n.agent_id AND a.owner_user_id = n.user_id
     WHERE n.user_id = ? AND n.client_nonce = ? ${agentId ? 'AND n.agent_id = ?' : ''} LIMIT 2
-  `).all(userId, clientNonce, ...(agentId ? [agentId] : [])) as Array<{ response_json: string }>;
+  `).all(userId, clientNonce, ...(agentId ? [agentId] : [])) as Array<{ agent_id: string; response_json: string }>;
   if (rows.length > 1) throw conflict('clientNonce matches multiple agents. Specify agentId.');
-  return rows[0] ? JSON.parse(rows[0].response_json) as Acceptance : null;
+  if (!rows[0]) return null;
+  const stored = parseStoredAcceptance(rows[0].response_json);
+  const entries = loadAdmittedEntries(db, rows[0].agent_id, clientNonce);
+  return entries.length ? { ...stored, entries } : stored;
 }

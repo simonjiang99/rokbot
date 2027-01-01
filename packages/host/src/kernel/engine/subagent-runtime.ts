@@ -13,6 +13,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import type { WorkerOutcomeReason } from '@rokbot/protocol';
 
 export const STOPPED_RESULT = 'The subagent was stopped before it finished.';
 const MAX_COMPLETED_PER_PARENT = 50;
@@ -45,14 +46,17 @@ export interface SubagentRecord {
   voiceCallId?: string;
   peerDelegation?: PeerDelegationMeta;
   requireParentReport?: boolean;
+  notifyOnComplete?: boolean;
   targetUserEntryId?: string;
   targetUserSeq?: number;
   targetUserPrompt?: string;
+  originRequestIds?: string[];
 }
 
 export interface SubagentOutcome {
   id: string;
   status: Exclude<SubagentStatus, 'running'>;
+  statusHint?: WorkerOutcomeReason;
   result: string;
   error?: string;
   stepsCompleted: number;
@@ -78,9 +82,11 @@ export interface SubagentRegisterParams {
   voiceCallId?: string;
   peerDelegation?: PeerDelegationMeta;
   requireParentReport?: boolean;
+  notifyOnComplete?: boolean;
   targetUserEntryId?: string;
   targetUserSeq?: number;
   targetUserPrompt?: string;
+  originRequestIds?: string[];
 }
 
 export type SubagentExecutor = (ctx: SubagentExecutionContext) => Promise<{
@@ -88,6 +94,7 @@ export type SubagentExecutor = (ctx: SubagentExecutionContext) => Promise<{
   result: string;
   error?: string;
   aborted?: boolean;
+  statusHint?: WorkerOutcomeReason;
 }>;
 
 export class SubagentRuntime {
@@ -125,9 +132,11 @@ export class SubagentRuntime {
       ...(params.voiceCallId ? { voiceCallId: params.voiceCallId } : {}),
       ...(params.peerDelegation ? { peerDelegation: params.peerDelegation } : {}),
       ...(params.requireParentReport ? { requireParentReport: true } : {}),
+      ...(params.notifyOnComplete ? { notifyOnComplete: true } : {}),
       ...(params.targetUserEntryId ? { targetUserEntryId: params.targetUserEntryId } : {}),
       ...(params.targetUserSeq ? { targetUserSeq: params.targetUserSeq } : {}),
       ...(params.targetUserPrompt ? { targetUserPrompt: params.targetUserPrompt } : {}),
+      ...(params.originRequestIds?.length ? { originRequestIds: params.originRequestIds } : {}),
     };
 
     this.registry.set(id, record);
@@ -148,7 +157,7 @@ export class SubagentRuntime {
       },
     };
 
-    let rawPromise: Promise<{ ok: boolean; result: string; error?: string; aborted?: boolean }>;
+    let rawPromise: ReturnType<SubagentExecutor>;
     try {
       rawPromise = executor(ctx);
     } catch (err) {
@@ -174,6 +183,7 @@ export class SubagentRuntime {
             return this.settle(record, {
               id,
               status: 'done',
+              ...(res.statusHint ? { statusHint: res.statusHint } : {}),
               result: res.result,
               stepsCompleted: record.stepsCompleted,
               durationMs,
@@ -182,6 +192,7 @@ export class SubagentRuntime {
           return this.settle(record, {
             id,
             status: 'error',
+            statusHint: 'failed',
             result: res.result,
             error: res.error ?? 'Subagent execution failed',
             stepsCompleted: record.stepsCompleted,
@@ -204,6 +215,7 @@ export class SubagentRuntime {
           return this.settle(record, {
             id,
             status: 'error',
+            statusHint: 'failed',
             result: '',
             error: msg,
             stepsCompleted: record.stepsCompleted,

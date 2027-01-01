@@ -225,10 +225,26 @@ public final class ChatViewModel {
     private var lastPartialTranscript: String = ""
 
     // Composer & drafts
+    public private(set) var composerExternalRevision: Int = 0
+    private var isSyncingComposerTextFromEditor: Bool = false
+
     public var composerText: String = "" {
         didSet {
+            if !isSyncingComposerTextFromEditor {
+                composerExternalRevision &+= 1
+            }
             let oldVal = oldValue
             onComposerTextChanged(previousText: oldVal)
+        }
+    }
+
+    /// Updates `composerText` from the native UITextView editor without bumping
+    /// `composerExternalRevision`, avoiding stale SwiftUI writebacks during typing or IME composition.
+    public func updateComposerTextFromEditor(_ nextText: String) {
+        isSyncingComposerTextFromEditor = true
+        defer { isSyncingComposerTextFromEditor = false }
+        if composerText != nextText {
+            composerText = nextText
         }
     }
     public var quote: DraftQuote? {
@@ -348,6 +364,7 @@ public final class ChatViewModel {
     private let http: RokBotHTTPClient
     private let store: PersistenceStore
     private var hostId: String = ""
+    private var chatListenerToken: UUID?
     private var lastViewedAtOnOpen: Double = 0
     private var explicitManualUnreadEntryId: String? = nil
     private var draftSaveTask: Task<Void, Never>?
@@ -650,16 +667,22 @@ public final class ChatViewModel {
             computeFirstNewDivider()
         }
 
-        session.registerChatListeners(
+        chatListenerToken = session.registerChatListeners(
             transcript: { [weak self] event in
                 self?.handleSSE(event)
             },
-            extras: { _ in }
+            extras: { _ in },
+            refreshTail: { [weak self] in
+                guard let self else { return }
+                Task { @MainActor in
+                    await self.refreshTailOnResume()
+                }
+            },
+            optimisticVoiceReceipt: { [weak self] targetAgentId, receipt in
+                guard let self, targetAgentId == self.agentId else { return }
+                self.appendOptimisticVoiceCallReceipt(receipt)
+            }
         )
-        session.onOptimisticVoiceReceiptCreated = { [weak self] targetAgentId, receipt in
-            guard let self, targetAgentId == self.agentId else { return }
-            self.appendOptimisticVoiceCallReceipt(receipt)
-        }
 
         // Launch server window fetch immediately in parallel with disk cache/draft/outbox hydration.
         async let initialWindowTask: Void = loadInitialWindow()
@@ -753,8 +776,10 @@ public final class ChatViewModel {
         }
         flushDraftSaveSync()
         flushTailSaveNow()
-        session.clearChatListeners()
-        session.onOptimisticVoiceReceiptCreated = nil
+        if let token = chatListenerToken {
+            session.clearChatListeners(token: token)
+            chatListenerToken = nil
+        }
         completionTask?.cancel()
         suggestionDebounceTask?.cancel()
         suggestionBusyRetryTask?.cancel()
@@ -833,6 +858,21 @@ public final class ChatViewModel {
         }
     }
 
+    public static func shouldReconcileOptimisticEntry(
+        local: TranscriptEntry,
+        incoming: TranscriptEntry
+    ) -> Bool {
+        guard let nonce = local.clientNonce, !nonce.isEmpty, incoming.clientNonce == nonce else {
+            return false
+        }
+        let localHasText = !(local.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if localHasText {
+            return incoming.kind == "message" && incoming.role == "user"
+        }
+        return incoming.kind == "user-attachment"
+            || (incoming.kind == "message" && incoming.role == "user")
+    }
+
     public static func mergeRefreshedWindow(
         existing: [TranscriptEntry],
         fresh: [TranscriptEntry],
@@ -894,13 +934,23 @@ public final class ChatViewModel {
             return (cid?.isEmpty == false) ? cid : nil
         })
         let preservedLocal = existingLocal.filter { local in
-            let nonceUnreconciled = (local.clientNonce?.isEmpty != false) || !serverNonces.contains(local.clientNonce!)
-            let localCallId = local.voiceCallReceipt?.callId ?? local.call?.callId
-            let callUnreconciled = !local.id.hasPrefix("local-call-") || (localCallId?.isEmpty != false) || !serverCallIds.contains(localCallId!)
             let isLive = local.localSendStatus != nil
                 || (entryRevisions[local.id] ?? 0) > fetchStartRevision
                 || ((local.clientNonce?.isEmpty == false) && inFlightNonces.contains(local.clientNonce!))
-            return nonceUnreconciled && callUnreconciled && isLive
+            guard isLive else { return false }
+            if local.id.hasPrefix("local-call-") {
+                let nonceUnreconciled = (local.clientNonce?.isEmpty != false) || !serverNonces.contains(local.clientNonce!)
+                let localCallId = local.voiceCallReceipt?.callId ?? local.call?.callId
+                let callUnreconciled = (localCallId?.isEmpty != false) || !serverCallIds.contains(localCallId!)
+                return nonceUnreconciled && callUnreconciled
+            }
+            if local.id.hasPrefix("local-") || local.localSendStatus != nil {
+                return !mergedServer.contains {
+                    Self.shouldReconcileOptimisticEntry(local: local, incoming: $0)
+                }
+            }
+            let nonceUnreconciled = (local.clientNonce?.isEmpty != false) || !serverNonces.contains(local.clientNonce!)
+            return nonceUnreconciled
         }
 
         var finalMap: [String: TranscriptEntry] = [:]
@@ -1060,7 +1110,7 @@ public final class ChatViewModel {
                 self.sendTasks.removeValue(forKey: nonce)
             }
             do {
-                _ = try await self.http.sendPrompt(
+                let result = try await self.http.sendPromptWithResult(
                     agentId: self.agentId,
                     clientNonce: nonce,
                     prompt: finalPrompt,
@@ -1068,7 +1118,12 @@ public final class ChatViewModel {
                     attachmentNames: attNames,
                     replyTo: prevQuote?.entryId
                 )
-                self.recordEntryRevision(optimistic.id)
+                for entry in result.entries {
+                    self.upsertTranscriptEntry(entry)
+                }
+                if self.entries.contains(where: { $0.id == optimistic.id }) {
+                    self.recordEntryRevision(optimistic.id)
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -1219,9 +1274,8 @@ public final class ChatViewModel {
         }
 
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
-        let dataCopy = data
         let writeTask = Task.detached(priority: .userInitiated) {
-            try? dataCopy.write(to: tempURL)
+            try data.write(to: tempURL, options: .atomic)
         }
 
         let id = UUID().uuidString
@@ -1241,9 +1295,74 @@ public final class ChatViewModel {
         scheduleDraftSave()
 
         uploadTasks[id] = Task { [weak self] in
-            await writeTask.value
+            do {
+                try await writeTask.value
+            } catch {
+                await MainActor.run {
+                    if let idx = self?.attachments.firstIndex(where: { $0.id == id }) {
+                        self?.attachments[idx].error = L10n.t("本地文件不可用", "Local file unavailable")
+                    }
+                }
+                return
+            }
             guard let self else { return }
-            await self.performUpload(id: id, uploadId: uploadId, safeName: safeName, data: data)
+            await self.performUpload(id: id, uploadId: uploadId, safeName: safeName, fileURL: tempURL)
+        }
+    }
+
+    /// Streams an attachment directly from a disk file URL without loading the full file into RAM.
+    public func addAttachment(fileURL: URL, filename: String, mimeType: String, copyToTemp: Bool = true) {
+        if attachments.count >= Self.maxAttachments {
+            session.showToast(L10n.t("最多可添加 \(Self.maxAttachments) 个附件", "Maximum \(Self.maxAttachments) attachments"))
+            return
+        }
+        let safeName = RokBotHTTPClient.sanitizeFilename(filename)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            session.showToast(L10n.t("本地文件不可用", "Local file unavailable"))
+            return
+        }
+        let sizeInt64 = sizeNum.int64Value
+        do {
+            try RokBotHTTPClient.validateUploadSize(filename: safeName, byteCount: sizeInt64)
+        } catch {
+            session.showToast(error.localizedDescription)
+            return
+        }
+
+        let targetURL: URL
+        if copyToTemp {
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
+            do {
+                try FileManager.default.copyItem(at: fileURL, to: dest)
+                targetURL = dest
+            } catch {
+                session.showToast(L10n.t("本地文件不可用", "Local file unavailable"))
+                return
+            }
+        } else {
+            targetURL = fileURL
+        }
+
+        let id = UUID().uuidString
+        let uploadId = UUID().uuidString
+        let item = ComposerAttachment(
+            id: id,
+            localPath: targetURL.path,
+            name: safeName,
+            mimeType: mimeType,
+            sizeBytes: Int(clamping: sizeInt64),
+            uploadId: uploadId,
+            progress: 0.0,
+            committedPath: nil,
+            error: nil
+        )
+        attachments.append(item)
+        scheduleDraftSave()
+
+        uploadTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            await self.performUpload(id: id, uploadId: uploadId, safeName: safeName, fileURL: targetURL)
         }
     }
 
@@ -1252,7 +1371,7 @@ public final class ChatViewModel {
         let att = attachments[idx]
         guard !att.isUploaded else { return }
         let fileURL = URL(fileURLWithPath: att.localPath)
-        guard let data = try? Data(contentsOf: fileURL) else {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
             attachments[idx].error = L10n.t("本地文件不可用", "Local file unavailable")
             return
         }
@@ -1264,17 +1383,17 @@ public final class ChatViewModel {
         let safeName = att.name
         uploadTasks[id] = Task { [weak self] in
             guard let self else { return }
-            await self.performUpload(id: id, uploadId: newUploadId, safeName: safeName, data: data)
+            await self.performUpload(id: id, uploadId: newUploadId, safeName: safeName, fileURL: fileURL)
         }
     }
 
-    private func performUpload(id: String, uploadId: String, safeName: String, data: Data) async {
+    private func performUpload(id: String, uploadId: String, safeName: String, fileURL: URL) async {
         do {
             let committed = try await http.uploadAttachmentChunked(
                 agentId: agentId,
                 uploadId: uploadId,
                 filename: safeName,
-                data: data
+                fileURL: fileURL
             ) { progress in
                 await MainActor.run {
                     if let idx = self.attachments.firstIndex(where: { $0.id == id }) {
@@ -1564,9 +1683,21 @@ public final class ChatViewModel {
                     try? await store.saveTail(entries.filter { $0.localSendStatus == nil }, hostId: hostId, agentId: agentId)
                 }
             } catch {
-                entries = backup
-                for id in remoteIds {
-                    recordEntryRevision(id)
+                let currentIds = Set(entries.map(\.id))
+                let missing = backup.filter { deleteSet.contains($0.id) && !currentIds.contains($0.id) }
+                for item in missing.reversed() {
+                    if let idx = backup.firstIndex(where: { $0.id == item.id }),
+                       let next = backup[(idx + 1)...].first(where: { candidate in
+                           entries.contains(where: { $0.id == candidate.id })
+                       }),
+                       let insertAt = entries.firstIndex(where: { $0.id == next.id }) {
+                        entries.insert(item, at: insertAt)
+                    } else {
+                        entries.append(item)
+                    }
+                }
+                for item in missing {
+                    recordEntryRevision(item.id)
                 }
                 session.showToast(error.localizedDescription)
             }
@@ -1988,13 +2119,21 @@ public final class ChatViewModel {
                 callId: callId
             )
             guard let b64 = resp.resolvedAudioBase64, let data = Data(base64Encoded: b64) else {
-                replayingTurnId = nil
+                if replayingTurnId == turnId {
+                    replayingTurnId = nil
+                }
                 session.showToast(L10n.t("无法回放此语音片段", "Unable to replay voice turn"))
                 return
             }
-            try audioHelper.playAudioData(data)
+            try audioHelper.playAudioData(data, onFinished: { [weak self] in
+                if self?.replayingTurnId == turnId {
+                    self?.replayingTurnId = nil
+                }
+            })
         } catch {
-            replayingTurnId = nil
+            if replayingTurnId == turnId {
+                replayingTurnId = nil
+            }
             session.showToast(error.localizedDescription)
         }
     }
@@ -2455,8 +2594,9 @@ public final class ChatViewModel {
             let localVoiceCalls = entries.filter { $0.id.hasPrefix("local-call-") && $0.voiceCallReceipt != nil }
             entries = filteredList
             reconcileToolResults()
+            let serverEntries = filteredList.filter { !$0.id.hasPrefix("local-") }
             for item in localFailed {
-                if let nonce = item.clientNonce, filteredList.contains(where: { $0.clientNonce == nonce }) {
+                if serverEntries.contains(where: { Self.shouldReconcileOptimisticEntry(local: item, incoming: $0) }) {
                     continue
                 }
                 entries.append(item)
@@ -2578,10 +2718,13 @@ public final class ChatViewModel {
             dismissedSuggestionKey = nil
         }
 
-        // Reconcile optimistic bubble by clientNonce
-        if let nonce = entry.clientNonce,
-           let localIdx = entries.firstIndex(where: { $0.localSendStatus != nil && $0.clientNonce == nonce }) {
-            entries.remove(at: localIdx)
+        // Reconcile optimistic bubble by exact clientNonce/kind match
+        if entry.clientNonce != nil {
+            entries.removeAll { local in
+                !local.id.hasPrefix("local-call-")
+                    && (local.localSendStatus != nil || local.id.hasPrefix("local-") || local.id.hasPrefix("outbox-"))
+                    && Self.shouldReconcileOptimisticEntry(local: local, incoming: entry)
+            }
         }
 
         // Reconcile optimistic voice call receipt by callId

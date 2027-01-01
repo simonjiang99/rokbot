@@ -81,7 +81,7 @@ import {
 } from './context-observations.js';
 import { WorkerActivity, VoiceActivity } from './worker-activity.js';
 import { WebhookDispatcher, type WebhookEventName } from './webhooks.js';
-import { ToolResultPublisher } from './tool-results.js';
+import { ToolResultPublisher, toolResultCompressorFrom, type ToolResultCompressor } from './tool-results.js';
 import { TurnAttachments, type VisionFrame, type AttachmentReader } from './turn-attachments.js';
 import { ChatHistory } from './chat-history.js';
 import { SummaryStreams } from './summary-streams.js';
@@ -250,8 +250,12 @@ export class AgentKernel {
         return [];
       }
     };
+    const pluginEngine = getPluginEngine(db);
+    if (connectors) {
+      pluginEngine.attachConnectorsManager(connectors);
+    }
     this.memoryManager = new MemoryRuntimeManager({
-      db, bus, pluginEngine: getPluginEngine(db), connectorsManager: connectors, getVaultPlaintexts, fetchImpl,
+      db, bus, pluginEngine, connectorsManager: connectors, getVaultPlaintexts, fetchImpl,
     });
     this.memoryExtractor = new MemoryExtractionController({
       db, bus, memoryEngine: this.memoryEngine, memoryManager: this.memoryManager, getVaultPlaintexts, fetchImpl,
@@ -265,7 +269,12 @@ export class AgentKernel {
     this.idleCompaction = createIdleCompaction({
       db, router, turns: this.turns, toolSpills: this.toolSpills,
       observations: this.observations, memoryExtractor: this.memoryExtractor,
-      compactIfNeeded: (args) => this.compactor.compactIfNeeded(args),
+      compactIfNeededAsync: (args) => this.compactor.compactIfNeededAsync({
+        ...args,
+        useLlm: !this.isDemoLlmMode(),
+        warmPrefix: this.isDemoLlmMode() ? undefined : this.buildWarmCompactionPrefix(args.agentId),
+        streamSummaryFn: (p) => this.summaries.streamSummaryText(p),
+      }),
       invalidateSentPrefixState: (id) => this.invalidateSentPrefixState(id),
       compactIdleWorkersForAgent: (...args) => this.compactIdleWorkersForAgent(...args),
     });
@@ -286,6 +295,8 @@ export class AgentKernel {
       idleCompaction: this.idleCompaction, workerResourceLock: this.workerResourceLock,
       toolSpills: this.toolSpills, observations: this.observations,
       workerActivity: this.workerActivity, voiceActivity: this.voiceActivity,
+      turns: this.turns,
+      getLastUserMessageAtMs: (id) => this.backgroundWakeups.getLastUserTurnAtMs(id),
       syncActiveProgress: (...args) => this.syncActiveProgress(...args),
       runHiddenTurn: (...args) => this.runHiddenTurn(...args),
     });
@@ -393,6 +404,18 @@ export class AgentKernel {
     this.turnAttachments = new TurnAttachments({
       db, boxManager, attachments,
     });
+    const origWithBoxClientRetry = this.tools.withBoxClientRetry.bind(this.tools);
+    this.tools.withBoxClientRetry = async (agentId, userId, fn) => {
+      await this.turnAttachments.awaitPendingBoxSync(agentId);
+      return origWithBoxClientRetry(agentId, userId, fn);
+    };
+    const origToolExecute = this.tools.execute.bind(this.tools);
+    this.tools.execute = async (agentId, userId, toolName, args, opts) => {
+      if (toolName === 'ListAttachments' || toolName.startsWith('box_') || toolName === 'await_shell') {
+        await this.turnAttachments.awaitPendingBoxSync(opts?.conversationAgentId ?? agentId, opts?.signal);
+      }
+      return origToolExecute(agentId, userId, toolName, args, opts);
+    };
     this.history = new ChatHistory({
       db, router, boxManager, prompts: this.prompts, tools: this.tools, planMode: this.planMode,
       workingState: this.workingState,
@@ -489,11 +512,15 @@ export class AgentKernel {
         this.connectors?.recordAudit(audit);
       },
     });
+    const streamCompress = toolResultCompressorFrom((p) => this.summaries.streamSummaryText(p));
+    // Demo mode streams canned text, so only a real model may compress tool output.
+    const compressToolResult: ToolResultCompressor = async (input) => this.isDemoLlmMode() ? null : streamCompress(input);
     this.toolBatchDeps = {
       boxManager, db, bus, connectors, router,
       autoReviewCache: this.autoReviewCache, toolJournal: this.toolJournal, turnSteer: this.turnSteer,
       history: this.history, pendingWorkLedger: this.pendingWorkLedger, results: this.results,
       toolSpills: this.toolSpills, workingState: this.workingState,
+      compressToolResult,
       approvals: this.approvals, pendingBatches: this.pendingBatches,
       publishToolArtifacts: (...args) => this.publishToolArtifacts(...args),
       prewarmHeicForToolResult: (result) => this.turnAttachments.prewarmHeicForToolResult(result),
@@ -506,6 +533,7 @@ export class AgentKernel {
       summarizer: this.summarizer, contextCacheTracker: this.contextCacheTracker, toolSpills: this.toolSpills,
       workingState: this.workingState, autoReviewCache: this.autoReviewCache,
       isDemoLlmMode: () => this.isDemoLlmMode(),
+      compressToolResult,
       getSentPrefixState: (...args) => this.getSentPrefixState(...args),
       resolvePromptBoxEnv: (...args) => this.resolvePromptBoxEnv(...args),
       syncActiveProgress: (...args) => this.syncActiveProgress(...args),
@@ -670,7 +698,7 @@ export class AgentKernel {
     return this.agentMessages.sendAgentMessage(params);
   }
 
-  sendPrompt(input: SendPromptInput): { accepted: true } {
+  sendPrompt(input: SendPromptInput): { accepted: true; entries?: TolerantTranscriptEntry[] } {
     return dispatchPrompt({
       db: this.db, bus: this.bus, turns: this.turns,
       pendingWorkLedger: this.pendingWorkLedger, turnSteer: this.turnSteer,
@@ -729,7 +757,10 @@ export class AgentKernel {
       role?: PromptRole; isOnboarding?: boolean; proactiveTurn?: boolean; resumeAttempts?: number; groupSpeakerIds?: string[];
       recoveredEntries?: PendingWorkEntry[]; contextNotice?: boolean; backgroundJobId?: string;
       automationRun?: AutomationRunContext; approvalExpiredFallback?: boolean;
-      targetUserSeq?: number; targetUserEntryId?: string; requireVisibleReply?: boolean;
+      targetUserSeq?: number; targetUserEntryId?: string;
+      originRequestIds?: string[]; originSubagentIds?: string[];
+      requireVisibleReply?: boolean;
+      sourceActivityIds?: string[];
     } = {},
   ): Promise<void> {
     queueHiddenTurn({
@@ -738,7 +769,7 @@ export class AgentKernel {
     }, agentId, userId, promptText, opts);
   }
 
-  getPromptAcceptanceStatus(clientNonce: string, userId: string, agentId?: string): { accepted: boolean } | null {
+  getPromptAcceptanceStatus(clientNonce: string, userId: string, agentId?: string): { accepted: boolean; entries?: TolerantTranscriptEntry[] } | null {
     return promptAcceptanceStatus(this.db, clientNonce, userId, agentId);
   }
 
@@ -760,6 +791,7 @@ export class AgentKernel {
     this.cancelScheduledGoalRound(agentId);
     this.subagents.abortAllForConversation(agentId, 'Parent run interrupted');
     this.summarizer.abortForAgent(agentId);
+    this.idleCompaction.abortAgent(agentId);
     void drainPendingWrites(this.checkpointWrites);
     // Expire the interrupted conversation's cards without running the denial follow-up.
     const pending = this.db.db.prepare(
@@ -801,6 +833,15 @@ export class AgentKernel {
       if (!hasRunningJobs) this.backgroundWakeups.flushPending(agentId);
     }
     await this.turns.drain(agentId);
+    if (this.workerCompletion.hasPendingWakeup(agentId)) {
+      const hasRunningWorkers = this.subagents
+        .listSubagents(agentId)
+        .some((w) => w.conversationAgentId === agentId && w.status === 'running');
+      if (!hasRunningWorkers) {
+        this.workerCompletion.flushReadyForDrain(agentId);
+        await this.turns.drain(agentId);
+      }
+    }
   }
 
   private executeTurn(
@@ -810,6 +851,7 @@ export class AgentKernel {
     regeneratedFromEntryId?: string,
     turnOpts?: TurnOptions,
   ): Promise<void> {
+    this.idleCompaction.abortAgent(agentId);
     if (!turnOpts?.hiddenPrompt) {
       this.backgroundWakeups.noteUserTurn(agentId);
     }
@@ -832,7 +874,7 @@ export class AgentKernel {
       db: this.db, bus: this.bus, router: this.router, push: this.push, turns: this.turns,
       pendingWorkLedger: this.pendingWorkLedger, onboardingInFlight: this.onboardingInFlight,
       groupTurns: this.groupTurns, results: this.results, lastObservedContext: this.lastObservedContext,
-      compactor: this.compactor, memoryExtractor: this.memoryExtractor, summaries: this.summaries,
+      compactor: this.compactor, memoryExtractor: this.memoryExtractor, idleCompaction: this.idleCompaction, summaries: this.summaries,
       runBotLoop: (...args) => this.runBotLoop(...args),
       isAgentAlive: (id) => this.isAgentAlive(id), isAgentGoneForeignKeyError,
       syncActiveProgress: (id) => this.syncActiveProgress(id),
@@ -869,7 +911,7 @@ export class AgentKernel {
     maxContextTokens: number, signal: AbortSignal, scope: string, retentionMs: number,
     compactionSeq = 0,
   ) {
-    await this.turnAttachments.prewarmHeicForMessages(messages);
+    await this.turnAttachments.prewarmHeicForMessages(messages, { previous, compactionSeq, signal });
     return planRequestContext(this.contextCacheTracker, this.toolSpills, agentId, messages, previous,
       maxContextTokens, signal, scope, retentionMs, compactionSeq);
   }
@@ -879,23 +921,31 @@ export class AgentKernel {
   }
 
   /** A new transcript or deletion ends the compaction window. Routine prefix
-   * invalidation (including compaction itself) must preserve the rate limit. */
-  resetAgentRuntime(agentId: string, opts: { deleted?: boolean } = {}): void {
+   * invalidation (including compaction itself) must preserve the rate limit.
+   * Opening a new topic (`topicReset`) clears prefix/compaction caches while
+   * preserving active working state, sticky routes, and background continuations. */
+  resetAgentRuntime(agentId: string, opts: { deleted?: boolean; topicReset?: boolean } = {}): void {
     this.invalidateSentPrefixState(agentId);
     this.compactTimestamps.delete(agentId);
-    this.workerCompletion.cancelWakeup(agentId);
-    this.backgroundWakeups.cancelAgent(agentId);
-    this.agentMessages.invalidateAgent(agentId);
+    this.summarizer.abortForAgent(agentId);
+    this.idleCompaction.abortAgent(agentId);
+    if (!opts.topicReset) {
+      this.subagents.abortAllForConversation(agentId, opts.deleted ? 'Agent deleted' : 'Agent runtime reset');
+      this.memoryExtractor.pruneAgent(agentId);
+      this.workerCompletion.cancelWakeup(agentId);
+      this.backgroundWakeups.cancelAgent(agentId);
+      this.agentMessages.invalidateAgent(agentId);
+      this.lastStickyWorkerByConv.delete(agentId);
+      this.voiceActivity.lastStickyVoiceWorkerByConv.delete(agentId);
+      this.voiceActivity.voiceDispatchedAgents.delete(agentId);
+      this.voiceActivity.recentVoiceWorkerOutcomesByAgent.delete(agentId);
+      this.router.clearAgentPins(agentId);
+    }
     this.idleCompaction.forgetAgent(agentId);
     this.lastObservedContext.delete(agentId);
     this.observations.lastMicroCompactionByAgent.delete(agentId);
     this.observations.lastForkParityByAgent.delete(agentId);
-    this.lastStickyWorkerByConv.delete(agentId);
-    this.voiceActivity.lastStickyVoiceWorkerByConv.delete(agentId);
-    this.voiceActivity.voiceDispatchedAgents.delete(agentId);
-    this.voiceActivity.recentVoiceWorkerOutcomesByAgent.delete(agentId);
     this.turnAttachments.clear(agentId);
-    this.router.clearAgentPins(agentId);
     this.tools.invalidateToolLookup(agentId);
     if (opts.deleted) {
       this.forgetOnboarding(agentId);
@@ -922,9 +972,19 @@ export class AgentKernel {
     regeneratedFromEntryId?: string,
     turnOpts?: TurnOptions,
   ): Promise<Usage> {
+    const turnSummarizer = new Proxy(this.summarizer, {
+      get: (target, prop, receiver) => {
+        if (prop === 'maybeStartBackgroundSummarization') {
+          return (p: Parameters<SummarizationOrchestrator['maybeStartBackgroundSummarization']>[0]) =>
+            target.maybeStartBackgroundSummarization({ signal: turn.signal, ...p });
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
     return runBotLoop({
       ...this.toolBatchDeps, turns: this.turns, tools: this.tools, summaries: this.summaries,
-      summarizer: this.summarizer, backgroundJobs: this.backgroundJobs, contextCacheTracker: this.contextCacheTracker,
+      summarizer: turnSummarizer, backgroundJobs: this.backgroundJobs, contextCacheTracker: this.contextCacheTracker,
       lastObservedContext: this.lastObservedContext, lastRequestFingerprints: this.lastRequestFingerprints,
       tracer: this.tracer, modelObserver: this.modelObserver, isAgentGoneForeignKeyError,
       isAgentAlive: (id) => this.isAgentAlive(id),
@@ -945,7 +1005,9 @@ export class AgentKernel {
       voice: this.voice, voiceActivity: this.voiceActivity,
       scheduleGoalRound: (...args) => this.scheduleGoalRound(...args),
       cancelScheduledGoalRound: (id) => this.cancelScheduledGoalRound(id),
-      syncTurnAttachmentsToBox: (...args) => this.syncTurnAttachmentsToBox(...args),
+      syncTurnAttachmentsToBox: (conversationAgentId, tail) =>
+        this.syncTurnAttachmentsToBox(conversationAgentId, tail, { deferUploads: true }),
+      prewarmTranscriptAttachments: (...args) => this.prewarmTranscriptAttachments(...args),
       buildChatHistory: (...args) => this.buildChatHistory(...args),
       handOffMainTurnToBackground: (params) => this.handOffMainTurnToBackground(params),
       requeueHiddenTurn: (id, uid, text, opts) => void this.runHiddenTurn(id, uid, text, opts),
@@ -1019,7 +1081,8 @@ export class AgentKernel {
   getSessionProjection(agentId: string): SessionProjection {
     return getSessionProjection({
       db: this.db, turns: this.turns, planMode: this.planMode, workingState: this.workingState,
-      listSubagents: (id) => this.listSubagents(id), subagentLiveActivity: this.subagentLiveActivity,
+      listSubagents: (id) => this.subagents.listRunningForConversation(id, { excludeOrigin: 'voice' }),
+      subagentLiveActivity: this.subagentLiveActivity,
       backgroundJobs: this.backgroundJobs, tracer: this.tracer,
       hasPendingWakeup: (id) => this.hasPendingBackgroundWakeup(id),
     }, agentId);
@@ -1101,8 +1164,16 @@ export class AgentKernel {
     return this.results.publishToolArtifacts(...args);
   }
 
-  private syncTurnAttachmentsToBox(conversationAgentId: string, tail: TolerantTranscriptEntry[]) {
-    return this.turnAttachments.syncTurnAttachmentsToBox(conversationAgentId, tail);
+  private syncTurnAttachmentsToBox(
+    conversationAgentId: string,
+    tail: TolerantTranscriptEntry[],
+    opts?: { deferUploads?: boolean },
+  ) {
+    return this.turnAttachments.syncTurnAttachmentsToBox(conversationAgentId, tail, opts);
+  }
+
+  private prewarmTranscriptAttachments(conversationAgentId: string, entries: readonly TolerantTranscriptEntry[]) {
+    return this.turnAttachments.prewarmTranscriptAttachments(conversationAgentId, entries);
   }
 
   private collectVisionFrames(execRes: ToolExecutionResult) {

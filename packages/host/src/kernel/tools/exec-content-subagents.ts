@@ -1,12 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { HostLocalBoxClient } from '../../box/host-local-box.js';
+import { HostLocalBoxClient, isSubPathOrSame } from '../../box/host-local-box.js';
 import { compileCanvasTsx } from '../../server/canvas-compiler.js';
 import { extractDocumentText, isBoxVisionImageExtension, isRichDocumentExtension } from '../../util/doc-extract.js';
 import { uuid } from '../../util/ids.js';
 import { makeDemoPng } from '../../util/png.js';
-import { buildRokBotAppUiDirective, isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID, type PromptLocale, type PromptRole } from '../prompt-assembler.js';
+import { buildRokBotAppUiDirective, formatLocalTimestamp, isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID, type PromptLocale, type PromptRole } from '../prompt-assembler.js';
 import { computeBoxAttachmentPath } from '../attachment-paths.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
 
@@ -252,24 +252,44 @@ export async function execContentSubagentsTool(
       }))
       .filter((it) => kindFilter === 'all' || it.kind === kindFilter)
       .slice(0, limit);
+    const rawAgentsDir = path.resolve(runner.db.agentsDir);
+    const agentsRootReal = await fs.promises.realpath(rawAgentsDir).catch(() => rawAgentsDir);
+    const confinedPathByRow = new Map<string, string>();
     const items = [];
     for (const { row: r, kind: itemKind } of filtered) {
       if (opts?.signal?.aborted) break;
-      const exists = fs.existsSync(r.file_path);
-      let srcStat: fs.Stats | null = null;
-      if (exists) {
+      const candidatePath = path.resolve(r.file_path);
+      let confinedPath: string | null = null;
+      if (
+        (candidatePath !== rawAgentsDir && isSubPathOrSame(candidatePath, rawAgentsDir)) ||
+        (candidatePath !== agentsRootReal && isSubPathOrSame(candidatePath, agentsRootReal))
+      ) {
         try {
-          srcStat = await fs.promises.stat(r.file_path);
+          const realFile = await fs.promises.realpath(candidatePath);
+          if (realFile !== agentsRootReal && isSubPathOrSame(realFile, agentsRootReal)) {
+            confinedPath = realFile;
+          }
+        } catch {
+          confinedPath = null;
+        }
+      }
+      let srcStat: fs.Stats | null = null;
+      if (confinedPath) {
+        try {
+          srcStat = await fs.promises.stat(confinedPath);
         } catch {
           srcStat = null;
         }
       }
       const srcExists = Boolean(srcStat?.isFile());
+      if (srcExists && confinedPath) {
+        confinedPathByRow.set(r.id, confinedPath);
+      }
       let cachedSrcHash: string | undefined;
       const getLiveSrcHash = async (): Promise<string | undefined> => {
         if (cachedSrcHash !== undefined) return cachedSrcHash;
-        if (!srcStat || srcStat.size > MAX_HASH_BYTES) return undefined;
-        cachedSrcHash = createHash('sha256').update(await fs.promises.readFile(r.file_path)).digest('hex');
+        if (!confinedPath || !srcStat || srcStat.size > MAX_HASH_BYTES) return undefined;
+        cachedSrcHash = createHash('sha256').update(await fs.promises.readFile(confinedPath)).digest('hex');
         return cachedSrcHash;
       };
       let knownBoxPath: string | undefined;
@@ -370,23 +390,35 @@ export async function execContentSubagentsTool(
             .map((t) => t.name),
         );
         const syncedItems = items.filter((it) => it.workspaceSynced);
-        const hasPdfMagicAt = (filePath?: string): boolean => {
-          if (!filePath) return false;
+        const hasPdfMagicAt = async (id: string): Promise<boolean> => {
+          const confined = confinedPathByRow.get(id);
+          if (!confined) return false;
           try {
+            const st = await fs.promises.lstat(confined);
+            if (!st.isFile()) return false;
             const head = Buffer.alloc(5);
-            const fd = fs.openSync(filePath, 'r');
+            const fh = await fs.promises.open(
+              confined,
+              fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+            );
             try {
-              return fs.readSync(fd, head, 0, 5, 0) === 5 && head.toString('latin1') === '%PDF-';
+              const opened = await fh.stat();
+              if (!opened.isFile()) return false;
+              const { bytesRead } = await fh.read(head, 0, 5, 0);
+              return bytesRead === 5 && head.toString('latin1') === '%PDF-';
             } finally {
-              fs.closeSync(fd);
+              await fh.close().catch(() => {});
             }
           } catch {
             return false;
           }
         };
-        const pdfMagicSet = new Set(items.filter((it) => hasPdfMagicAt(it.path)).map((it) => it.path));
-        const isItemRichDoc = (it: { fileName: string; path?: string }) =>
-          isRichDocumentExtension(it.fileName) || Boolean(it.path && pdfMagicSet.has(it.path));
+        const pdfMatches = await Promise.all(
+          items.map(async (it) => ((await hasPdfMagicAt(it.id)) ? it.id : undefined)),
+        );
+        const pdfMagicIds = new Set(pdfMatches.filter((id): id is string => Boolean(id)));
+        const isItemRichDoc = (it: { id: string; fileName: string }) =>
+          isRichDocumentExtension(it.fileName) || pdfMagicIds.has(it.id);
         const hasSyncedPlainText = syncedItems.some(
           (it) =>
             it.kind === 'document' &&
@@ -395,9 +427,9 @@ export async function execContentSubagentsTool(
             !/\.(?:bmp|heic|avif|tiff?|ico|zip|tar|gz|tgz|bz2|xz|7z|bin|exe|dmg|sqlite|db)$/i.test(it.fileName),
         );
         const hasSyncedImage = syncedItems.some(
-          (it) => it.kind === 'image' && isBoxVisionImageExtension(it.fileName) && !(it.path && pdfMagicSet.has(it.path)),
+          (it) => it.kind === 'image' && isBoxVisionImageExtension(it.fileName) && !pdfMagicIds.has(it.id),
         );
-        const hasAudio = items.some((it) => it.kind === 'audio' && !(it.path && pdfMagicSet.has(it.path)));
+        const hasAudio = items.some((it) => it.kind === 'audio' && !pdfMagicIds.has(it.id));
         const hasDoc = items.some((it) => isItemRichDoc(it));
         const wsTools = [
           ...(hasSyncedPlainText ? ['box_read_files'] : []),
@@ -736,38 +768,103 @@ export async function execContentSubagentsTool(
     if (!rawPath) return { output: { error: 'path required' }, isError: true };
     const resolved = path.resolve(rawPath);
     const agentRoot = path.resolve(runner.db.agentsDir, convId);
-    const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
-    if (!fs.existsSync(resolved)) return { output: { error: 'file not found' }, isError: true };
-    const lst = fs.lstatSync(resolved);
+    let realRoot = agentRoot;
+    try {
+      realRoot = await fs.promises.realpath(agentRoot);
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code !== 'ENOENT') throw err;
+    }
+    let lst: fs.Stats;
+    try {
+      lst = await fs.promises.lstat(resolved);
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code === 'ENOENT') {
+        return { output: { error: 'file not found' }, isError: true };
+      }
+      throw err;
+    }
     if (lst.isSymbolicLink() || !lst.isFile()) {
       return { output: { ok: false, error: 'symlinks and non-regular files are forbidden' }, isError: true };
     }
-    const realPath = fs.realpathSync(resolved);
+    const realPath = await fs.promises.realpath(resolved);
     if (!realPath.startsWith(realRoot + path.sep)) {
       return { output: { error: 'path outside agent storage' }, isError: true };
     }
     const extLower = path.extname(realPath).toLowerCase();
-    // 5-byte magic header check avoids synchronously loading multi-MB audio/media binaries before rejection.
-    const headBuf = Buffer.alloc(16);
-    let headLen = 0;
-    const probeFd = fs.openSync(realPath, 'r');
+    const nofollowFlag = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+    const nonblockFlag = typeof fs.constants.O_NONBLOCK === 'number' ? fs.constants.O_NONBLOCK : 0;
+    let probeHandle: fs.promises.FileHandle;
     try {
-      headLen = fs.readSync(probeFd, headBuf, 0, headBuf.length, 0);
+      probeHandle = await fs.promises.open(realPath, fs.constants.O_RDONLY | nofollowFlag | nonblockFlag);
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === 'ENOENT') {
+        return { output: { error: 'file not found' }, isError: true };
+      }
+      if (code === 'ELOOP') {
+        return { output: { ok: false, error: 'symlinks and non-regular files are forbidden' }, isError: true };
+      }
+      throw err;
+    }
+    let buf: Buffer;
+    let isPdfMagic = false;
+    try {
+      // 16-byte magic header check avoids loading multi-MB audio/media binaries before rejection.
+      const headBuf = Buffer.alloc(16);
+      const { bytesRead: headLen } = await probeHandle.read(headBuf, 0, headBuf.length, 0);
+      const probe = headBuf.subarray(0, headLen);
+      isPdfMagic = probe.length >= 5 && probe.subarray(0, 5).toString('latin1') === '%PDF-';
+      if (!isPdfMagic && ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.weba', '.aac', '.flac', '.3gp', '.amr'].includes(extLower)) {
+        return {
+          output: {
+            ok: false,
+            error: 'Binary audio file detected; call TranscribeAudio to transcribe audio attachments.',
+          },
+          isError: true,
+        };
+      }
+      const MAX_DOC_EXTRACT_BYTES = 32 * 1024 * 1024;
+      const st = await probeHandle.stat();
+      if (!st.isFile()) {
+        return { output: { ok: false, error: 'symlinks and non-regular files are forbidden' }, isError: true };
+      }
+      if (st.size > MAX_DOC_EXTRACT_BYTES) {
+        return {
+          output: {
+            ok: false,
+            error: `File too large for doc_extract_text (${(st.size / (1024 * 1024)).toFixed(1)} MiB exceeds ${Math.round(MAX_DOC_EXTRACT_BYTES / (1024 * 1024))} MiB limit).`,
+          },
+          isError: true,
+        };
+      }
+      if (st.size <= headLen) {
+        buf = probe.subarray(0, st.size);
+      } else {
+        const chunks: Buffer[] = [Buffer.from(probe)];
+        let offset = headLen;
+        while (offset <= MAX_DOC_EXTRACT_BYTES) {
+          const toRead = Math.min(256 * 1024, MAX_DOC_EXTRACT_BYTES + 1 - offset);
+          if (toRead <= 0) break;
+          const chunk = Buffer.allocUnsafe(toRead);
+          const { bytesRead } = await probeHandle.read(chunk, 0, toRead, offset);
+          if (bytesRead <= 0) break;
+          chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
+          offset += bytesRead;
+        }
+        buf = Buffer.concat(chunks, offset);
+        if (buf.length > MAX_DOC_EXTRACT_BYTES) {
+          return {
+            output: {
+              ok: false,
+              error: `File too large for doc_extract_text (${(buf.length / (1024 * 1024)).toFixed(1)} MiB exceeds ${Math.round(MAX_DOC_EXTRACT_BYTES / (1024 * 1024))} MiB limit).`,
+            },
+            isError: true,
+          };
+        }
+      }
     } finally {
-      fs.closeSync(probeFd);
+      await probeHandle.close().catch(() => undefined);
     }
-    const probe = headBuf.subarray(0, headLen);
-    const isPdfMagic = probe.length >= 5 && probe.subarray(0, 5).toString('latin1') === '%PDF-';
-    if (!isPdfMagic && ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.weba', '.aac', '.flac', '.3gp', '.amr'].includes(extLower)) {
-      return {
-        output: {
-          ok: false,
-          error: 'Binary audio file detected; call TranscribeAudio to transcribe audio attachments.',
-        },
-        isError: true,
-      };
-    }
-    const buf = fs.readFileSync(realPath);
     const isBinaryImageMagic =
       (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) ||
       (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) ||
@@ -816,25 +913,79 @@ export async function execContentSubagentsTool(
 
   if (toolName === 'search_transcripts') {
     const query = String(args.query ?? '').trim();
-    const targetAgentId = typeof args.agentId === 'string' && args.agentId ? args.agentId : undefined;
+    if (!query) {
+      return { output: { error: 'query is required' }, isError: true };
+    }
+    const targetAgentId = typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : undefined;
+    const isCrossBot = args.scope === 'all' || targetAgentId === '*' || targetAgentId === 'all';
     let agents: NonNullable<ReturnType<typeof runner.db.getAgentRecord>>[];
-    if (targetAgentId) {
+    let singleAgentId: string | undefined;
+    let scopeLabel: string;
+    if (isCrossBot) {
+      agents = runner.db.listOwnedAgentRecords(userId);
+      singleAgentId = undefined;
+      scopeLabel = 'all owned bots';
+    } else if (targetAgentId) {
       const rec = runner.db.canUserAccessAgent(userId, 'member', targetAgentId);
       if (!rec) {
         return { output: { error: 'agent not found or inaccessible' }, isError: true };
       }
       agents = [rec];
+      singleAgentId = targetAgentId;
+      scopeLabel = `${rec.name} (${rec.id})`;
     } else {
-      agents = runner.db.listOwnedAgentRecords(userId);
+      const rec = runner.db.canUserAccessAgent(userId, 'member', convId);
+      if (!rec) {
+        return { output: { error: 'conversation not found or inaccessible' }, isError: true };
+      }
+      agents = [rec];
+      singleAgentId = convId;
+      scopeLabel = rec.isGroup ? `room ${rec.name} (${rec.id})` : 'current conversation';
     }
+    const limit =
+      typeof args.limit === 'number' && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(25, Math.floor(args.limit)))
+        : 10;
+    const beforeSeq =
+      typeof args.beforeSeq === 'number' && Number.isFinite(args.beforeSeq)
+        ? Math.floor(args.beforeSeq)
+        : undefined;
+    const includeArchived = args.includeArchived === true;
     const res = runner.db.searchTranscriptEntries({
       agents,
       query,
-      limit: typeof args.limit === 'number' ? Math.max(1, Math.min(50, args.limit)) : 15,
+      limit,
       cursorOffset: 0,
-      singleAgentId: targetAgentId,
+      ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+      singleAgentId,
+      includeArchived,
     });
-    return { output: res };
+    if (res.matches.length === 0) {
+      const cursorNote = beforeSeq !== undefined ? ` before seq=${beforeSeq}` : '';
+      const archivedNote =
+        !includeArchived && agents.some((a) => runner.db.hasArchivedTopics(a.id))
+          ? ' (Archived topics exist; pass includeArchived=true to search earlier topics.)'
+          : '';
+      return { output: `No matching transcripts in ${scopeLabel}${cursorNote}.${archivedNote}` };
+    }
+    const userTz = runner.db.getHostSettings(userId).userTimeZone || 'Asia/Shanghai';
+    const showBotPrefix = !singleAgentId;
+    const lines = res.matches.map((hit) => {
+      const timeStr = formatLocalTimestamp(hit.timestampMs, userTz);
+      const botPart = showBotPrefix ? `bot=${hit.agentName} (${hit.agentId}), ` : '';
+      const archivedPart = hit.archived ? ', archived' : '';
+      return `[${botPart}seq=${hit.seq}, ${timeStr}, ${hit.role}${archivedPart}] ${hit.snippet}`;
+    });
+    const header = `Transcript matches (${scopeLabel}, ${res.matches.length} shown):`;
+    const parts = [header, ...lines];
+    if (!res.isComplete) {
+      if (res.nextBeforeSeq !== undefined) {
+        parts.push(`[More earlier matches available; call search_transcripts with beforeSeq=${res.nextBeforeSeq} to load older turns.]`);
+      } else {
+        parts.push('[More matches exist; refine query or pass a specific agentId with beforeSeq to paginate.]');
+      }
+    }
+    return { output: parts.join('\n') };
   }
 
   if (toolName === 'spawn_subagent') {
@@ -857,9 +1008,13 @@ export async function execContentSubagentsTool(
         userId,
         prompt,
         subagentType,
+        ...(opts?.role ? { role: opts.role } : {}),
+        ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
         fork: effectiveFork,
         ...(args.worktree === true ? { worktree: true } : {}),
+        ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
         bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
+        ...(args.notifyOnComplete === true ? { notifyOnComplete: true } : {}),
       });
       return {
         output: {
@@ -881,8 +1036,11 @@ export async function execContentSubagentsTool(
         userId,
         prompt,
         subagentType,
+        ...(opts?.role ? { role: opts.role } : {}),
+        ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
         fork: effectiveFork,
         ...(args.worktree === true ? { worktree: true } : {}),
+        ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
         ...(args.bubbleApprovals === true ? { bubbleApprovals: true } : {}),
       });
       return { output: { taskId, status: 'completed', ...res } };
@@ -905,6 +1063,8 @@ export async function execContentSubagentsTool(
       parentAgentId: agentId,
       conversationAgentId: convId,
       userId,
+      ...(opts?.role ? { role: opts.role } : {}),
+      ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
       awaitResult: args.awaitResult === true,
       ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
       ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
@@ -963,12 +1123,16 @@ export async function execContentSubagentsTool(
         userId,
         prompt,
         subagentType,
+        ...(opts?.role ? { role: opts.role } : {}),
+        ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
         ...(typeof args.fork === 'boolean' ? { fork: args.fork } : {}),
         ...(args.worktree === true ? { worktree: true } : {}),
         ...(args.background !== undefined ? { background: args.background === true } : { background: true }),
         ...(args.reuseSticky === true ? { reuseSticky: true } : {}),
         ...(typeof args.maxSteps === 'number' ? { maxSteps: args.maxSteps } : {}),
         ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
+        ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
+        ...(args.notifyOnComplete === true ? { notifyOnComplete: true } : {}),
       });
       return { output: res, isError: res.ok === false };
     }
@@ -979,9 +1143,13 @@ export async function execContentSubagentsTool(
         userId,
         prompt,
         subagentType,
+        ...(opts?.role ? { role: opts.role } : {}),
+        ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
         ...(typeof args.fork === 'boolean' ? { fork: args.fork } : {}),
         ...(args.worktree === true ? { worktree: true } : {}),
+        ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
         bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
+        ...(args.notifyOnComplete === true ? { notifyOnComplete: true } : {}),
       });
       return {
         output: {
@@ -1020,6 +1188,8 @@ export async function execContentSubagentsTool(
         parentAgentId: agentId,
         conversationAgentId: convId,
         userId,
+        ...(opts?.role ? { role: opts.role } : {}),
+        ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
         ...(subagentId ? { subagentId } : {}),
         message,
         awaitResult: args.awaitResult === true,
@@ -1035,6 +1205,8 @@ export async function execContentSubagentsTool(
         parentAgentId: agentId,
         conversationAgentId: convId,
         userId,
+        ...(opts?.role ? { role: opts.role } : {}),
+        ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
         awaitResult: args.awaitResult === true,
         ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
         ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),

@@ -13,8 +13,9 @@ import type {
 import type { PromptAssembler, PromptRole } from '../prompt-assembler.js';
 import type { ChatMessage, ToolSpec } from '../providers/types.js';
 import type { ModelRouter, TurnRouteSnapshot } from '../router.js';
+import type { AutomationRunContext } from '../scheduler/types.js';
 import type { SummaryStreams } from '../summary-streams.js';
-import type { ToolResultPublisher } from '../tool-results.js';
+import type { ToolResultCompressor, ToolResultPublisher } from '../tool-results.js';
 import type { ToolRunner } from '../tools.js';
 import type { TurnAttachments } from '../turn-attachments.js';
 import type { PendingWorkLedger } from '../turn-continuity.js';
@@ -35,6 +36,8 @@ export interface WorkerLoopDeps {
   summarizer: SummarizationOrchestrator;
   contextCacheTracker: ContextCacheTracker;
   toolSpills: ToolSpillStore;
+  /** Optional model-backed compression for tool output above the semantic threshold (demo-gated by the kernel). */
+  compressToolResult?: ToolResultCompressor;
   workingState: WorkingStateProjector;
   autoReviewCache: Map<string, AutoReviewCacheEntry>;
   isDemoLlmMode: () => boolean;
@@ -56,6 +59,8 @@ export interface WorkerParams {
   userId: string;
   prompt: string;
   subagentType: PromptRole;
+  role?: PromptRole;
+  automationRun?: AutomationRunContext;
   maxSteps?: number;
   background: boolean;
   wakeParent?: boolean;
@@ -75,11 +80,18 @@ export interface WorkerParams {
   /** Optional explicit routing scenario override (e.g. 'review' for independent model reviews). */
   scenario?: ScenarioKey;
   initialImages?: Array<{ mimeType: string; base64: string }>;
+  /** Originating user message entry ID for non-fork workers (prevents tail guesses in group chats). */
+  sourceUserEntryId?: string;
+  /** Set false for autonomous non-user loops (e.g. Ralph/Workflow) that should not quote a prior user turn. */
+  attachSourceUserContext?: boolean;
   /** Seamless hand-off originated from an unanswered user turn: wakeup MUST deliver a visible reply. */
   requireParentReport?: boolean;
+  /** User explicitly asked to be told the outcome once the background worker finishes. */
+  notifyOnComplete?: boolean;
   targetUserEntryId?: string;
   targetUserSeq?: number;
   targetUserPrompt?: string;
+  originRequestIds?: string[];
   /** Seamless main-turn hand-off state (preserves messages, tools, route, and warm KV cache prefix). */
   handoff?: {
     messages: ChatMessage[];

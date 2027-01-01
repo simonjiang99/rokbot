@@ -5,6 +5,7 @@ import type { PushDispatcher } from '../notifications/push.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
+import { truncateUtf16Safe } from '../util/text-safe.js';
 import type { TurnLifecycle, TurnGeneration } from './turn-lifecycle.js';
 import type { ApprovalExpirySweeper } from './approval-expiry.js';
 import { classifyAutoReviewAction, type AutoReviewAppliedRule } from './auto-review.js';
@@ -38,6 +39,14 @@ export interface AutomationApprovalOutcome {
   atMs: number;
 }
 
+interface SubagentApprovalMeta {
+  subagentId: string;
+  subagentType: PromptRole;
+  background: boolean;
+  taskPrompt?: string;
+  workerName?: string;
+}
+
 interface StoredApproval {
   toolCallId?: string;
   toolName?: string;
@@ -49,9 +58,47 @@ interface StoredApproval {
   groupRoomId?: string;
   groupRoomName?: string;
   parkedBatch?: unknown;
-  subagentApproval?: { subagentId?: string; subagentType?: string; background?: boolean } | true;
+  subagentApproval?: {
+    subagentId?: string;
+    subagentType?: string;
+    background?: boolean;
+    taskPrompt?: string;
+    workerName?: string;
+  } | true;
   workerApproval?: boolean;
   automationRun?: AutomationRunContext;
+}
+
+function formatSubagentApprovalSource(src?: SubagentApprovalMeta): {
+  prefix: string;
+  source?: {
+    kind: 'worker';
+    subagentId: string;
+    subagentType: string;
+    workerName?: string;
+    taskSummary?: string;
+  };
+} {
+  if (!src) return { prefix: '' };
+  const workerName = src.workerName?.trim() || undefined;
+  const workerLabel = workerName || src.subagentType || 'worker';
+  const rawTask = typeof src.taskPrompt === 'string' ? src.taskPrompt.replace(/\s+/g, ' ').trim() : '';
+  const taskSummary = rawTask
+    ? rawTask.length > 60
+      ? `${truncateUtf16Safe(rawTask, 59).trimEnd()}…`
+      : rawTask
+    : undefined;
+  const prefix = taskSummary ? `[Worker: ${workerLabel} · ${taskSummary}] ` : `[Worker: ${workerLabel}] `;
+  return {
+    prefix,
+    source: {
+      kind: 'worker',
+      subagentId: src.subagentId,
+      subagentType: src.subagentType,
+      ...(workerName ? { workerName } : {}),
+      ...(taskSummary ? { taskSummary } : {}),
+    },
+  };
 }
 
 function approvalContainerKey(msgType: string) {
@@ -277,7 +324,7 @@ export class ApprovalCoordinator {
     author?: { id: string; name: string; kind: 'agent' };
     regeneratedFromEntryId?: string;
     parkedBatch?: ParkedToolBatch | null;
-    subagentApproval?: { subagentId: string; subagentType: PromptRole; background: boolean };
+    subagentApproval?: SubagentApprovalMeta;
     automationRun?: AutomationRunContext;
     suppressVoiceNotice?: boolean;
   }): { cardId: string; approvalTargetId: string; expiresAtMs: number } {
@@ -303,7 +350,8 @@ export class ApprovalCoordinator {
     const reason = review.reason ?? String(tc.arguments.reason ?? '');
     const rawSubtitle = String(tc.arguments.subtitle ?? 'Requires approval');
     const routinePrefix = automationRun ? `[Routine: ${automationRun.automationName}] ` : '';
-    const scopedSubtitle = `${routinePrefix}${routeToMemberDm ? `[群聊「${conv.name}」] ` : ''}${rawSubtitle}`;
+    const { prefix: workerPrefix, source: approvalSource } = formatSubagentApprovalSource(params.subagentApproval);
+    const scopedSubtitle = `${routinePrefix}${routeToMemberDm ? `[群聊「${conv.name}」] ` : ''}${workerPrefix}${rawSubtitle}`;
     const rawTitle = String(tc.arguments.title ?? `Approve ${tc.name}`);
     const scopedTitle = `${routinePrefix}${rawTitle}`;
 
@@ -328,6 +376,7 @@ export class ApprovalCoordinator {
           reason,
           status: 'pending',
           expiresAtMs,
+          ...(approvalSource ? { source: approvalSource } : {}),
           ...(routeToMemberDm ? { groupRoomId: conv.id, groupRoomName: conv.name } : {}),
           ...(automationRun
             ? {
@@ -451,12 +500,13 @@ export class ApprovalCoordinator {
       agentId: approvalTargetId,
       kind: 'approval-needed',
       title: `${routinePrefix}${String(tc.arguments.title ?? `Approval needed: ${tc.name}`)}`,
-      body: reason || tc.name,
+      body: `${workerPrefix}${reason || tc.name}`,
       payload: {
         entryId: cardId,
         requestId: params.requestId,
         approvalType: review.approvalType,
         toolName: tc.name,
+        ...(approvalSource ? { source: approvalSource } : {}),
         ...(routeToMemberDm ? { groupRoomId: conv.id } : {}),
         ...(automationRun
           ? {
@@ -475,7 +525,7 @@ export class ApprovalCoordinator {
     const aprNotifId = uuid();
     const aprCreatedAt = new Date(now).toISOString();
     const aprTitle = `${routinePrefix}${String(tc.arguments.title ?? `${approvalTargetRec.name}: Approval needed`)}`;
-    const aprBody = reason || tc.name;
+    const aprBody = `${workerPrefix}${reason || tc.name}`;
     const aprDeepLink = `rokbot-local://agent/${approvalTargetId}`;
     const hostNotifSettingsAppr = this.deps.db.getHostSettings(approvalTargetRec.ownerUserId) as {
       notifications?: { isEnabled?: boolean };
@@ -819,17 +869,7 @@ export class ApprovalCoordinator {
   }
 
   private async runWithOneShotPathAccess<T>(agentId: string, folder: string, fn: () => Promise<T>): Promise<T> {
-    let clientReady = false;
-    try {
-      return await this.deps.boxManager.withOneShotPathAccess(agentId, folder, () => {
-        clientReady = true;
-        return fn();
-      });
-    } catch (err) {
-      if (clientReady) throw err;
-      console.warn('[path-access] refused one-shot grant', folder, err instanceof Error ? err.message : err);
-      return fn();
-    }
+    return await this.deps.boxManager.withOneShotPathAccess(agentId, folder, fn);
   }
 
   private parkApprovalCard(params: {
@@ -1048,11 +1088,45 @@ export class ApprovalCoordinator {
               return;
             }
           }
-          const execRes = oneShotPathGrant
-            ? await this.runWithOneShotPathAccess(oneShotPathGrant.agentId, oneShotPathGrant.folder, () =>
-                executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs),
-              )
-            : await executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
+          let execRes: ToolExecutionResult | undefined;
+          if (oneShotPathGrant) {
+            let grantEntered = false;
+            try {
+              execRes = await this.runWithOneShotPathAccess(oneShotPathGrant.agentId, oneShotPathGrant.folder, () => {
+                grantEntered = true;
+                return executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
+              });
+            } catch (err) {
+              if (grantEntered) throw err;
+              const reason = err instanceof Error ? err.message : String(err);
+              console.warn('[path-access] refused one-shot grant', oneShotPathGrant.folder, reason);
+              const errOutput = { error: `One-shot path access refused: ${reason}` };
+              const tcEntry = this.deps.db.appendTranscriptEntry(agentId, {
+                kind: 'tool-call',
+                id: `tc-${uuid().slice(0, 12)}`,
+                toolCallId: tcId,
+                name: realToolName,
+                input: tcArgs,
+                status: 'error',
+                requestId: reqId,
+                timestampMs: Date.now(),
+              });
+              this.deps.bus.publish('transcript', { type: 'appended', agentId, entry: tcEntry }, scope);
+              const trEntry = this.deps.db.appendTranscriptEntry(agentId, {
+                kind: 'tool-result',
+                id: `tr-${uuid().slice(0, 12)}`,
+                toolCallId: tcId,
+                output: errOutput,
+                isError: true,
+                requestId: reqId,
+                timestampMs: Date.now(),
+              });
+              this.deps.bus.publish('transcript', { type: 'appended', agentId, entry: trEntry }, scope);
+              execRes = { output: errOutput, isError: true };
+            }
+          } else {
+            execRes = await executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
+          }
           if (!execRes || signal.aborted) return;
           try {
             const rawOut = typeof execRes.output === 'string' ? execRes.output : JSON.stringify(execRes.output ?? {});

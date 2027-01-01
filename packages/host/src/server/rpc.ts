@@ -136,6 +136,8 @@ const MEMBER_ALLOWED_METHODS = new Set([
   'interruptAgentRun',
   'kickstartAgent',
   'startFreshConversation',
+  'clearConversationHistory',
+  'listConversationTopics',
   'rollBackConversation',
   'editMessage',
   'regenerateMessage',
@@ -374,6 +376,8 @@ export class RpcRouter {
       case 'stopSubagent': return runs.stopSubagent(call);
 
       case 'startFreshConversation': return conversations.startFreshConversation(call);
+      case 'clearConversationHistory': return conversations.clearConversationHistory(call);
+      case 'listConversationTopics': return conversations.listConversationTopics(call);
       case 'rollBackConversation': return conversations.rollBackConversation(call);
       case 'editMessage': return conversations.editMessage(call);
       case 'regenerateMessage': return conversations.regenerateMessage(call);
@@ -649,6 +653,7 @@ export class RpcRouter {
     const limit = Math.max(1, Math.min(200, optNum(args, 'limit', method) ?? 50));
     const cursorOffset = Math.max(0, Number(optStr(args, 'cursor', method) ?? '0') || 0);
     const includeBots = optBool(args, 'includeBots', method) ?? !agentId;
+    const includeArchived = optBool(args, 'includeArchived', method) ?? false;
 
     if (!query) {
       return {
@@ -683,10 +688,9 @@ export class RpcRouter {
             name: ag.name,
             title: ag.title,
             description: ag.description,
-            avatarUrl:
-              ag.avatarPath && fs.existsSync(ag.avatarPath)
-                ? `/avatars/${encodeURIComponent(ag.id)}?v=${ag.avatarVersion}&sig=${this.deps.db.signAvatarUrl(ag.id, ag.avatarVersion)}`
-                : null,
+            avatarUrl: ag.avatarPath
+              ? `/avatars/${encodeURIComponent(ag.id)}?v=${ag.avatarVersion}&sig=${this.deps.db.signAvatarUrl(ag.id, ag.avatarVersion)}`
+              : null,
             avatarShape: ag.avatarShape,
             avatarColor: ag.avatarColor,
             avatarStyle: ag.avatarStyle ?? 'orb',
@@ -702,6 +706,7 @@ export class RpcRouter {
       cursorOffset,
       beforeSeq,
       singleAgentId: agentId,
+      includeArchived,
     });
 
     const botHits = includeAgentItems

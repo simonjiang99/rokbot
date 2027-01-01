@@ -1,3 +1,4 @@
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
 import type { TurnSteerController } from './engine/index.js';
@@ -26,7 +27,7 @@ interface PromptDispatchDeps {
  * If a 1:1 turn is currently active, enqueue the new turn first (no `isRunning` flicker)
  * and ask the active turn to yield into a background worker so the main thread replies promptly.
  */
-export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput): { accepted: true } {
+export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput): { accepted: true; entries?: TolerantTranscriptEntry[] } {
   const { response: responsePayload, dispatch } = admitPrompt(deps.db, deps.pendingWorkLedger, input);
   if (!dispatch) return responsePayload;
   const { agent, promptText, appended, createdUserEntry, updated, now, pending: { key: pendingWorkKey } } = dispatch;
@@ -38,7 +39,13 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
     typeof entry.seq === 'number' && entry.seq > max ? entry.seq : max
   ), 0);
   const enqueueAdmitted = (regeneratedFromEntryId?: string) => {
-    if (!deps.db.db.open || deps.pendingWorkLedger.shuttingDown) return;
+    if (!deps.db.db.open || deps.pendingWorkLedger.shuttingDown) {
+      deps.pendingWorkLedger.endTurn(pendingWorkKey, {
+        interrupted: true,
+        reason: 'host-stop-queued',
+      });
+      return;
+    }
     // Prompts admitted *after* a discarding seal always belong to the next generation.
     if (admittedWhileActive && generation.steeringDiscarded) return finishAdmitted();
     void deps.executeTurn(input.agentId, input.userId, promptText, regeneratedFromEntryId, {

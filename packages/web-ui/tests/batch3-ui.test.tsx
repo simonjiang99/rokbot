@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { DEFAULT_SPOTLIGHT_SHORTCUT, ShortcutRecorder } from '../src/components/settings/ShortcutRecorder';
 import { CanvasViewerModal } from '../src/components/canvas/CanvasViewerModal';
 import { PopoutWorkbenchShell } from '../src/components/workspace/PopoutWorkbenchShell';
@@ -50,6 +50,84 @@ describe('Batch 3: ShortcutRecorder', () => {
     );
     fireEvent.click(screen.getByTestId('rec-reset-reset'));
     expect(onChange).toHaveBeenCalledWith(DEFAULT_SPOTLIGHT_SHORTCUT);
+  });
+
+  it('clears shortcut via clear button or Backspace/Delete during recording and renders Not set state', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <ShortcutRecorder
+        testId="rec-clear"
+        value="Alt+Space"
+        defaultValue={DEFAULT_SPOTLIGHT_SHORTCUT}
+        lang="en"
+        onChange={onChange}
+      />,
+    );
+
+    // Click explicit clear button -> emits ''
+    fireEvent.click(screen.getByTestId('rec-clear-clear'));
+    expect(onChange).toHaveBeenLastCalledWith('');
+
+    // When value is '', shows "Not set", clear is disabled, reset is enabled
+    rerender(
+      <ShortcutRecorder
+        testId="rec-clear"
+        value=""
+        defaultValue={DEFAULT_SPOTLIGHT_SHORTCUT}
+        lang="zh-CN"
+        onChange={onChange}
+      />,
+    );
+    expect(screen.getByTestId('rec-clear').textContent).toContain('暂未配置');
+    expect((screen.getByTestId('rec-clear-clear') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('rec-clear-reset') as HTMLButtonElement).disabled).toBe(false);
+
+    // Recording bare Backspace / Delete clears; CmdOrCtrl+Backspace records shortcut
+    onChange.mockClear();
+    rerender(
+      <ShortcutRecorder
+        testId="rec-clear"
+        value="Alt+Space"
+        defaultValue={DEFAULT_SPOTLIGHT_SHORTCUT}
+        lang="en"
+        onChange={onChange}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('rec-clear'));
+    fireEvent.keyDown(window, { key: 'Backspace' });
+    expect(onChange).toHaveBeenLastCalledWith('');
+
+    fireEvent.click(screen.getByTestId('rec-clear'));
+    fireEvent.keyDown(window, { key: 'Backspace', ctrlKey: true });
+    expect(onChange).toHaveBeenLastCalledWith('CmdOrCtrl+Backspace');
+  });
+
+  it('normalizes shifted Period on macOS (key=">", code="Period") and warns on conflicting shortcuts', () => {
+    const onChange = vi.fn();
+    const onConflict = vi.fn();
+    render(
+      <ShortcutRecorder
+        testId="rec-mac"
+        value="Alt+Space"
+        defaultValue={DEFAULT_SPOTLIGHT_SHORTCUT}
+        lang="zh-CN"
+        isMac
+        conflictingAccelerators={[{ accelerator: 'CmdOrCtrl+Shift+.', label: 'CUA 急停快捷键' }]}
+        onConflict={onConflict}
+        onChange={onChange}
+      />,
+    );
+
+    // Pressing Cmd+Shift+. (where browser reports key=">" and code="Period") hits conflict against CmdOrCtrl+Shift+.
+    fireEvent.click(screen.getByTestId('rec-mac'));
+    fireEvent.keyDown(window, { key: '>', code: 'Period', metaKey: true, shiftKey: true });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onConflict).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('rec-mac-conflict').textContent).toContain('CUA 急停快捷键');
+
+    // Pressing a non-conflicting combo (Cmd+Alt+Period) succeeds with "."
+    fireEvent.keyDown(window, { key: '.', code: 'Period', metaKey: true, altKey: true });
+    expect(onChange).toHaveBeenCalledWith('CmdOrCtrl+Alt+.');
   });
 });
 
@@ -115,6 +193,60 @@ describe('Batch 3: CanvasViewerModal missing connector banner & annotations', ()
         }),
       );
     });
+  });
+
+  it('ignores rokbot-canvas-selection messages from unrelated windows and accepts iframe contentWindow only', async () => {
+    vi.spyOn(api, 'getCanvas').mockResolvedValue({
+      canvas: {
+        id: 'cnv-12345678',
+        title: 'Team Ops',
+        html: '<div>Hello Canvas</div>',
+        visibility: 'private',
+        version: 1,
+        requiredConnectors: [],
+      },
+    } as never);
+    vi.spyOn(api, 'listCanvasAnnotations').mockResolvedValue([] as never);
+
+    render(
+      <CanvasViewerModal
+        open
+        canvasId="cnv-12345678"
+        initialTitle="Team Ops"
+        initialHtml="<div>Hello Canvas</div>"
+        onClose={() => {}}
+      />,
+    );
+
+    const iframe = await screen.findByTestId('canvas-preview-iframe') as HTMLIFrameElement;
+
+    // Unrelated window source (or null) must be ignored
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'rokbot-canvas-selection', text: 'Spoofed selection' },
+          source: window,
+        }),
+      );
+    });
+    expect(screen.queryByTestId('canvas-selection-comment-pill')).toBeNull();
+
+    // Message from the actual iframe contentWindow is accepted
+    const fakeIframeWin = {} as Window;
+    Object.defineProperty(iframe, 'contentWindow', { value: fakeIframeWin, configurable: true });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'rokbot-canvas-selection', text: 'Legit selection' },
+          source: fakeIframeWin,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('canvas-selection-comment-pill')).toBeTruthy();
+    });
+    expect(screen.getByTestId('canvas-selection-comment-pill').textContent).toContain('Legit selection');
   });
 });
 

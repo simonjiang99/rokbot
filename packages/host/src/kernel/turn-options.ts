@@ -1,3 +1,4 @@
+import type { SendToUserReason } from '@rokbot/protocol';
 import type { PromptRole } from './prompt-assembler.js';
 import type { AutomationRunContext } from './scheduler/types.js';
 
@@ -29,14 +30,20 @@ export interface TurnOptions {
   targetUserSeq?: number;
   /** Transcript entry ID of the triggering user message (used for delayed/catch-up replyTo attribution). */
   targetUserEntryId?: string;
+  /** Request IDs of ancestor turns that handed off to background (so their own opening prose isn't treated as intervening). */
+  originRequestIds?: string[];
+  /** Subagent IDs whose completion triggered this wake turn (so their own emitted messages aren't treated as intervening). */
+  originSubagentIds?: string[];
   /** Handed-off or catch-up turn that MUST deliver a visible user-facing reply (NO_REPLY forbidden). */
   requireVisibleReply?: boolean;
+  /** Activity inbox item IDs whose completion triggered this hidden wake turn. */
+  sourceActivityIds?: string[];
   /** Scheduling priority inside per-conversation turn queue ('user' jumps ahead of queued background turns). */
   priority?: 'user' | 'background';
   resumeAttempts?: number;
   /** In a group: the members this turn is for, instead of those its prompt mentions. */
   groupSpeakerIds?: string[];
   groupRelay?: GroupRelay;
-  /** Mutable outcome populated by `runBotLoop` so turn settlement knows whether every executed tool was read-only. */
-  turnOutcome?: { allToolsReadOnly: boolean };
+  /** Mutable outcome populated by `runBotLoop` so turn settlement knows whether every executed tool was read-only and any SendToUser reason. */
+  turnOutcome?: { allToolsReadOnly: boolean; sendToUserReason?: SendToUserReason };
 }

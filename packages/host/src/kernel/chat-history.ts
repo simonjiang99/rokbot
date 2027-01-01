@@ -5,15 +5,20 @@ import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { isInternalPeerEntry } from '../storage/db-helpers.js';
 import { extractSendMessageRelayText, type TurnMarkerRow } from '../storage/repos/transcript.js';
 import { uuid } from '../util/ids.js';
-import { overflowSummaryMessage } from './compaction.js';
+import {
+  overflowSummaryMessage,
+  prepareAutoCompactionPlan,
+  resolveWarmPrefixArchiveCutIndex,
+} from './compaction.js';
 import { planContextImages } from './engine/image-context.js';
 import type { VoiceSidecarState } from './voice-tools.js';
-import { turnReminder, type SentPrefixState } from './context-planner.js';
+import { isSyntheticTimeAnchor, markSyntheticTimeAnchor, turnReminder, type SentPrefixState } from './context-planner.js';
 import {
   appendDegradedToolSummary,
   CORE_ALWAYS_ON_TOOLS,
   formatDegradedHistoricalToolCall,
   estimateChatMessagesSize,
+  formatCompactionSummaryForInjection,
   formatDeferredToolCatalog,
   formatGoalRuntimeSection,
   pairToolResults,
@@ -27,6 +32,7 @@ import {
 import { inferBotProactivePersona, resolveEffectiveProactiveCallEnabled, resolveEffectiveSessionCallEnabled } from './proactive.js';
 import {
   buildAutomationTailReminder,
+  formatAutomationRunIdentityHint,
   formatLocalDate,
   formatLocalTimestamp,
   formatRuntimeContextDeltaReminder,
@@ -37,20 +43,79 @@ import {
   type RuntimeContextSection,
   type ExecutionPromptEnv,
 } from './prompt-assembler.js';
-import { systemPromptMessage } from './prompt/sections.js';
+import { RUNTIME_CONTEXT_SECTION_KEYS, systemPromptMessage } from './prompt/sections.js';
 import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import { formatReplyToContext } from './reply-context.js';
 import type { ChatMessage, ToolCall, ToolSpec } from './providers/types.js';
 import type { ModelRouter } from './router.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 import {
   formatCardAssistantPrompt,
   formatFormSubmissionPrompt,
   formatWidgetSelectionPrompt,
 } from './widget-selection.js';
 import { DEMO_ONLY_TOOL_NAMES, type ToolRunner } from './tools.js';
-import { capToolResultContent } from './tool-results.js';
+import { formatHistoricalToolStub } from './tool-results.js';
 import { loadModelVisibleActiveTranscript } from './transcript-filter.js';
 import type { TurnAttachments, RawAttachmentRef } from './turn-attachments.js';
+
+const RUNTIME_SECTION_PRESENCE_MARKERS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['timezone', /^## Current date & time zone$/m],
+  ['synced_attachments', /^## Turn attachments synced to Box$/m],
+  ['memory', /^<durable-memory-data>$/m],
+  ['automations', /^## Active routines & automations$/m],
+  ['tasks', /^## Tracked tasks$/m],
+  ['skills', /^## Available skills \(load full steps on demand with `load_skill`\)$/m],
+  ['agent_directory', /^## Agent directory$/m],
+  ['deferred_tools', /^## Additional tools \(\d+ on demand\)$/m],
+  ['active_plan', /^## Active Plan Mode \(/m],
+  ['active_goal', /^## Active Long-Horizon Goal \(/m],
+  ['working_state', /^<working-state>$/m],
+  ['external_memory', /^<external-memory-data\b/m],
+];
+
+function containsExactPromptSection(text: string, sectionContent: string): boolean {
+  if (!text || !sectionContent) return false;
+  if (text === sectionContent) return true;
+  let idx = text.indexOf(sectionContent);
+  while (idx !== -1) {
+    const beforeOk = idx === 0 || text.slice(idx - 2, idx) === '\n\n';
+    const end = idx + sectionContent.length;
+    const afterOk = end === text.length || text.slice(end, end + 2) === '\n\n';
+    if (beforeOk && afterOk) return true;
+    idx = text.indexOf(sectionContent, idx + 1);
+  }
+  return false;
+}
+
+/** Reconstruct baseline runtime sections from the pinned system messages so
+ * post-compaction snapshot reminders only re-emit sections that changed or were
+ * removed relative to what is already pinned in `msgs[0]` / `pinnedVolatileReminder`. */
+function extractBaselineRuntimeSections(
+  pinnedSystemPrompt: string,
+  pinnedVolatileReminder: string | null,
+  currentSections: ReadonlyArray<RuntimeContextSection>,
+): RuntimeContextSection[] {
+  const baselinePrompts = pinnedVolatileReminder
+    ? [pinnedSystemPrompt, pinnedVolatileReminder]
+    : [pinnedSystemPrompt];
+  const matchedKeys = new Set<string>();
+  const baselineSections: RuntimeContextSection[] = [];
+  for (const sec of currentSections) {
+    if (baselinePrompts.some((prompt) => containsExactPromptSection(prompt, sec.content))) {
+      baselineSections.push({ key: sec.key, content: sec.content });
+      matchedKeys.add(sec.key);
+    }
+  }
+  const currentKeys = new Set(currentSections.map((s) => s.key));
+  for (const [key, marker] of RUNTIME_SECTION_PRESENCE_MARKERS) {
+    if (matchedKeys.has(key) || currentKeys.has(key)) continue;
+    if (baselinePrompts.some((prompt) => marker.test(prompt))) {
+      baselineSections.push({ key, content: '' });
+    }
+  }
+  return baselineSections;
+}
 
 export function computeActiveTranscriptWindow(
   contextWindowTokens?: number,
@@ -68,19 +133,94 @@ export function computeActiveTranscriptWindow(
   return { limit: 300, windowStride: 80 };
 }
 
+export function loadActiveTranscriptWindow(
+  db: HostDatabase,
+  conversationAgentId: string,
+  contextWindowTokens: number | undefined,
+  opts?: { voiceCallMode?: boolean; maxUserSeq?: number; reorderMidTurn?: boolean },
+): { entries: TolerantTranscriptEntry[]; windowStepped: boolean; latestCmp: ReturnType<HostDatabase['getLatestActiveCompaction']> } {
+  const latestCmp = db.getLatestActiveCompaction?.(conversationAgentId) ?? null;
+  const afterSeq = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
+  const transcriptWin = computeActiveTranscriptWindow(contextWindowTokens, {
+    voiceCallMode: opts?.voiceCallMode,
+  });
+  let windowStepped = false;
+  const rawEntries = loadModelVisibleActiveTranscript(
+    db,
+    conversationAgentId,
+    afterSeq,
+    transcriptWin.limit,
+    {
+      windowStride: transcriptWin.windowStride,
+      excludeTurnMarkers: true,
+      onWindowStepped: () => { windowStepped = true; },
+    },
+  );
+  const baseEntries = (() => {
+    if (opts?.reorderMidTurn === false) return rawEntries;
+    const firstSeq = rawEntries[0]?.seq;
+    const markers =
+      typeof firstSeq === 'number' && typeof db.getTurnMarkersInRange === 'function'
+        ? db.getTurnMarkersInRange(conversationAgentId, firstSeq, Number.MAX_SAFE_INTEGER)
+        : [];
+    return reorderUnsteeredMidTurnEntries(rawEntries, markers);
+  })();
+  const maxUserSeq = opts?.maxUserSeq;
+  if (typeof maxUserSeq !== 'number' || maxUserSeq <= 0) {
+    return { entries: baseEntries, windowStepped, latestCmp };
+  }
+  const excludedUserIds = new Set<string>();
+  for (const e of baseEntries) {
+    if (typeof e.seq !== 'number' || e.seq <= maxUserSeq) continue;
+    if (e.kind === 'message' && !isInternalPeerEntry(e)) {
+      const msg = e as { role?: string; fromAgent?: unknown };
+      if ((msg.role === 'user' || msg.fromAgent) && e.id) excludedUserIds.add(e.id);
+    }
+  }
+  const entries = baseEntries.filter((e) => {
+    if (typeof e.seq === 'number' && e.seq > maxUserSeq) {
+      if (e.kind === 'user-attachment') return false;
+      if (e.kind === 'message' && !isInternalPeerEntry(e)) {
+        const msg = e as { role?: string; fromAgent?: unknown };
+        if (msg.role === 'user' || msg.fromAgent) return false;
+      }
+    }
+    if (e.kind === 'runtime-context') {
+      const anchor = (e as { anchorEntryId?: unknown }).anchorEntryId;
+      if (typeof anchor === 'string' && excludedUserIds.has(anchor)) return false;
+    }
+    if (e.kind === 'send-message' && typeof e.id === 'string' && (e.id.startsWith('status-') || e.id.startsWith('side-'))) {
+      const targetId =
+        (typeof (e as { interjectionTargetId?: unknown }).interjectionTargetId === 'string' &&
+          (e as { interjectionTargetId: string }).interjectionTargetId) ||
+        (typeof (e as { replyTo?: unknown }).replyTo === 'string' && (e as { replyTo: string }).replyTo) ||
+        '';
+      if (targetId && excludedUserIds.has(targetId)) return false;
+    }
+    return true;
+  });
+  return { entries, windowStepped, latestCmp };
+}
+
 function stripEphemeralReasoningForPrefixCache(messages: ChatMessage[]): ChatMessage[] {
   return messages.map((msg) => {
+    if (msg.role !== 'assistant') return msg;
+    // Preserve signed/encrypted/redacted thinking blocks when the wire prefix preserves them.
+    const signedBlocks = msg.thinkingBlocks?.filter((tb) => Boolean(tb.signature || tb.redactedData));
+    const keptBlocks = signedBlocks && signedBlocks.length > 0 ? signedBlocks : undefined;
     if (
-      msg.role === 'assistant' &&
-      (msg.reasoning !== undefined || msg.reasoningOrigin !== undefined || msg.thinkingBlocks !== undefined)
+      msg.reasoning === undefined &&
+      msg.reasoningOrigin === undefined &&
+      (keptBlocks?.length ?? 0) === (msg.thinkingBlocks?.length ?? 0)
     ) {
-      return {
-        role: 'assistant',
-        content: msg.content,
-        ...(msg.toolCalls ? { toolCalls: msg.toolCalls } : {}),
-      };
+      return msg;
     }
-    return msg;
+    return {
+      role: 'assistant',
+      content: msg.content,
+      ...(msg.toolCalls ? { toolCalls: msg.toolCalls } : {}),
+      ...(keptBlocks ? { thinkingBlocks: keptBlocks } : {}),
+    };
   });
 }
 
@@ -102,16 +242,13 @@ interface ChatHistoryDeps {
 }
 
 const MAX_HYDRATED_DEFERRED_TOOLS = 32;
-const syntheticTimeAnchorMessages = new WeakSet<ChatMessage>();
 
 export function isSyntheticTimeAnchorMessage(msg: ChatMessage): boolean {
-  return syntheticTimeAnchorMessages.has(msg);
+  return isSyntheticTimeAnchor(msg);
 }
 
 function createSyntheticTimeAnchor(content: string): ChatMessage {
-  const msg: ChatMessage = { role: 'user', content };
-  syntheticTimeAnchorMessages.add(msg);
-  return msg;
+  return markSyntheticTimeAnchor({ role: 'user', content });
 }
 
 /** Project transcript entries and runtime sections into a prompt. The context planner alone chooses the sent prefix. */
@@ -357,6 +494,61 @@ export function settlePendingDeferredToolCommit(turnOutcomeKey: object, exclude:
   if (!exclude) commit();
 }
 
+const VOLATILE_TAIL_SECTION_ORDER = [
+  'remote_box',
+  'timezone',
+  'synced_attachments',
+  'agent_directory',
+  'current_session',
+] as const;
+
+function reconstructVolatileTailFromBaseline(
+  volatileSections: ReadonlyArray<{ key: string; content: string }>,
+  lastRuntimeSectionsJson: string,
+): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(lastRuntimeSectionsJson);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+
+  const baselineRuntimeByKey = new Map<string, string>();
+  for (const item of parsed) {
+    if (item && typeof item === 'object') {
+      const rec = item as { key?: unknown; content?: unknown };
+      if (typeof rec.key === 'string' && typeof rec.content === 'string' && rec.content.trim()) {
+        baselineRuntimeByKey.set(rec.key, rec.content);
+      }
+    }
+  }
+
+  const partsByKey = new Map<string, string>();
+  const extraStaticKeys: string[] = [];
+  for (const sec of volatileSections) {
+    if (!RUNTIME_CONTEXT_SECTION_KEYS.has(sec.key)) {
+      partsByKey.set(sec.key, sec.content);
+      if (!(VOLATILE_TAIL_SECTION_ORDER as readonly string[]).includes(sec.key)) {
+        extraStaticKeys.push(sec.key);
+      }
+    }
+  }
+  for (const key of VOLATILE_TAIL_SECTION_ORDER) {
+    if (RUNTIME_CONTEXT_SECTION_KEYS.has(key)) {
+      const saved = baselineRuntimeByKey.get(key);
+      if (saved) partsByKey.set(key, saved);
+    }
+  }
+
+  const orderedParts: string[] = [];
+  for (const key of [...VOLATILE_TAIL_SECTION_ORDER, ...extraStaticKeys]) {
+    const content = partsByKey.get(key);
+    if (content) orderedParts.push(content);
+  }
+  return orderedParts.length > 0 ? orderedParts.join('\n\n') : null;
+}
+
 export class ChatHistory {
   // A plan/goal can expose a schema before ToolSearch. Record its position
   // until that mode ends, unless an explicit lookup pins it for the session.
@@ -383,18 +575,26 @@ export class ChatHistory {
     }
   }
 
-  private hydrateActivatedDeferredTools(convId: string, speakerId?: string): void {
+  private hydrateActivatedDeferredTools(
+    convId: string,
+    speakerId?: string,
+    preloadedEntries?: readonly TolerantTranscriptEntry[],
+  ): void {
     const scopedSpeakerId = speakerId && speakerId !== convId ? speakerId : undefined;
     const key = this.activatedToolsKey(convId, scopedSpeakerId);
     if (this.hydratedActivatedTools.has(key)) return;
     this.hydratedActivatedTools.add(key);
     if (!this.deps.db.db?.open) return;
     try {
-      const latestCmp = this.deps.db.getLatestActiveCompaction(convId);
-      const afterSeq = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
-      const entries = loadModelVisibleActiveTranscript(this.deps.db, convId, afterSeq, 1200, {
-        excludeTurnMarkers: true,
-      });
+      const entries =
+        preloadedEntries ??
+        (() => {
+          const latestCmp = this.deps.db.getLatestActiveCompaction(convId);
+          const afterSeq = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
+          return loadModelVisibleActiveTranscript(this.deps.db, convId, afterSeq, 1200, {
+            excludeTurnMarkers: true,
+          });
+        })();
       const isGroup = Boolean(scopedSpeakerId || this.deps.db.getAgentRecord(convId)?.isGroup);
       const seen = new Map<string, { firstIdx: number; lastIdx: number }>();
       const record = (rawName: string, idx: number) => {
@@ -567,13 +767,97 @@ export class ChatHistory {
     return out;
   }
 
+  private persistRuntimeContextEntry(
+    conversationAgentId: string,
+    slice: TolerantTranscriptEntry[],
+    params: {
+      baselineKey: string;
+      staticDigest: string;
+      isGroup: boolean;
+      digest: string;
+      content: string;
+      allowAnchor: boolean;
+      turnContinuation?: boolean;
+    },
+  ): { anchorEntryId?: string; coalesced: boolean } {
+    let anchorEntryId: string | undefined;
+    let existingDeltaIdx = -1;
+    if (params.allowAnchor) {
+      for (let k = slice.length - 1; k >= 0; k--) {
+        const cand = slice[k]!;
+        if (
+          cand.kind === 'message' &&
+          !isInternalPeerEntry(cand) &&
+          ((cand as { role?: string }).role === 'user' || Boolean((cand as { fromAgent?: unknown }).fromAgent)) &&
+          cand.id
+        ) {
+          anchorEntryId = cand.id;
+          break;
+        }
+        if (cand.kind === 'send-message' || cand.kind === 'tool-result') break;
+      }
+      if (anchorEntryId) {
+        for (let k = slice.length - 1; k >= 0; k--) {
+          const cand = slice[k]!;
+          if (cand.kind === 'send-message' || cand.kind === 'tool-result') break;
+          if (
+            cand.kind === 'runtime-context' &&
+            (cand as { anchorEntryId?: string }).anchorEntryId === anchorEntryId &&
+            cand.id &&
+            !cand.id.startsWith('lane-')
+          ) {
+            existingDeltaIdx = k;
+            break;
+          }
+        }
+      }
+    }
+    const dbOpen = !this.deps.db.db || this.deps.db.db.open;
+    if (existingDeltaIdx >= 0) {
+      const existingEntry = slice[existingDeltaIdx]!;
+      const coalescedEntry = {
+        ...existingEntry,
+        digest: params.digest,
+        content: params.content,
+        ...(params.turnContinuation ? { turnContinuation: true } : {}),
+        timestampMs: Date.now(),
+      } as unknown as TolerantTranscriptEntry;
+      if (dbOpen && typeof this.deps.db.updateTranscriptEntry === 'function') {
+        try {
+          this.deps.db.updateTranscriptEntry(conversationAgentId, coalescedEntry);
+        } catch {
+          // non-fatal in mocked/read-only DB tests
+        }
+      }
+      slice[existingDeltaIdx] = coalescedEntry;
+      return { anchorEntryId, coalesced: true };
+    }
+    if (dbOpen && typeof this.deps.db.appendTranscriptEntry === 'function') {
+      try {
+        this.deps.db.appendTranscriptEntry(conversationAgentId, {
+          kind: 'runtime-context',
+          id: `rctx-${uuid().slice(0, 10)}`,
+          ...(params.isGroup ? { baselineKey: params.baselineKey, staticDigest: params.staticDigest } : {}),
+          digest: params.digest,
+          content: params.content,
+          ...(anchorEntryId ? { anchorEntryId } : {}),
+          ...(params.turnContinuation ? { turnContinuation: true } : {}),
+          timestampMs: Date.now(),
+        } as unknown as TolerantTranscriptEntry);
+      } catch {
+        // non-fatal in mocked/read-only DB tests
+      }
+    }
+    return { anchorEntryId, coalesced: false };
+  }
+
   buildWarmCompactionPrefix(
     agentId: string,
-  ): { messages: ChatMessage[]; tools?: ToolSpec[] } | undefined {
-    const cfg = this.deps.db.getModelConfigRow().config;
-    const compactionOverride = cfg.scenarioRoutes?.compaction?.profileId;
+    opts?: { keepRecentEntries?: number },
+  ): { messages: ChatMessage[]; tools?: ToolSpec[]; baseToolCount?: number } | undefined {
     const chatCandidate = this.deps.router.resolveCandidates(agentId)[0];
-    if (compactionOverride && chatCandidate && compactionOverride !== chatCandidate.profileId) {
+    const compactionCandidate = this.deps.router.resolveCandidates(agentId, 'compaction')[0];
+    if (compactionCandidate && chatCandidate && compactionCandidate.profileId !== chatCandidate.profileId) {
       return undefined;
     }
     const agent = this.deps.db.getAgentRecord(agentId);
@@ -581,36 +865,58 @@ export class ChatHistory {
     // Only use the public transcript, never an agent's live prompt.
     if (!agent || agent.isGroup) return undefined;
     const cached = this.deps.getSentPrefixState(`${agentId}:${agentId}:chat`);
-    const warmMessages =
-      cached && cached.messages.length >= 2
-        ? cached.messages
-        : planContextImages(this.buildChatHistory(agentId, agent, {
-            role: 'parent',
-            userId: agent.ownerUserId,
-            includeUserTimestamps: true,
-            pinSystemBaseline: true,
-            deferImageReads: true,
-          }));
+    const hasWarmCache = Boolean(cached && cached.messages.length >= 2);
+    let warmMessages = hasWarmCache
+      ? cached!.messages
+      : planContextImages(this.buildChatHistory(agentId, agent, {
+          role: 'parent',
+          userId: agent.ownerUserId,
+          includeUserTimestamps: true,
+          pinSystemBaseline: true,
+          deferImageReads: true,
+          preserveBaselineExternalMemory: true,
+        }));
+    if (
+      typeof this.deps.db.getLatestActiveCompaction === 'function' &&
+      typeof this.deps.db.getActiveTranscriptAfterSeq === 'function'
+    ) {
+      const plan = prepareAutoCompactionPlan(this.deps.db, agentId, opts?.keepRecentEntries);
+      if (plan.toArchive.length > 0) {
+        const cutIdx = resolveWarmPrefixArchiveCutIndex(warmMessages, plan.tail, plan.toArchive.length);
+        if (cutIdx !== undefined) {
+          warmMessages = warmMessages.slice(0, cutIdx);
+        }
+      }
+    }
     if (warmMessages.length < 2) return undefined;
     const windowLimit = chatCandidate?.contextWindowTokens ?? 128_000;
     if (estimateChatMessagesSize(warmMessages).tokens >= Math.floor(windowLimit * 0.92)) {
       return undefined;
     }
-    const allTools = this.deps.tools.getToolsForAgent(agentId, {
-      conversationAgentId: agentId,
-      userId: agent.ownerUserId,
-      modelSupportsVision: chatCandidate?.supportsVision === true,
-    });
-    const activatedSet = this.getEffectiveActivatedTools(agentId);
-    const partitioned = partitionDeferredTools(
-      allTools,
-      activatedSet,
-      this.getDeferredPartitionOptions(agentId, agent),
-    );
-    const tools = partitioned.activeTools;
+    let tools: ToolSpec[] | undefined;
+    let baseToolCount: number | undefined;
+    if (hasWarmCache && cached!.tools) {
+      tools = cached!.tools;
+      baseToolCount = cached!.baseToolCount;
+    } else {
+      const allTools = this.deps.tools.getToolsForAgent(agentId, {
+        conversationAgentId: agentId,
+        userId: agent.ownerUserId,
+        modelSupportsVision: chatCandidate?.supportsVision === true,
+      });
+      const activatedSet = this.getEffectiveActivatedTools(agentId, undefined, { includeBgControls: false });
+      const partitioned = partitionDeferredTools(
+        allTools,
+        activatedSet,
+        this.getDeferredPartitionOptions(agentId, agent),
+      );
+      tools = partitioned.activeTools;
+      baseToolCount = partitioned.baseToolCount;
+    }
     return {
       messages: stripEphemeralReasoningForPrefixCache(warmMessages),
       tools,
+      ...(typeof baseToolCount === 'number' ? { baseToolCount } : {}),
     };
   }
 
@@ -666,7 +972,15 @@ export class ChatHistory {
       isOnboarding?: boolean;
       proactiveTurn?: boolean;
       externalMemorySection?: string | null;
+      preserveBaselineExternalMemory?: boolean;
       maxUserSeq?: number;
+      assertLive?: () => void;
+      preloadedTranscriptWindow?: {
+        contextWindowTokens: number | undefined;
+        maxUserSeq: number | undefined;
+        window: ReturnType<typeof loadActiveTranscriptWindow>;
+      };
+      automationRun?: AutomationRunContext;
     },
   ): ChatMessage[] {
     const conversation = this.deps.db.getAgentRecord(conversationAgentId) ?? speaker;
@@ -692,12 +1006,37 @@ export class ChatHistory {
       resolveEffectiveSessionCallEnabled(this.deps.db, speaker.id, effectiveUserId);
     const effectiveRole: PromptRole = shareParentPrefixForAutomation ? 'parent' : (opts?.role ?? 'parent');
     const effectiveScenario: ScenarioKey | undefined = shareParentPrefixForAutomation ? undefined : opts?.scenario;
+    const autoBase = this.deps.prompts.settingsStore.getActiveBasePrompt('automation');
     const automationTailReminder = shareParentPrefixForAutomation
-      ? buildAutomationTailReminder(this.deps.prompts.settingsStore.getActiveBasePrompt('automation'), {
+      ? buildAutomationTailReminder(autoBase, {
           disableCallUser: !effectiveProactiveCallEnabled,
+          automationRun: opts?.automationRun,
         })
-      : null;
+      : (opts?.role === 'automation' || Boolean(opts?.automationRun))
+        ? formatAutomationRunIdentityHint(autoBase.locale, opts?.automationRun)
+        : null;
     const activeVisionCandidate = this.deps.router.resolveCandidates(speaker.id, effectiveScenario)[0];
+    const preloaded = opts?.preloadedTranscriptWindow;
+    const canReusePreloaded =
+      Boolean(preloaded) &&
+      !opts?.voiceCallMode &&
+      preloaded!.contextWindowTokens === activeVisionCandidate?.contextWindowTokens &&
+      preloaded!.maxUserSeq === opts?.maxUserSeq;
+    const { entries, windowStepped, latestCmp } = canReusePreloaded
+      ? preloaded!.window
+      : loadActiveTranscriptWindow(
+          this.deps.db,
+          conversationAgentId,
+          activeVisionCandidate?.contextWindowTokens,
+          { voiceCallMode: opts?.voiceCallMode, maxUserSeq: opts?.maxUserSeq },
+        );
+    if (!opts?.voiceCallMode) {
+      this.hydrateActivatedDeferredTools(
+        conversationAgentId,
+        speaker.id !== conversationAgentId ? speaker.id : undefined,
+        entries,
+      );
+    }
     const allPermittedForPrompt = this.deps.tools.getToolsForAgent(speaker.id, {
       conversationAgentId,
       userId: effectiveUserId,
@@ -726,89 +1065,62 @@ export class ChatHistory {
       effectiveUserId,
       allPermittedForPrompt,
     );
-    const assembled = this.deps.prompts.assemble({
-      role: effectiveRole,
-      speaker,
-      conversation,
-      userId: effectiveUserId,
-      isGroup: conversation.isGroup,
-      voiceCallMode: opts?.voiceCallMode,
-      proactiveCallEnabled: effectiveProactiveCallEnabled,
-      sessionCallEnabled: effectiveSessionCallEnabled,
-      scenario: effectiveScenario,
-      modelSupportsVision: activeVisionCandidate?.supportsVision === true,
-      ...promptBoxEnv,
-      syncedAttachments: opts?.syncedAttachments,
-      extraRuntimeSections: this.buildExtraRuntimeSections(
-        conversationAgentId,
-        partitionedForPrompt.deferredCatalog,
-        { voiceCallMode: opts?.voiceCallMode, speaker, externalMemorySection: opts?.externalMemorySection },
-      ),
-    });
-
-    const latestCmp = this.deps.db.getLatestActiveCompaction(conversationAgentId);
-    const afterSeq = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
-
-    const transcriptWin = computeActiveTranscriptWindow(activeVisionCandidate?.contextWindowTokens, {
-      voiceCallMode: opts?.voiceCallMode,
-    });
     const baselineKey = `${conversationAgentId}:${speaker.id}:${effectiveRole}:${opts?.voiceCallMode ? 'voice' : 'chat'}`;
-    let windowStepped = false;
-    const rawEntries = loadModelVisibleActiveTranscript(
-      this.deps.db,
-      conversationAgentId,
-      afterSeq,
-      transcriptWin.limit,
-      {
-        windowStride: transcriptWin.windowStride,
-        excludeTurnMarkers: true,
-        onWindowStepped: () => { windowStepped = true; },
-      },
-    );
-    const firstSeq = rawEntries[0]?.seq;
-    const markers =
-      typeof firstSeq === 'number' && typeof this.deps.db.getTurnMarkersInRange === 'function'
-        ? this.deps.db.getTurnMarkersInRange(conversationAgentId, firstSeq, Number.MAX_SAFE_INTEGER)
-        : [];
-    const reorderedEntries = reorderUnsteeredMidTurnEntries(rawEntries, markers);
-    const maxUserSeq = opts?.maxUserSeq;
-    const entries = (() => {
-      if (typeof maxUserSeq !== 'number' || maxUserSeq <= 0) return reorderedEntries;
-      const excludedUserIds = new Set<string>();
-      for (const e of reorderedEntries) {
-        if (typeof e.seq !== 'number' || e.seq <= maxUserSeq) continue;
-        if (e.kind === 'message' && !isInternalPeerEntry(e)) {
-          const msg = e as { role?: string; fromAgent?: unknown };
-          if ((msg.role === 'user' || msg.fromAgent) && e.id) excludedUserIds.add(e.id);
+    let activeBaseline: ReturnType<HostDatabase['getPromptBaseline']> =
+      opts?.pinSystemBaseline ? this.deps.db.getPromptBaseline(baselineKey) : null;
+    const shouldPreserveBaselineExternalMemory =
+      Boolean(opts?.pinSystemBaseline) &&
+      !opts?.voiceCallMode &&
+      (Boolean(opts?.preserveBaselineExternalMemory) || shareParentPrefixForAutomation) &&
+      (opts?.externalMemorySection === undefined || opts?.externalMemorySection === null);
+    let preservedExternalMemory: string | null = null;
+    if (shouldPreserveBaselineExternalMemory && activeBaseline?.lastRuntimeSectionsJson) {
+      try {
+        const parsed = JSON.parse(activeBaseline.lastRuntimeSectionsJson);
+        if (Array.isArray(parsed)) {
+          const sec = (parsed as RuntimeContextSection[]).find(
+            (s) => s?.key === 'external_memory' && typeof s.content === 'string' && s.content.trim(),
+          );
+          if (sec) preservedExternalMemory = sec.content.trim();
         }
+      } catch {
+        // ignore malformed baseline JSON
       }
-      return reorderedEntries.filter((e) => {
-        if (typeof e.seq === 'number' && e.seq > maxUserSeq) {
-          if (e.kind === 'user-attachment') return false;
-          if (e.kind === 'message' && !isInternalPeerEntry(e)) {
-            const msg = e as { role?: string; fromAgent?: unknown };
-            if (msg.role === 'user' || msg.fromAgent) return false;
-          }
-        }
-        if (e.kind === 'runtime-context') {
-          const anchor = (e as { anchorEntryId?: unknown }).anchorEntryId;
-          if (typeof anchor === 'string' && excludedUserIds.has(anchor)) return false;
-        }
-        if (e.kind === 'send-message' && typeof e.id === 'string' && (e.id.startsWith('status-') || e.id.startsWith('side-'))) {
-          const targetId =
-            (typeof (e as { interjectionTargetId?: unknown }).interjectionTargetId === 'string' &&
-              (e as { interjectionTargetId: string }).interjectionTargetId) ||
-            (typeof (e as { replyTo?: unknown }).replyTo === 'string' && (e as { replyTo: string }).replyTo) ||
-            '';
-          if (targetId && excludedUserIds.has(targetId)) return false;
-        }
-        return true;
+    }
+    const effectiveExternalMemorySection = opts?.externalMemorySection ?? preservedExternalMemory;
+    const assembleWithExternalMemory = (extMem: string | null | undefined) =>
+      this.deps.prompts.assemble({
+        role: effectiveRole,
+        speaker,
+        conversation,
+        userId: effectiveUserId,
+        isGroup: conversation.isGroup,
+        voiceCallMode: opts?.voiceCallMode,
+        proactiveCallEnabled: effectiveProactiveCallEnabled,
+        sessionCallEnabled: effectiveSessionCallEnabled,
+        scenario: effectiveScenario,
+        modelSupportsVision: activeVisionCandidate?.supportsVision === true,
+        ...promptBoxEnv,
+        syncedAttachments: opts?.syncedAttachments,
+        extraRuntimeSections: this.buildExtraRuntimeSections(
+          conversationAgentId,
+          partitionedForPrompt.deferredCatalog,
+          { voiceCallMode: opts?.voiceCallMode, speaker, externalMemorySection: extMem },
+        ),
       });
-    })();
+    let assembled = assembleWithExternalMemory(effectiveExternalMemorySection);
+    if (preservedExternalMemory && activeBaseline && activeBaseline.staticDigest !== assembled.staticDigest) {
+      // Static baseline invalidated and will be re-pinned; avoid carrying stale external_memory into the new baseline.
+      assembled = assembleWithExternalMemory(opts?.externalMemorySection);
+    }
+
     // A room shares posts, not private tool exchanges or runtime updates. Filter
     // before pairing calls or coalescing deltas. Legacy unowned rows are ambiguous.
     const slice = conversation.isGroup ? entries.filter(e => {
-      if (e.kind === 'runtime-context') return e.baselineKey === baselineKey && e.staticDigest === assembled.staticDigest;
+      if (e.kind === 'runtime-context') {
+        return Boolean((e as { topicSeed?: boolean }).topicSeed) ||
+          (e.baselineKey === baselineKey && e.staticDigest === assembled.staticDigest);
+      }
       if (e.kind === 'tool-call' || e.kind === 'tool-result') return e.groupSpeakerId === speaker.id;
       return true;
     }) : entries;
@@ -823,15 +1135,14 @@ export class ChatHistory {
     let effectiveSystemPrompt = promptSplit ? promptSplit.staticPrompt : assembled.prompt;
     let pinnedVolatileReminder: string | null = promptSplit?.volatileReminder ?? null;
     let pendingAnchoredRuntimeDelta: { anchorEntryId?: string; content: string } | null = null;
-    let activeBaseline: ReturnType<HostDatabase['getPromptBaseline']> = null;
     if (opts?.pinSystemBaseline) {
-      activeBaseline = this.deps.db.getPromptBaseline(baselineKey);
       const session = opts.voiceSession;
       // A new socket has no prior private reminders. Pin the current runtime once
       // at this cold boundary, including sections removed since the last call.
       const coldVoice = session && !session.chat;
       if (!activeBaseline || activeBaseline.staticDigest !== assembled.staticDigest ||
           (coldVoice && activeBaseline.initialRuntimeDigest !== assembled.runtimeContext.digest)) {
+        opts.assertLive?.();
         if (session) {
           session.chat = undefined;
           session.initialSections = assembled.runtimeContext.sections;
@@ -866,7 +1177,13 @@ export class ChatHistory {
             pinnedVolatileReminder = null;
             this.pinnedRuntimeTails.set(baselineKey, null);
           } else {
-            this.pinnedRuntimeTails.set(baselineKey, promptSplit.volatileReminder);
+            // Reconstruct deterministically from the persisted baseline runtime sections +
+            // static volatile sections so DB reloads never silently pin un-emitted changes.
+            pinnedVolatileReminder = reconstructVolatileTailFromBaseline(
+              promptSplit.volatileSections,
+              activeBaseline.lastRuntimeSectionsJson,
+            );
+            this.pinnedRuntimeTails.set(baselineKey, pinnedVolatileReminder);
           }
         }
         if (session && coldVoice) session.initialSections = assembled.runtimeContext.sections;
@@ -892,58 +1209,24 @@ export class ChatHistory {
                 opts.onVoiceRuntime?.(deltaText);
               }
             } else {
+              opts.assertLive?.();
               // Anchor the delta immediately before the latest user message (if present)
               // so the user's prompt stays final on this turn and the sequence stays
               // byte-identical on all future turns. Coalesce rapid updates for the same
               // anchorEntryId in place instead of appending stacked <system-reminder> blocks.
-              let anchorEntryId: string | undefined;
-              let existingDeltaIdx = -1;
-              for (let k = slice.length - 1; k >= 0; k--) {
-                const cand = slice[k]!;
-                if (cand.kind === 'message' && (cand as { role?: string }).role === 'user' && cand.id) {
-                  anchorEntryId = cand.id;
-                  break;
-                }
-                if (cand.kind === 'send-message' || cand.kind === 'tool-result') break;
-              }
-              if (anchorEntryId) {
-                for (let k = slice.length - 1; k >= 0; k--) {
-                  const cand = slice[k]!;
-                  if (cand.kind === 'send-message' || cand.kind === 'tool-result') break;
-                  if (
-                    cand.kind === 'runtime-context' &&
-                    (cand as { anchorEntryId?: string }).anchorEntryId === anchorEntryId &&
-                    cand.id &&
-                    !cand.id.startsWith('lane-')
-                  ) {
-                    existingDeltaIdx = k;
-                    break;
-                  }
-                }
-              }
-              if (existingDeltaIdx >= 0) {
-                const existingEntry = slice[existingDeltaIdx]!;
-                const coalescedEntry = {
-                  ...existingEntry,
-                  digest: assembled.runtimeContext.digest,
-                  content: deltaText,
-                  timestampMs: Date.now(),
-                } as unknown as TolerantTranscriptEntry;
-                this.deps.db.updateTranscriptEntry(conversationAgentId, coalescedEntry);
-                slice[existingDeltaIdx] = coalescedEntry;
-              } else {
-                this.deps.db.appendTranscriptEntry(conversationAgentId, {
-                  kind: 'runtime-context',
-                  id: `rctx-${uuid().slice(0, 10)}`,
-                  ...(conversation.isGroup ? { baselineKey, staticDigest: assembled.staticDigest } : {}),
-                  digest: assembled.runtimeContext.digest,
-                  content: deltaText,
-                  ...(anchorEntryId ? { anchorEntryId } : {}),
-                  timestampMs: Date.now(),
-                } as unknown as TolerantTranscriptEntry);
+              const { anchorEntryId, coalesced } = this.persistRuntimeContextEntry(conversationAgentId, slice, {
+                baselineKey,
+                staticDigest: assembled.staticDigest,
+                isGroup: conversation.isGroup,
+                digest: assembled.runtimeContext.digest,
+                content: deltaText,
+                allowAnchor: true,
+              });
+              if (!coalesced) {
                 pendingAnchoredRuntimeDelta = { anchorEntryId, content: deltaText };
               }
             }
+            opts.assertLive?.();
             this.deps.db.upsertPromptBaseline({
               cacheKey: baselineKey,
               agentId: conversationAgentId,
@@ -974,24 +1257,30 @@ export class ChatHistory {
 
     // Load latest unbranched compaction summary directly so it is never pushed out of a fixed tail window,
     // and retain active unbranched entries after `compactedThroughSeq` (never silently dropping retained turns).
-    const inlineSummary = Boolean(latestCmp?.summary && latestCmp.inlineSummary && !opts?.voiceCallMode);
-    if (latestCmp?.summary) {
+    const canSearchTranscripts = allPermittedForPrompt.some((t) => t.name === 'search_transcripts');
+    const injectedSummary = latestCmp ? formatCompactionSummaryForInjection(latestCmp).trim() : '';
+    const inlineSummary = Boolean(injectedSummary && latestCmp?.inlineSummary && !opts?.voiceCallMode);
+    if (injectedSummary && latestCmp) {
+      const searchHint = canSearchTranscripts
+        ? 'Earlier turns before this summary are searchable via `search_transcripts`.\n'
+        : '';
       const cmpHeader =
         opts?.includeUserTimestamps && typeof latestCmp.timestampMs === 'number' && latestCmp.timestampMs > 0
-          ? `Prior conversation summary (as of ${formatLocalTimestamp(latestCmp.timestampMs, userTz)} (${userTz})):\n`
-          : 'Prior conversation summary:\n';
+          ? `Prior conversation summary (as of ${formatLocalTimestamp(latestCmp.timestampMs, userTz)} (${userTz})):\n${searchHint}`
+          : `Prior conversation summary:\n${searchHint}`;
       msgs.push(inlineSummary
-        ? overflowSummaryMessage(latestCmp.summary)
-        : { role: 'system', content: `${cmpHeader}${latestCmp.summary}` });
+        ? overflowSummaryMessage(injectedSummary)
+        : { role: 'system', content: `${cmpHeader}${injectedSummary}` });
     }
     if (opts?.voiceSession) {
+      opts?.assertLive?.();
       opts.voiceSession.lastRuntimeDigest = assembled.runtimeContext.digest;
       // The socket already owns a sanitized snapshot of pre-call chat. Avoid
       // rebuilding its tools and reading attachments on every spoken turn.
       if (opts.voiceSession.chat) return msgs;
     }
     const historyStartIdx = msgs.length;
-    const anchoredDeltasByEntryId = new Map<string, string[]>();
+    const anchoredDeltasByEntryId = new Map<string, Array<{ content: string; turnContinuation: boolean }>>();
     const presentEntryIds = new Set<string>();
     const entryById = new Map<string, TolerantTranscriptEntry>();
     for (const e of slice) {
@@ -1006,14 +1295,17 @@ export class ChatHistory {
         const content = String((e as { content?: string }).content ?? '');
         if (anchor && presentEntryIds.has(anchor) && content.trim()) {
           const list = anchoredDeltasByEntryId.get(anchor) ?? [];
-          list.push(content);
+          list.push({
+            content,
+            turnContinuation: Boolean((e as { turnContinuation?: boolean }).turnContinuation),
+          });
           anchoredDeltasByEntryId.set(anchor, list);
         }
       }
     }
     if (pendingAnchoredRuntimeDelta?.anchorEntryId && presentEntryIds.has(pendingAnchoredRuntimeDelta.anchorEntryId)) {
       const list = anchoredDeltasByEntryId.get(pendingAnchoredRuntimeDelta.anchorEntryId) ?? [];
-      list.push(pendingAnchoredRuntimeDelta.content);
+      list.push({ content: pendingAnchoredRuntimeDelta.content, turnContinuation: false });
       anchoredDeltasByEntryId.set(pendingAnchoredRuntimeDelta.anchorEntryId, list);
     }
     const formatEntryTimestampSuffix = (tsMs: unknown): string => {
@@ -1292,13 +1584,14 @@ export class ChatHistory {
             role: 'tool',
             toolCallId: tc.id,
             name: tc.name,
-            // Rebuild the same model view and content-addressed spill preview
-            // used by the live loop so the next turn can reuse this prefix.
-            content: capToolResultContent(res.output, {
+            // Earlier turns already consumed this output. Replay a stable pointer instead
+            // of the live preview so old payloads never re-enter the context each turn;
+            // command digests are already small and replay byte-for-byte.
+            content: formatHistoricalToolStub(res.output, {
               toolName: tc.name,
               agentId: conversationAgentId,
               spillStore: this.deps.tools.getHooks().toolSpills,
-              replay: true,
+              isError: res.isError,
             }),
             ...(res.isError ? { isError: true } : {}),
           });
@@ -1314,12 +1607,11 @@ export class ChatHistory {
     };
 
     const toolRequestIds = new Set<string>();
-    for (const row of slice) {
-      if ((row as { branched?: boolean }).branched) continue;
-      if (row.kind === 'tool-call' || row.kind === 'tool-result') {
-        const reqId = (row as { requestId?: unknown }).requestId;
-        if (typeof reqId === 'string' && reqId) toolRequestIds.add(reqId);
-      }
+    for (const [callEntry, res] of toolResults) {
+      const callReqId = (callEntry as { requestId?: unknown }).requestId;
+      if (typeof callReqId === 'string' && callReqId) toolRequestIds.add(callReqId);
+      const resReqId = (res.entry as { requestId?: unknown }).requestId;
+      if (typeof resReqId === 'string' && resReqId) toolRequestIds.add(resReqId);
     }
 
     for (let i = 0; i < slice.length; i++) {
@@ -1575,7 +1867,8 @@ export class ChatHistory {
         flushPending();
         const content = String((e as { content?: string }).content ?? '');
         if (content.trim()) {
-          msgs.push({ role: 'user', content });
+          const msg: ChatMessage = { role: 'user', content };
+          msgs.push((e as { turnContinuation?: boolean }).turnContinuation ? turnReminder(msg) : msg);
           lastAssistantHasDegradedToolNote = false;
           lastAssistantRequestId = undefined;
         }
@@ -1615,8 +1908,9 @@ export class ChatHistory {
           }
           const anchoredDeltas = e.id ? anchoredDeltasByEntryId.get(e.id) : undefined;
           if (anchoredDeltas && anchoredDeltas.length > 0) {
-            for (const dText of anchoredDeltas) {
-              msgs.push({ role: 'user', content: dText });
+            for (const delta of anchoredDeltas) {
+              const msg: ChatMessage = { role: 'user', content: delta.content };
+              msgs.push(delta.turnContinuation ? turnReminder(msg) : msg);
               lastAssistantHasDegradedToolNote = false;
             }
           }
@@ -1716,15 +2010,18 @@ export class ChatHistory {
 
     flushToolCalls();
     flushPending();
-    if (pendingAnchoredRuntimeDelta && !pendingAnchoredRuntimeDelta.anchorEntryId) {
-      // Keep an attachment-only or trailing user turn final by placing the runtime reminder just before it.
+    const appendTrailingReminder = (msg: ChatMessage) => {
+      // Keep an attachment-only or trailing user turn final by placing the reminder just before it.
       const lastMsg = msgs[msgs.length - 1];
       const relayFollows = conversation.isGroup && opts?.injectedUserPrompt;
       if (lastMsg?.role === 'user' && msgs.length > historyStartIdx && !relayFollows) {
-        msgs.splice(msgs.length - 1, 0, { role: 'user', content: pendingAnchoredRuntimeDelta.content });
+        msgs.splice(msgs.length - 1, 0, msg);
       } else {
-        msgs.push({ role: 'user', content: pendingAnchoredRuntimeDelta.content });
+        msgs.push(msg);
       }
+    };
+    if (pendingAnchoredRuntimeDelta && !pendingAnchoredRuntimeDelta.anchorEntryId) {
+      appendTrailingReminder(turnReminder({ role: 'user', content: pendingAnchoredRuntimeDelta.content }));
     } else if (
       opts?.pinSystemBaseline &&
       !opts.voiceCallMode &&
@@ -1740,12 +2037,27 @@ export class ChatHistory {
             (e as { digest?: string }).digest === assembled.runtimeContext.digest,
         );
       if (!hasLatestRuntimeEntry) {
+        const baselineSections = extractBaselineRuntimeSections(
+          activeBaseline.pinnedSystemPrompt,
+          pinnedVolatileReminder,
+          assembled.runtimeContext.sections,
+        );
         const snapshotReminder = formatRuntimeContextDeltaReminder(
-          [],
+          baselineSections,
           assembled.runtimeContext.sections,
         );
         if (snapshotReminder) {
-          msgs.push({ role: 'user', content: snapshotReminder });
+          opts?.assertLive?.();
+          appendTrailingReminder(turnReminder({ role: 'user', content: snapshotReminder }));
+          this.persistRuntimeContextEntry(conversationAgentId, slice, {
+            baselineKey,
+            staticDigest: assembled.staticDigest,
+            isGroup: conversation.isGroup,
+            digest: assembled.runtimeContext.digest,
+            content: snapshotReminder,
+            allowAnchor: !(conversation.isGroup && opts?.injectedUserPrompt),
+            turnContinuation: true,
+          });
         }
       }
     }
@@ -1758,16 +2070,12 @@ export class ChatHistory {
         : bodyWithContract;
       msgs.push({ role: 'user', content: injectedContent });
     } else if (automationTailReminder) {
-      const reminderMsg = turnReminder({
-        role: 'user',
-        content: `<system-reminder>\n${automationTailReminder}\n</system-reminder>`,
-      });
-      const lastMsg = msgs[msgs.length - 1];
-      if (lastMsg?.role === 'user' && msgs.length > historyStartIdx) {
-        msgs.splice(msgs.length - 1, 0, reminderMsg);
-      } else {
-        msgs.push(reminderMsg);
-      }
+      appendTrailingReminder(
+        turnReminder({
+          role: 'user',
+          content: `<system-reminder>\n${automationTailReminder}\n</system-reminder>`,
+        }),
+      );
     }
     const firstUserIdx = msgs.findIndex(
       (m, idx) => idx >= historyStartIdx && m.role === 'user' && !isSyntheticTimeAnchorMessage(m),

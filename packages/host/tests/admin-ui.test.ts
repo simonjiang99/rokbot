@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { ADMIN_HTML, PRE_PAINT_THEME_SCRIPT } from '../src/server/admin-ui.js';
 import { ADMIN_UI_CORE_JS } from '../src/server/admin-ui-core.js';
 import { ADMIN_UI_PAGES_PRIMARY_JS } from '../src/server/admin-ui-pages-primary.js';
+import { ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS } from '../src/server/admin-ui/capabilities/webhooks-memory.js';
 import { ADMIN_SVG_JS, BOT_AVATAR_STYLE_ORDER, renderLivingLogoSvg } from '../src/server/admin-ui-svg.js';
 import { createHostServer } from '../src/server/app.js';
 import { HostDatabase } from '../src/storage/db.js';
@@ -28,6 +29,26 @@ describe('Admin UI (/admin/) cleanroom console', () => {
     for (const [idx, code] of scripts.entries()) {
       expect(() => new vm.Script(code, { filename: `admin-inline-${idx}.js` })).not.toThrow();
     }
+  });
+
+  it('edits the displayed webhook auth field without changing the other auth type', () => {
+    const input = { value: '' };
+    const sandbox = vm.createContext({ document: { getElementById: () => input } });
+    vm.runInContext(ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS, sandbox);
+    const readPatch = (webhook: Record<string, string>, value: string) => {
+      sandbox.webhook = webhook;
+      input.value = value;
+      return vm.runInContext('readWebhookInboundAuthFields(webhook)', sandbox);
+    };
+
+    const signatureOnly = { inboundSignatureHeader: 'x-hub-signature-256' };
+    expect(readPatch(signatureOnly, ' X-Hub-Signature-256 ')).toEqual({});
+    expect(readPatch(signatureOnly, 'X-Provider-Signature')).toEqual({
+      inboundSignatureHeader: 'X-Provider-Signature',
+    });
+    expect(readPatch({ ...signatureOnly, inboundTokenHeader: 'x-codeup-token' }, 'X-Provider-Token')).toEqual({
+      inboundTokenHeader: 'X-Provider-Token',
+    });
   });
 
   it('places synchronous zero-flash theme script in <head> before <style> and applies dark/light pre-paint', () => {
@@ -356,6 +377,65 @@ describe('Admin UI (/admin/) cleanroom console', () => {
         }),
       );
       expect(monthlyChart).toContain('>2026-12</text>');
+
+      // 2b. Speed formatting respects explicit null outputTokensPerSec and applies floor + reasoning deduction in legacy fallback
+      context.state.usageReport = {
+        ...payload,
+        items: [
+          {
+            id: 'server-null-speed',
+            createdAtMs: now,
+            kind: 'chat',
+            model: 'auto/deepseek-v4.1-flash',
+            providerId: 'prov',
+            input: 1000,
+            output: 426,
+            cached: 0,
+            reasoning: 426,
+            durationMs: 7800,
+            ttftMs: 7795,
+            generationMs: 5,
+            outputTokensPerSec: null,
+            status: 'ok',
+          },
+          {
+            id: 'legacy-buffered-fallback',
+            createdAtMs: now - 1000,
+            kind: 'chat',
+            model: 'legacy-model',
+            providerId: 'prov',
+            input: 1000,
+            output: 1065,
+            cached: 0,
+            reasoning: 943,
+            durationMs: 5051,
+            ttftMs: 5041,
+            generationMs: 10,
+            status: 'ok',
+          },
+          {
+            id: 'legacy-untimed-short',
+            createdAtMs: now - 2000,
+            kind: 'chat',
+            model: 'legacy-untimed',
+            providerId: 'prov',
+            input: 1000,
+            output: 426,
+            cached: 0,
+            reasoning: 0,
+            durationMs: null,
+            ttftMs: null,
+            generationMs: 5,
+            status: 'ok',
+          },
+        ],
+        total: 3,
+      };
+      const speedHtml = String(context.renderUsagePage());
+      expect(speedHtml).toContain('24.2 tok/s');
+      expect(speedHtml).not.toContain('85200');
+      expect(speedHtml).not.toContain('106500');
+      context.state.usageReport = payload;
 
       // 3. bindUsageEvents wires all 4 range pills with immediate render + loadPageData('usage')
       const calls: string[] = [];

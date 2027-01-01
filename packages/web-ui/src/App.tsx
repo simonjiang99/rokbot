@@ -65,31 +65,10 @@ export function applyDesktopDeepLink(
   },
 ): void {
   if (link.kind === 'connect') {
+    if (!isValidConnectUrl(link.url)) return;
     if (link.theme) actions.setAppearance(link.theme);
     actions.setPendingConnectLink(link);
-    if (link.auto && link.password) {
-      void useSessionStore
-        .getState()
-        .pair({
-          gatewayUrl: link.url,
-          username: link.username || 'admin',
-          password: link.password,
-        })
-        .then(async () => {
-          actions.setPendingConnectLink(null);
-          await Promise.all([
-            useSessionStore.getState().refreshHostContext(),
-            useRosterStore.getState().loadAgents(),
-          ]);
-          if (link.tab === 'connectors') actions.openConnectors('catalog');
-          else if (link.tab === 'settings') actions.openSettings('account' as SettingsAnchor);
-        })
-        .catch(() => {
-          actions.setRoute('login');
-        });
-    } else {
-      actions.setRoute('login');
-    }
+    actions.setRoute('login');
   } else if (link.kind === 'agent') {
     const ui = useUiStore.getState();
     ui.dismissOverlaysForNavigation();
@@ -172,7 +151,11 @@ import { getBootSnapshot, getDesktopBridge } from '@/transport/desktop-bridge';
 import { ToastHost } from '@/components/common/ToastHost';
 import { GlobalCanvasViewerHost } from '@/components/canvas/CanvasViewerModal';
 import { RokBotLivingLogo } from '@/components/common/LivingLogo';
-import { LoginPage, parseConnectDeepLink } from '@/components/login/LoginPage';
+import {
+  isValidConnectUrl,
+  LoginPage,
+  parseConnectFromSearch,
+} from '@/components/login/LoginPage';
 import { PopoutChatShell } from '@/components/workspace/PopoutChatShell';
 import { PopoutWorkbenchShell } from '@/components/workspace/PopoutWorkbenchShell';
 import { SpotlightShell } from '@/components/workspace/SpotlightShell';
@@ -211,11 +194,11 @@ export const App: React.FC = () => {
       const p = window.location.pathname;
       const h = window.location.hash;
       const params = new URLSearchParams(window.location.search);
-      const connectUri = params.get('connect') ? parseConnectDeepLink(params.get('connect')!) : null;
-      if (connectUri?.theme) {
-        setAppearance(connectUri.theme);
+      const connectParams = parseConnectFromSearch(window.location.search);
+      if (connectParams?.theme) {
+        setAppearance(connectParams.theme);
       }
-      if (params.get('connect') || params.get('url')) {
+      if (connectParams) {
         setRoute('login');
         return;
       }
@@ -250,9 +233,41 @@ export const App: React.FC = () => {
     });
 
     let unsubCua: (() => void) | undefined;
+    let unsubCuaShortcut: (() => void) | undefined;
+    let unsubSpotlightPrefs: (() => void) | undefined;
     if (bridge.cua) {
       void bridge.cua.status().then(setCuaStatus).catch(() => undefined);
       unsubCua = bridge.cua.onStatusChanged((snap) => setCuaStatus(snap));
+      if (bridge.cua.getEmergencyStopShortcut) {
+        void bridge.cua
+          .getEmergencyStopShortcut()
+          .then((st) => {
+            if (typeof st?.shortcut === 'string') {
+              useUiStore.getState().setCuaEmergencyStopShortcut(st.shortcut);
+            }
+          })
+          .catch(() => undefined);
+      }
+      unsubCuaShortcut = bridge.cua.onEmergencyStopShortcutChanged?.((st) => {
+        if (typeof st?.shortcut === 'string') {
+          useUiStore.getState().setCuaEmergencyStopShortcut(st.shortcut);
+        }
+      });
+    }
+    if (bridge.spotlight?.getPrefs) {
+      void bridge.spotlight
+        .getPrefs()
+        .then((prefs) => {
+          if (typeof prefs?.shortcut === 'string') {
+            useUiStore.getState().setSpotlightShortcut(prefs.shortcut);
+          }
+        })
+        .catch(() => undefined);
+      unsubSpotlightPrefs = bridge.spotlight.onPrefsChanged?.((prefs) => {
+        if (typeof prefs?.shortcut === 'string') {
+          useUiStore.getState().setSpotlightShortcut(prefs.shortcut);
+        }
+      });
     }
 
     let unsubRuntimePrefs: (() => void) | undefined;
@@ -335,6 +350,8 @@ export const App: React.FC = () => {
     return () => {
       unsubDeep();
       unsubCua?.();
+      unsubCuaShortcut?.();
+      unsubSpotlightPrefs?.();
       unsubRuntimePrefs?.();
       unsubAccounts?.();
       unsubDownload?.();

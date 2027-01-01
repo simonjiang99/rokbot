@@ -91,26 +91,43 @@ export class SummaryStreams {
   async streamSummaryText(params: {
     agentId: string;
     botId?: string;
+    ownerUserId?: string;
     systemPrompt: string;
     transcriptText: string;
     signal: AbortSignal;
-    warmPrefix?: { messages: ChatMessage[]; tools?: ToolSpec[] };
+    warmPrefix?: { messages: ChatMessage[]; tools?: ToolSpec[]; baseToolCount?: number };
   }): Promise<string> {
-    const ownerUserId = this.deps.db.getAgentRecord(params.agentId)?.ownerUserId ?? '';
+    const ownerUserId =
+      (typeof params.ownerUserId === 'string' && params.ownerUserId.trim()
+        ? params.ownerUserId.trim()
+        : undefined) ??
+      this.deps.db.getAgentRecord(params.agentId)?.ownerUserId ??
+      '';
     const runAttempt = async (attemptParams: {
       messages: ChatMessage[];
       tools?: ToolSpec[];
+      baseToolCount?: number;
       scenario: ScenarioKey | undefined;
     }): Promise<string> => {
       let llmSummary = '';
       const thinkSplitter = new ThinkTagSplitter();
+      const isWarmAttempt = attemptParams.scenario === undefined;
       for await (const { event, candidate } of this.deps.router.streamWithFallback(
         params.botId ?? params.agentId,
         {
           messages: attemptParams.messages,
           ...(attemptParams.tools ? { tools: attemptParams.tools, toolOrder: 'session' as const } : {}),
+          ...(attemptParams.tools && typeof attemptParams.baseToolCount === 'number'
+            ? { baseToolCount: attemptParams.baseToolCount }
+            : {}),
           signal: params.signal,
-          metadata: { agentId: params.agentId, scenario: 'compaction', ...(params.botId ? { botId: params.botId } : {}) },
+          metadata: {
+            agentId: params.agentId,
+            ...(params.botId ? { botId: params.botId } : {}),
+            ...(isWarmAttempt
+              ? { ...(ownerUserId ? { tenantKey: ownerUserId } : {}) }
+              : { scenario: 'compaction' }),
+          },
         },
         attemptParams.scenario,
       )) {
@@ -163,10 +180,13 @@ export class SummaryStreams {
 
     if (params.warmPrefix && params.warmPrefix.messages.length >= 2) {
       try {
-        const warmInstruction = `${params.systemPrompt}\n\nSummarize the conversation ABOVE into the structured 7-section handoff note. Output ONLY the summary text — do NOT call any tools.`;
+        const warmInstruction = `${params.systemPrompt}\n\nSummarize the conversation ABOVE (preserving prior Sections 1–3 via incremental ops and writing fresh Sections 4–7 in \`recent\`) into the structured 7-section handoff note. Output ONLY the summary JSON — do NOT call any tools.`;
         const warmText = await runAttempt({
           messages: [...params.warmPrefix.messages, { role: 'user', content: warmInstruction }],
           tools: params.warmPrefix.tools,
+          ...(typeof params.warmPrefix.baseToolCount === 'number'
+            ? { baseToolCount: params.warmPrefix.baseToolCount }
+            : {}),
           scenario: undefined,
         });
         if (warmText.trim()) return warmText;

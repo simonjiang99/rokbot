@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { startMockLlmServer, type MockLlmServerHandle } from '../benchmarks/mock-llm-server.js';
-import { contextReminder, planContext, turnReminder, type SentPrefixState } from '../src/kernel/context-planner.js';
+import { cloneMessagePreservingMarkers, contextReminder, isContextReminder, isSyntheticTimeAnchor, markSyntheticTimeAnchor, planContext, turnReminder, type SentPrefixState } from '../src/kernel/context-planner.js';
 import { estimateMessagesTokens } from '../src/kernel/context-pruning.js';
 import { rebuildPaysOff } from '../src/kernel/engine/context-cache-tracker.js';
 import type { ChatMessage } from '../src/kernel/providers/types.js';
@@ -168,6 +168,7 @@ describe('canonical context plan', () => {
       db.saveModelConfig({
         version: 1,
         providers: [{ id: 'p', name: 'Local', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'test' }],
+        // A legacy profile with threshold 0: startup migrates it to manual, keeping compaction off.
         profiles: [{ id: 'model', name: 'Model', providerId: 'p', model: 'local', contextWindowTokens: 8_000, summaryThresholdTokens: 0 }],
         defaultRoute: { profileId: 'model', effort: 'default', fallbacks: [] },
         botRoutes: {}, botVoiceRoutes: {}, scenarioRoutes: {},
@@ -339,5 +340,24 @@ describe('canonical context plan', () => {
       expect(bodies[1]!.slice(0, bodies[0]!.length)).toEqual(bodies[0]);
       expect(kernel.inspectContext(agentId).promptCache).toMatchObject({ status: 'warm-append', rebuildReason: 'none' });
     });
+  });
+
+  it('preserves reminder and synthetic time-anchor WeakSet markers across cloned handoff/fork snapshots', async () => {
+    const reminderMsg = turnReminder(user('mid-turn nudge'));
+    const anchorMsg = markSyntheticTimeAnchor(user('[Current time anchor]'));
+    const clonedReminder = cloneMessagePreservingMarkers(reminderMsg);
+    const clonedAnchor = cloneMessagePreservingMarkers(anchorMsg);
+
+    expect(clonedReminder).not.toBe(reminderMsg);
+    expect(clonedAnchor).not.toBe(anchorMsg);
+    expect(isContextReminder(clonedReminder)).toBe(true);
+    expect(isSyntheticTimeAnchor(clonedAnchor)).toBe(true);
+
+    const first = await planContext([system, anchorMsg, user('task'), reminderMsg], wide);
+    const resumed = await planContext(
+      [system, clonedAnchor, user('task'), clonedReminder, user('follow-up')],
+      { ...wide, previous: first.nextSentState },
+    );
+    expect(resumed.rebuildReason).toBe('none');
   });
 });

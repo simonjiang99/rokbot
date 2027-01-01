@@ -7,6 +7,7 @@ import {
   type WorktreeDiffSummary, type WorktreeInfo,
 } from '../engine/index.js';
 import type { ChatMessage } from '../providers/types.js';
+import { parseWorkerStatusMarker, resolveWorkerOutcomeStatusHint } from '../worker-wakeup-policy.js';
 import type { WorkerHandle, WorkerLoopDeps, WorkerParams } from './types.js';
 
 const MAX_CONCURRENT_SUBAGENTS_PER_PARENT = Math.max(
@@ -49,6 +50,59 @@ export function admitWorker(deps: WorkerLoopDeps, params: WorkerParams) {
 /** State shared by registration, per-step checkpoints and the final worker receipt. */
 export const MAX_PERSISTED_WORKER_MESSAGES = 160;
 
+/**
+ * Remove orphan `role: 'tool'` messages and strip unpaired non-trailing `toolCalls`
+ * after slicing a transcript tail. Preserves a trailing `assistant` message with
+ * unfulfilled `toolCalls` so `sanitizeWorkerMessagesForResume` can inject cancelled
+ * placeholders on resume.
+ */
+function sanitizeSlicedTail(tail: ChatMessage[]): ChatMessage[] {
+  let start = 0;
+  while (start < tail.length && tail[start]?.role === 'tool') {
+    start++;
+  }
+  const out: ChatMessage[] = [];
+  let i = start;
+  while (i < tail.length) {
+    const msg = tail[i]!;
+    if (msg.role === 'tool') {
+      i++;
+      continue;
+    }
+    if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+      const expectedIds = new Set(msg.toolCalls.map((tc) => tc.id));
+      const matchedTools: ChatMessage[] = [];
+      const answeredIds = new Set<string>();
+      let j = i + 1;
+      while (j < tail.length && tail[j]?.role === 'tool') {
+        const toolMsg = tail[j] as Extract<ChatMessage, { role: 'tool' }>;
+        if (expectedIds.has(toolMsg.toolCallId) && !answeredIds.has(toolMsg.toolCallId)) {
+          answeredIds.add(toolMsg.toolCallId);
+          matchedTools.push(toolMsg);
+        }
+        j++;
+      }
+      const isTrailingBatch = j === tail.length;
+      if (isTrailingBatch || answeredIds.size === expectedIds.size) {
+        out.push(msg, ...matchedTools);
+      } else {
+        const keptCalls = msg.toolCalls.filter((tc) => answeredIds.has(tc.id));
+        if (keptCalls.length > 0) {
+          out.push({ ...msg, toolCalls: keptCalls }, ...matchedTools);
+        } else if (msg.content.trim().length > 0 || msg.reasoning || msg.thinkingBlocks?.length) {
+          const { toolCalls: _dropped, ...rest } = msg;
+          out.push(rest);
+        }
+      }
+      i = j;
+      continue;
+    }
+    out.push(msg);
+    i++;
+  }
+  return out;
+}
+
 /** Truncate worker transcripts for persistence while keeping all leading system messages. */
 export function truncateWorkerMessagesForPersistence(
   msgs: ChatMessage[],
@@ -60,9 +114,59 @@ export function truncateWorkerMessagesForPersistence(
     leadingSystemCount++;
   }
   const tailBudget = Math.max(0, maxMessages - leadingSystemCount);
-  return tailBudget > 0
-    ? [...msgs.slice(0, leadingSystemCount), ...msgs.slice(-tailBudget)]
-    : msgs.slice(0, leadingSystemCount);
+  if (tailBudget <= 0) return msgs.slice(0, leadingSystemCount);
+  return [...msgs.slice(0, leadingSystemCount), ...sanitizeSlicedTail(msgs.slice(-tailBudget))];
+}
+
+/**
+ * Sanitize persisted worker messages before resuming a session in `messageSubagent`:
+ * drops any orphan `role: 'tool'` messages and injects cancelled placeholder `tool`
+ * results for any `assistant` message with unfulfilled `toolCalls`.
+ */
+export function sanitizeWorkerMessagesForResume(msgs: ChatMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  let i = 0;
+  while (i < msgs.length) {
+    const msg = msgs[i]!;
+    if (msg.role === 'tool') {
+      i++;
+      continue;
+    }
+    if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+      out.push(msg);
+      const expectedIds = new Set(msg.toolCalls.map((tc) => tc.id));
+      const answeredIds = new Set<string>();
+      let j = i + 1;
+      while (j < msgs.length && msgs[j]?.role === 'tool') {
+        const toolMsg = msgs[j] as Extract<ChatMessage, { role: 'tool' }>;
+        if (expectedIds.has(toolMsg.toolCallId) && !answeredIds.has(toolMsg.toolCallId)) {
+          answeredIds.add(toolMsg.toolCallId);
+          out.push(toolMsg);
+        }
+        j++;
+      }
+      for (const tc of msg.toolCalls) {
+        if (!answeredIds.has(tc.id)) {
+          out.push({
+            role: 'tool',
+            toolCallId: tc.id,
+            name: tc.name,
+            content: JSON.stringify({
+              ok: false,
+              cancelled: true,
+              error: 'Tool execution was cancelled or interrupted before completion.',
+            }),
+            isError: true,
+          });
+        }
+      }
+      i = j;
+      continue;
+    }
+    out.push(msg);
+    i++;
+  }
+  return out;
 }
 
 export class WorkerSession {
@@ -105,9 +209,11 @@ export class WorkerSession {
         ...(params.voiceCallId ? { voiceCallId: params.voiceCallId } : {}),
         ...(params.peerDelegation ? { peerDelegation: params.peerDelegation } : {}),
         ...(params.requireParentReport ? { requireParentReport: true } : {}),
+        ...(params.notifyOnComplete ? { notifyOnComplete: true } : {}),
         ...(params.targetUserEntryId ? { targetUserEntryId: params.targetUserEntryId } : {}),
         ...(params.targetUserSeq ? { targetUserSeq: params.targetUserSeq } : {}),
         ...(params.targetUserPrompt ? { targetUserPrompt: params.targetUserPrompt } : {}),
+        ...(params.originRequestIds?.length ? { originRequestIds: params.originRequestIds } : {}),
       },
       execute,
     );
@@ -224,7 +330,7 @@ export class WorkerSession {
 
   fail(ctx: SubagentExecutionContext, messages: ChatMessage[], result: string, error: string) {
     this.persist(ctx, 'error', messages, { error });
-    return { ok: false, result, error };
+    return { ok: false, result, error, statusHint: 'failed' as const };
   }
 
   async finish(ctx: SubagentExecutionContext, messages: ChatMessage[], finalText: string) {
@@ -237,11 +343,18 @@ export class WorkerSession {
         this.deps.workerActivity.workerChangedFiles.set(ctx.subagentId, diff.changedFiles.slice(0, 12));
       }
     }
-    const result = finalText || 'Subagent task completed.';
+    const rawResult = finalText || 'Subagent task completed.';
+    const parsedStatus = parseWorkerStatusMarker(rawResult);
+    const resolvedHint = resolveWorkerOutcomeStatusHint({
+      outcomeStatus: 'done',
+      resultText: rawResult,
+      explicitHint: parsedStatus.hint,
+    });
+    const result = parsedStatus.cleanedText || rawResult;
     if (this.deliveredToUser && this.params.background) {
       this.deps.workerActivity.backgroundWakeSkip.add(ctx.subagentId);
     }
     this.persist(ctx, 'done', messages, { result });
-    return { ok: true, result };
+    return { ok: true, result, ...(resolvedHint ? { statusHint: resolvedHint } : {}) };
   }
 }

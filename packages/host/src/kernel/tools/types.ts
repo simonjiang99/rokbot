@@ -1,3 +1,5 @@
+import type { SendToUserReason } from '@rokbot/protocol';
+import { sha256Hex } from '../../util/ids.js';
 import type { AcpKernelRunner } from '../acp/runner.js';
 import type { AutomationRunContext } from '../scheduler/types.js';
 import { computeToolFingerprint } from '../engine/tool-journal.js';
@@ -139,7 +141,15 @@ export type SendToUserFn = (params: {
   defaultReplyTo?: string;
   isHiddenTurn?: boolean;
   requireVisibleReply?: boolean;
-}) => { ok: boolean; entryId?: string; suppressedSilent?: boolean; endTurn?: boolean; error?: string };
+  reason?: SendToUserReason;
+}) => {
+  ok: boolean;
+  entryId?: string;
+  suppressedSilent?: boolean;
+  endTurn?: boolean;
+  reason?: SendToUserReason;
+  error?: string;
+};
 
 export type RunSubagentFn = (params: {
   parentAgentId: string;
@@ -147,10 +157,14 @@ export type RunSubagentFn = (params: {
   userId: string;
   prompt: string;
   subagentType: PromptRole;
+  role?: PromptRole;
+  automationRun?: AutomationRunContext;
   maxSteps?: number;
   fork?: boolean;
   worktree?: boolean;
   bubbleApprovals?: boolean;
+  sourceUserEntryId?: string;
+  attachSourceUserContext?: boolean;
 }) => Promise<{
   ok: boolean;
   result: string;
@@ -168,10 +182,15 @@ export type SpawnBackgroundSubagentFn = (params: {
   userId: string;
   prompt: string;
   subagentType: PromptRole;
+  role?: PromptRole;
+  automationRun?: AutomationRunContext;
   maxSteps?: number;
   fork?: boolean;
   worktree?: boolean;
   bubbleApprovals?: boolean;
+  sourceUserEntryId?: string;
+  attachSourceUserContext?: boolean;
+  notifyOnComplete?: boolean;
 }) => { ok: boolean; subagentId?: string; status?: 'running'; error?: string };
 
 export interface ToolRunnerHooks {
@@ -229,6 +248,8 @@ export interface ToolRunnerHooks {
     parentAgentId: string;
     conversationAgentId: string;
     userId: string;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     awaitResult?: boolean;
     timeoutMs?: number;
     bubbleApprovals?: boolean;
@@ -239,12 +260,16 @@ export interface ToolRunnerHooks {
     userId: string;
     prompt: string;
     subagentType: PromptRole;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     fork?: boolean;
     worktree?: boolean;
     background?: boolean;
     reuseSticky?: boolean;
     maxSteps?: number;
     bubbleApprovals?: boolean;
+    sourceUserEntryId?: string;
+    notifyOnComplete?: boolean;
   }) => Promise<Record<string, unknown>>;
   checkWorkerStatusFn?: (params: {
     parentAgentId: string;
@@ -255,6 +280,8 @@ export interface ToolRunnerHooks {
     parentAgentId: string;
     conversationAgentId: string;
     userId: string;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     subagentId?: string;
     message: string;
     awaitResult?: boolean;
@@ -271,6 +298,8 @@ export interface ToolRunnerHooks {
     agentId: string;
     conversationAgentId: string;
     userId: string;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     objective: string;
     acceptanceCriteria?: string;
     maxRounds?: number;
@@ -288,6 +317,8 @@ export interface ToolRunnerHooks {
     agentId: string;
     conversationAgentId: string;
     userId: string;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     spec: WorkflowSpec;
     signal?: AbortSignal;
   }) => Promise<WorkflowResult>;
@@ -379,6 +410,63 @@ export interface ToolRunnerHooks {
 
 export const DEMO_ONLY_TOOL_NAMES = new Set(['demo_calculator', 'generate_demo_image']);
 
+function isCompoundOrRedirectedShellCommand(command: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (ch === '\r' || ch === '\n' || ch === '\0') {
+      return true;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\') {
+        i += 1;
+        if (i >= command.length) return true;
+        const next = command[i]!;
+        if (next === '\r' || next === '\n' || next === '\0') return true;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === '`') return true;
+      if (ch === '$' && command[i + 1] === '(') return true;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      if (i >= command.length) return true;
+      const next = command[i]!;
+      if (next === '\r' || next === '\n' || next === '\0') return true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (
+      ch === ';' ||
+      ch === '&' ||
+      ch === '|' ||
+      ch === '`' ||
+      ch === '<' ||
+      ch === '>' ||
+      ch === '(' ||
+      ch === ')'
+    ) {
+      return true;
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      return true;
+    }
+  }
+  return quote !== null;
+}
+
 export function extractCommandBinary(command: string): string {
   const tokens = command.trim().split(/\s+/).filter(Boolean);
   for (const tok of tokens) {
@@ -398,13 +486,26 @@ export function buildActionSignature(toolName: string, args: Record<string, unkn
     return buildActionSignature(innerTool, {
       command: args.command,
       action: args.action,
+      ...(Array.isArray(args.actions) ? { actions: args.actions } : {}),
       path: args.path,
     });
   }
   if (toolName === 'box_exec' || toolName === 'await_shell') {
-    return `${toolName}:${extractCommandBinary(String(args.command ?? ''))}`;
+    const rawCmd = String(args.command ?? '').trim();
+    if (isCompoundOrRedirectedShellCommand(rawCmd)) {
+      return `${toolName}:compound:${sha256Hex(rawCmd).slice(0, 16)}`;
+    }
+    return `${toolName}:${extractCommandBinary(rawCmd)}`;
   }
   if (toolName === 'box_gui_action') {
+    if (Array.isArray(args.actions)) {
+      const normalizedActions = args.actions.map((step) =>
+        step && typeof step === 'object'
+          ? String((step as Record<string, unknown>).action ?? '').trim().toLowerCase() || 'unknown'
+          : 'invalid',
+      );
+      return `box_gui_action:batch:${sha256Hex(JSON.stringify(normalizedActions)).slice(0, 16)}`;
+    }
     return `box_gui_action:${String(args.action ?? 'default')}`;
   }
   if (
@@ -416,8 +517,9 @@ export function buildActionSignature(toolName: string, args: Record<string, unkn
     toolName === 'box_glob' ||
     toolName === 'box_grep'
   ) {
-    const rawPath = String(args.path ?? '/workspace');
-    const dir = path.posix.dirname(rawPath) || '/';
+    const rawPath = String(args.path ?? '/workspace').trim() || '/workspace';
+    const normalizedPath = path.posix.normalize(rawPath.replace(/\\/g, '/'));
+    const dir = path.posix.dirname(normalizedPath) || '/';
     return `${toolName}:${dir}`;
   }
   if (toolName.startsWith(CUA_TOOL_PREFIX) || CUA_DRIVER_TOOLS.some((t) => t.name === toolName)) {
@@ -446,9 +548,12 @@ export interface ToolExecOpts {
   isHiddenTurn?: boolean;
   requireVisibleReply?: boolean;
   defaultReplyTo?: string;
+  targetUserEntryId?: string;
   hostApproved?: boolean;
   /** Worker runs inside an isolated git worktree where main-workspace synced attachments are absent. */
   isolatedWorktree?: boolean;
+  /** Owning prompt role (e.g. 'automation') for policy inheritance across delegated workers. */
+  role?: PromptRole;
   /** Metadata for the owning routine run when executing under AutomationScheduler (#628). */
   automationRun?: AutomationRunContext;
   /** Set after a routine approval card already expired, preventing re-prompt loops (#628). */

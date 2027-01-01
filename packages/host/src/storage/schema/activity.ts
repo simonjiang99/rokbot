@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS webhooks (
   name TEXT NOT NULL,
   target_url TEXT NOT NULL DEFAULT '',
   secret TEXT NOT NULL,
+  inbound_token_header TEXT,
+  inbound_signature_header TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
   last_delivery_at_ms INTEGER,
   last_status INTEGER,
@@ -82,4 +84,6 @@ CREATE TABLE IF NOT EXISTS activity_inbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_activity_inbox_user ON activity_inbox(user_id, created_at_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_activity_inbox_agent ON activity_inbox(agent_id, created_at_ms DESC);`;
+CREATE INDEX IF NOT EXISTS idx_activity_inbox_agent ON activity_inbox(agent_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_inbox_unresolved_approvals ON activity_inbox(agent_id, created_at_ms)
+  WHERE kind = 'approval-needed' AND status != 'resolved';`;

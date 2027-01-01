@@ -10,9 +10,11 @@ import {
   type QuickConnectBody,
 } from '../kernel/model-presets.js';
 import type { AutomationScheduler } from '../kernel/scheduler.js';
+import { readInboundWebhookHeaders, resolveInboundWebhookHeaders } from '../kernel/scheduler/webhook-headers.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound, readJson, sendJson } from '../util/http.js';
 import { newToken, uuid } from '../util/ids.js';
+import { assertSafeEndpointUrlSync } from '../util/ssrf.js';
 import type { HotReloadResult, HotReloadScope } from './hot-reload.js';
 
 export interface ExtRouteDeps {
@@ -47,6 +49,7 @@ function mapWebhookRow(r: Record<string, unknown>) {
     targetUrl: String(r.target_url ?? ''),
     events: parseEventsJson(r.events_json),
     enabled: Boolean(r.enabled),
+    ...readInboundWebhookHeaders(r),
     inboundUrl: `/webhooks/trigger/${encodeURIComponent(String(r.id))}`,
     lastDeliveryAtMs: r.last_delivery_at_ms !== null && r.last_delivery_at_ms !== undefined ? Number(r.last_delivery_at_ms) : null,
     lastStatus: r.last_status !== null && r.last_status !== undefined ? Number(r.last_status) : null,
@@ -64,17 +67,15 @@ function assertWebhookAccess(deps: ExtRouteDeps, auth: AuthContext, row: Record<
   }
 }
 
-function validateHttpUrlFormat(rawUrl: string): string {
-  let parsed: URL;
+function assertValidWebhookTargetUrl(rawUrl: string, allowLocalhost: boolean): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
   try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw badRequest('invalid targetUrl');
+    assertSafeEndpointUrlSync(trimmed, allowLocalhost);
+    return trimmed;
+  } catch (err) {
+    throw badRequest(err instanceof Error ? err.message : 'invalid targetUrl');
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw badRequest('targetUrl must use http or https');
-  }
-  return rawUrl;
 }
 
 function normalizeEventsInput(raw: unknown): string[] {
@@ -151,6 +152,9 @@ export async function handleExtRoutes(
     }
     deps.auth.assertAgentAccess(auth, agentId);
 
+    if (body.targetUrl !== undefined && body.targetUrl !== null && typeof body.targetUrl !== 'string') {
+      throw badRequest('targetUrl must be a string');
+    }
     const rawTargetUrl = typeof body.targetUrl === 'string' ? body.targetUrl.trim() : '';
     const direction =
       typeof body.direction === 'string' && body.direction.trim()
@@ -164,19 +168,23 @@ export async function handleExtRoutes(
     if (direction === 'outbound' && !rawTargetUrl) {
       throw badRequest('targetUrl is required for outbound webhooks');
     }
-    const targetUrl = rawTargetUrl ? validateHttpUrlFormat(rawTargetUrl) : '';
+    const allowLocalhost = auth.user.role === 'admin' || auth.hasAdminStepUp;
+    const targetUrl = rawTargetUrl ? assertValidWebhookTargetUrl(rawTargetUrl, allowLocalhost) : '';
     const events = normalizeEventsInput(body.events);
     const enabled = body.enabled !== false ? 1 : 0;
+    const { inboundTokenHeader, inboundSignatureHeader } = resolveInboundWebhookHeaders(body);
 
     const id = uuid();
     const secret = newToken();
     const now = Date.now();
     deps.db.db
       .prepare(
-        `INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, secret, enabled, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, secret, enabled,
+           inbound_token_header, inbound_signature_header, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, agentId, auth.user.id, name, direction, targetUrl, JSON.stringify(events), secret, enabled, now);
+      .run(id, agentId, auth.user.id, name, direction, targetUrl, JSON.stringify(events), secret, enabled,
+        inboundTokenHeader, inboundSignatureHeader, now);
 
     const created = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(id) as Record<string, unknown>;
     sendJson(res, 201, {
@@ -347,10 +355,14 @@ export async function handleExtRoutes(
       const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
       const nextName =
         typeof body.name === 'string' && body.name.trim() ? body.name.trim() : String(cur.name);
+      if (body.targetUrl !== undefined && body.targetUrl !== null && typeof body.targetUrl !== 'string') {
+        throw badRequest('targetUrl must be a string');
+      }
+      const allowLocalhost = auth.user.role === 'admin' || auth.hasAdminStepUp;
       const nextTargetUrl =
         typeof body.targetUrl === 'string'
           ? body.targetUrl.trim()
-            ? validateHttpUrlFormat(body.targetUrl.trim())
+            ? assertValidWebhookTargetUrl(body.targetUrl.trim(), allowLocalhost)
             : ''
           : String(cur.target_url ?? '');
       const nextDirection =
@@ -366,12 +378,14 @@ export async function handleExtRoutes(
       const nextEvents =
         body.events !== undefined ? JSON.stringify(normalizeEventsInput(body.events)) : String(cur.events_json ?? '["*"]');
       const nextEnabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : Number(cur.enabled);
+      const { inboundTokenHeader, inboundSignatureHeader } = resolveInboundWebhookHeaders(body, readInboundWebhookHeaders(cur));
 
       deps.db.db
         .prepare(
-          'UPDATE webhooks SET name = ?, direction = ?, target_url = ?, events_json = ?, enabled = ? WHERE id = ?',
+          `UPDATE webhooks SET name = ?, direction = ?, target_url = ?, events_json = ?, enabled = ?,
+             inbound_token_header = ?, inbound_signature_header = ? WHERE id = ?`,
         )
-        .run(nextName, nextDirection, nextTargetUrl, nextEvents, nextEnabled, webhookId);
+        .run(nextName, nextDirection, nextTargetUrl, nextEvents, nextEnabled, inboundTokenHeader, inboundSignatureHeader, webhookId);
 
       const updated = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(webhookId) as Record<string, unknown>;
       sendJson(res, 200, { ok: true, id: webhookId, webhook: mapWebhookRow(updated) });

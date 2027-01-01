@@ -6,6 +6,8 @@ import {
 } from '../engine/index.js';
 import type { ToolCall } from '../providers/types.js';
 import { buildActionSignature, type ApprovalCheck, type ToolExecutionResult } from '../tools.js';
+import { AUTOMATION_TOOL_DENY, isToolDeniedByRolePolicy } from '../tools/role-policy.js';
+import { truncateUtf16Safe } from '../../util/text-safe.js';
 import type { WorkerSession } from './lifecycle.js';
 
 type WorkerAuthorization =
@@ -46,6 +48,16 @@ async function waitForApproval(
 ): Promise<SubagentApprovalDecision> {
   const { deps, params, speaker, conv } = session;
   const approvalTc = effectiveArgs === tc.arguments ? tc : { ...tc, arguments: effectiveArgs };
+  const collapsedPrompt = params.prompt.replace(/\s+/g, ' ').trim();
+  const taskPrompt = collapsedPrompt
+    ? collapsedPrompt.length > 120
+      ? `${truncateUtf16Safe(collapsedPrompt, 119).trimEnd()}…`
+      : collapsedPrompt
+    : undefined;
+  const workerName =
+    params.peerDelegation?.targetAgentName?.trim() ||
+    (speaker.id !== conv.id ? speaker.name?.trim() : undefined) ||
+    undefined;
   const { cardId, approvalTargetId } = deps.approvals.emitApprovalRequest({
     conv,
     speaker,
@@ -71,6 +83,8 @@ async function waitForApproval(
       subagentId: ctx.subagentId,
       subagentType: params.subagentType,
       background: params.background,
+      ...(taskPrompt ? { taskPrompt } : {}),
+      ...(workerName ? { workerName } : {}),
     },
     suppressVoiceNotice: params.origin === 'voice',
   });
@@ -126,15 +140,31 @@ export async function authorizeWorkerTool(
   const { deps, params, speaker, conv } = session;
   const toolName = tc.name;
   if (ctx.signal.aborted) return rejected({ error: 'Subagent aborted', aborted: true, toolName }, 'aborted');
-  if (excludedTools.has(toolName)) {
-    if (params.subagentType === 'automation') {
+  const effectiveRole =
+    params.role === 'automation' || params.subagentType === 'automation'
+      ? 'automation'
+      : params.role;
+  const isAutomationContext = effectiveRole === 'automation' || Boolean(params.automationRun);
+  const deniedByRolePolicy = isToolDeniedByRolePolicy(toolName, effectiveRole, params.automationRun, tc.arguments);
+  if (excludedTools.has(toolName) || deniedByRolePolicy) {
+    if (isAutomationContext && (deniedByRolePolicy || AUTOMATION_TOOL_DENY.has(toolName))) {
       deps.db.recordSecurityAudit({
         eventType: 'automation.tool_denied',
         actorUserId: params.userId,
         targetId: speaker.id,
         outcome: 'deny',
-        detail: { toolName, subagentId: ctx.subagentId, subagentType: params.subagentType },
+        detail: {
+          toolName,
+          subagentId: ctx.subagentId,
+          subagentType: params.subagentType,
+          role: effectiveRole ?? null,
+          automationId: params.automationRun?.automationId ?? null,
+          automationName: params.automationRun?.automationName ?? null,
+        },
       });
+    }
+    if (deniedByRolePolicy) {
+      return rejected({ error: 'Tool not available in automation runs', blockedByRolePolicy: true, toolName });
     }
     return rejected({ error: `Tool ${toolName} is disabled inside ${params.fork === true ? 'forked subagents' : 'subagents'}` });
   }

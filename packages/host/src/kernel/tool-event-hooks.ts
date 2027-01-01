@@ -8,8 +8,10 @@ import type { AgentMessages } from './agent-messages.js';
 import { groupRelayNotice, type GroupOrchestrator } from './group-orchestrator.js';
 import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import type { ToolRunnerHooks } from './tools.js';
+import { shouldKeepExplicitReplyTo } from './turn-kickoff.js';
 import type { TurnLifecycle } from './turn-lifecycle.js';
 import type { RunHiddenTurn } from './turn-queue.js';
+import { parseSendToUserReason } from './worker-wakeup-policy.js';
 
 /** Publish tool-driven changes to the transcript, inbox and progress surfaces. */
 export function createToolEventHooks(deps: {
@@ -28,7 +30,7 @@ export function createToolEventHooks(deps: {
 > {
   return {
     isDuplicateHiddenReply: deps.isDuplicateHiddenReply,
-    sendToUserFn: ({ agentId, userId, content, requestId, author, replyTo, defaultReplyTo, isHiddenTurn, requireVisibleReply }) => {
+    sendToUserFn: ({ agentId, userId, content, requestId, author, replyTo, defaultReplyTo, isHiddenTurn, requireVisibleReply, reason }) => {
       const rawCleaned = stripThinkTagBlocks(content);
       if (!hasVisibleText(rawCleaned)) {
         if (containsOnlyInvisibleNonWhitespace(rawCleaned) && !requireVisibleReply) {
@@ -49,8 +51,19 @@ export function createToolEventHooks(deps: {
       if (isHiddenTurn && !requireVisibleReply && deps.isDuplicateHiddenReply?.(agentId, cleaned)) {
         return { ok: true, suppressedSilent: true, endTurn: true };
       }
-      const resolvedReplyTo = replyTo || defaultReplyTo;
+      const validatedReason = parseSendToUserReason(reason);
       const ag = deps.db.getAgentRecord(agentId);
+      const isGroup = Boolean(ag?.isGroup);
+      let resolvedReplyTo: string | undefined;
+      if (replyTo) {
+        if (shouldKeepExplicitReplyTo(deps.db, agentId, replyTo, { requestId, isGroup })) {
+          resolvedReplyTo = replyTo;
+        }
+      } else if (defaultReplyTo && !isGroup) {
+        if (shouldKeepExplicitReplyTo(deps.db, agentId, defaultReplyTo, { requestId, isGroup: false })) {
+          resolvedReplyTo = defaultReplyTo;
+        }
+      }
       const ownerId = ag?.ownerUserId ?? userId;
       const entry = deps.db.appendTranscriptEntry(agentId, {
         kind: 'send-message',
@@ -59,11 +72,12 @@ export function createToolEventHooks(deps: {
         ...(requestId ? { requestId } : {}),
         ...(author ? { author } : {}),
         ...(resolvedReplyTo ? { replyTo: resolvedReplyTo } : {}),
+        ...(validatedReason ? { reason: validatedReason } : {}),
         message: { type: 'text', content: cleaned },
         timestampMs: Date.now(),
       });
       deps.bus.publish('transcript', { type: 'appended', agentId, entry }, { ownerUserId: ownerId, agentId });
-      return { ok: true, entryId: entry.id };
+      return { ok: true, entryId: entry.id, ...(validatedReason ? { reason: validatedReason } : {}) };
     },
     onTasksChanged: (agentId) => {
       deps.db.recomputeActiveProgress(agentId);

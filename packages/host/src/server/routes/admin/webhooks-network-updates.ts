@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { parseAcceptLanguageHeader } from '@rokbot/protocol';
 import { deliverOutboundWebhook } from '../../../kernel/kernel.js';
+import { readInboundWebhookHeaders, resolveInboundWebhookHeaders } from '../../../kernel/scheduler/webhook-headers.js';
 import { getPluginEngine } from '../../../plugins/engine.js';
 import { badRequest, forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
 import {
@@ -9,8 +10,50 @@ import {
   validateSuggestionPromptInput,
 } from '../local/helpers.js';
 import { newToken, uuid } from '../../../util/ids.js';
+import { assertSafeEndpointUrlSync } from '../../../util/ssrf.js';
 import { HOST_BOOT_ID, HOST_VERSION } from '../../rpc.js';
 import type { AdminRouteContext } from './context.js';
+
+function assertValidWebhookTargetUrl(rawUrl: string, allowLocalhost: boolean): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    assertSafeEndpointUrlSync(trimmed, allowLocalhost);
+    return trimmed;
+  } catch (err) {
+    throw badRequest(err instanceof Error ? err.message : 'invalid webhook targetUrl');
+  }
+}
+
+const MAX_INVITE_TOKENS = 500;
+
+function isInviteExpiredRevokedOrExhausted(inv: Record<string, unknown>, nowMs: number): boolean {
+  if (inv.revokedAtMs) return true;
+  const exp = typeof inv.expiresAtMs === 'number' ? inv.expiresAtMs : Number(inv.expiresAtMs ?? 0);
+  if (Number.isFinite(exp) && exp > 0 && exp <= nowMs) return true;
+  const maxUses = typeof inv.maxUses === 'number' && inv.maxUses > 0 ? inv.maxUses : 1;
+  const uses = typeof inv.uses === 'number' && inv.uses > 0 ? inv.uses : 0;
+  return uses >= maxUses;
+}
+
+function pruneInviteTokens(
+  invites: Record<string, unknown>[],
+  nowMs: number,
+  preserveId?: string,
+  maxCount = MAX_INVITE_TOKENS,
+): Record<string, unknown>[] {
+  const filtered = invites.filter((inv) => {
+    if (preserveId && inv.id === preserveId) return true;
+    return !isInviteExpiredRevokedOrExhausted(inv, nowMs);
+  });
+  if (filtered.length <= maxCount) return filtered;
+  if (!preserveId) return filtered.slice(0, maxCount);
+  const preserved = filtered.find((inv) => inv.id === preserveId);
+  if (!preserved) return filtered.slice(0, maxCount);
+  const head = filtered.slice(0, maxCount);
+  if (head.some((inv) => inv.id === preserveId)) return head;
+  return [...head.slice(0, maxCount - 1), preserved];
+}
 
 export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteContext): Promise<boolean> {
   const { req, res, url, method, sub, auth, deps } = ctx;
@@ -19,10 +62,16 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
     const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
     const rows = (
       deps.db.db
-        .prepare('SELECT id, agent_id, automation_id, name, direction, target_url, events_json, plugin_id, plugin_event, enabled, last_delivery_at_ms, last_status, created_at_ms FROM webhooks ORDER BY created_at_ms DESC')
+        .prepare(`SELECT id, agent_id, automation_id, name, direction, target_url, events_json, plugin_id, plugin_event,
+          enabled, last_delivery_at_ms, last_status, created_at_ms, inbound_token_header, inbound_signature_header
+          FROM webhooks ORDER BY created_at_ms DESC`)
         .all() as Record<string, unknown>[]
     ).filter((w) => w.agent_id == null || ownedAgentIds.has(String(w.agent_id)));
-    sendJson(res, 200, { ok: true, webhooks: rows });
+    const webhooks = rows.map(({ inbound_token_header, inbound_signature_header, ...row }) => ({
+      ...row,
+      ...readInboundWebhookHeaders({ inbound_token_header, inbound_signature_header }),
+    }));
+    sendJson(res, 200, { ok: true, webhooks });
     return true;
   }
 
@@ -31,7 +80,13 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
     const id = uuid();
     const secret = newToken();
     const name = String(body.name ?? 'Webhook');
-    const targetUrl = String(body.targetUrl ?? '');
+    if (body.targetUrl !== undefined && body.targetUrl !== null && typeof body.targetUrl !== 'string') {
+      throw badRequest('targetUrl must be a string');
+    }
+    const targetUrl = assertValidWebhookTargetUrl(
+      typeof body.targetUrl === 'string' ? body.targetUrl : '',
+      auth.user.role === 'admin',
+    );
     const agentId = typeof body.agentId === 'string' && body.agentId ? body.agentId : null;
     if (agentId) deps.auth.assertAgentAccess(auth, agentId);
     const direction =
@@ -57,10 +112,14 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
         }
       }
     }
+    const authHeaders = resolveInboundWebhookHeaders(body);
     deps.db.db
-      .prepare('INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, plugin_id, plugin_event, secret, enabled, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)')
-      .run(id, agentId, auth.user.id, name, direction, targetUrl, eventsJson, pluginId, pluginEvent, secret, Date.now());
-    sendJson(res, 201, { ok: true, id, secret, ...(pluginId ? { pluginId } : {}), ...(pluginEvent ? { pluginEvent } : {}) });
+      .prepare(`INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, plugin_id,
+        plugin_event, secret, enabled, inbound_token_header, inbound_signature_header, created_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`)
+      .run(id, agentId, auth.user.id, name, direction, targetUrl, eventsJson, pluginId, pluginEvent, secret,
+        authHeaders.inboundTokenHeader, authHeaders.inboundSignatureHeader, Date.now());
+    sendJson(res, 201, { ok: true, id, secret, ...authHeaders, ...(pluginId ? { pluginId } : {}), ...(pluginEvent ? { pluginEvent } : {}) });
     return true;
   }
 
@@ -147,15 +206,35 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
       const cur = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(webhookId) as Record<string, unknown> | undefined;
       if (!cur) throw notFound(`webhook not found: ${webhookId}`);
       if (cur.agent_id != null) deps.auth.assertAgentAccess(auth, String(cur.agent_id));
+      const authHeaders = resolveInboundWebhookHeaders(body, readInboundWebhookHeaders(cur));
+      let nextTargetUrl = String(cur.target_url ?? '');
+      if (body.targetUrl !== undefined) {
+        if (body.targetUrl !== null && typeof body.targetUrl !== 'string') {
+          throw badRequest('targetUrl must be a string');
+        }
+        const hookOwnerId = cur.owner_user_id
+          ? String(cur.owner_user_id)
+          : cur.agent_id
+            ? deps.db.getAgentRecord(String(cur.agent_id))?.ownerUserId
+            : auth.user.id;
+        const hookOwnerRole = hookOwnerId ? deps.db.getUserById(hookOwnerId)?.role : auth.user.role;
+        nextTargetUrl = assertValidWebhookTargetUrl(
+          typeof body.targetUrl === 'string' ? body.targetUrl : '',
+          hookOwnerRole === 'admin',
+        );
+      }
       deps.db.db
-        .prepare('UPDATE webhooks SET name = ?, target_url = ?, enabled = ? WHERE id = ?')
+        .prepare(`UPDATE webhooks SET name = ?, target_url = ?, enabled = ?,
+           inbound_token_header = ?, inbound_signature_header = ? WHERE id = ?`)
         .run(
           typeof body.name === 'string' ? body.name : String(cur.name),
-          typeof body.targetUrl === 'string' ? body.targetUrl : String(cur.target_url),
+          nextTargetUrl,
           body.enabled !== undefined ? (body.enabled ? 1 : 0) : Number(cur.enabled),
+          authHeaders.inboundTokenHeader,
+          authHeaders.inboundSignatureHeader,
           webhookId,
         );
-      sendJson(res, 200, { ok: true, id: webhookId });
+      sendJson(res, 200, { ok: true, id: webhookId, ...authHeaders });
       return true;
     }
     if (method === 'DELETE') {
@@ -396,17 +475,23 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
   }
 
   if (sub === '/invites' && method === 'GET') {
-    const invites = deps.db.getJsonScope<Record<string, unknown>[]>('invite_tokens', []);
+    const invites = deps.db.db.transaction(() => {
+      const rawInvites = deps.db.getJsonScope<Record<string, unknown>[]>('invite_tokens', []);
+      const pruned = pruneInviteTokens(rawInvites, Date.now());
+      if (pruned.length !== rawInvites.length) {
+        deps.db.setJsonScope('invite_tokens', pruned);
+      }
+      return pruned;
+    })();
     sendJson(res, 200, { ok: true, invites });
     return true;
   }
 
   if (sub === '/invites' && method === 'POST') {
     const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
-    const invites = deps.db.getJsonScope<Record<string, unknown>[]>('invite_tokens', []);
+    const now = Date.now();
     const id = `inv-${uuid().slice(0, 10)}`;
     const token = newToken();
-    const now = Date.now();
     const ttlHours = typeof body.ttlHours === 'number' && body.ttlHours > 0 ? Math.min(720, body.ttlHours) : 72;
     const item = {
       id,
@@ -420,15 +505,21 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
       expiresAtMs: now + ttlHours * 3600_000,
       revokedAtMs: null,
     };
-    invites.unshift(item);
-    deps.db.setJsonScope('invite_tokens', invites);
-    deps.db.recordSecurityAudit({
-      eventType: 'admin_invite_created',
-      actorUserId: auth.user.id,
-      targetId: id,
-      outcome: 'allowed',
-      detail: { role: item.role, maxUses: item.maxUses },
-    });
+    deps.db.db.transaction(() => {
+      const invites = pruneInviteTokens(
+        deps.db.getJsonScope<Record<string, unknown>[]>('invite_tokens', []),
+        now,
+      );
+      invites.unshift(item);
+      deps.db.setJsonScope('invite_tokens', invites.slice(0, MAX_INVITE_TOKENS));
+      deps.db.recordSecurityAudit({
+        eventType: 'admin_invite_created',
+        actorUserId: auth.user.id,
+        targetId: id,
+        outcome: 'allowed',
+        detail: { role: item.role, maxUses: item.maxUses },
+      });
+    })();
     const publicBase = (deps.origin ?? `${url.protocol}//${url.host}`).replace(/\/+$/, '');
     sendJson(res, 201, { ok: true, invite: item, inviteUrl: `${publicBase}/invite/${token}` });
     return true;
@@ -437,9 +528,16 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
   const inviteDelMatch = /^\/invites\/([^/]+)$/.exec(sub);
   if (inviteDelMatch && method === 'DELETE') {
     const targetId = decodeURIComponent(inviteDelMatch[1]!);
-    const invites = deps.db.getJsonScope<Record<string, unknown>[]>('invite_tokens', []);
-    const next = invites.map((i) => (i.id === targetId ? { ...i, revokedAtMs: Date.now() } : i));
-    deps.db.setJsonScope('invite_tokens', next);
+    const now = Date.now();
+    deps.db.db.transaction(() => {
+      const rawInvites = deps.db.getJsonScope<Record<string, unknown>[]>('invite_tokens', []);
+      // Keep the newly revoked targetId with revokedAtMs so public invite links report 410 revoked,
+      // while pruning other already-expired/revoked entries.
+      const next = pruneInviteTokens(rawInvites, now, targetId).map((i) =>
+        i.id === targetId ? { ...i, revokedAtMs: now } : i,
+      );
+      deps.db.setJsonScope('invite_tokens', next);
+    })();
     sendJson(res, 200, { ok: true, id: targetId });
     return true;
   }

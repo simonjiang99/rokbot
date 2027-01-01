@@ -1,6 +1,6 @@
 import { uuid } from '../util/ids.js';
 
-export type TurnPhase = 'QUEUED' | 'RUNNING' | 'WAITING_TOOL' | 'CANCELLING' | 'CANCELLED' | 'COMPLETED';
+export type TurnPhase = 'QUEUED' | 'RUNNING' | 'WAITING_TOOL' | 'SETTLING' | 'CANCELLING' | 'CANCELLED' | 'COMPLETED';
 
 /** The turn ID is also the generation token. Never reuse a controller across queued turns. */
 export class TurnGeneration {
@@ -45,13 +45,21 @@ export class TurnGeneration {
     this.seal = seal;
   }
 
+  /** End the model/tool loop while keeping `signal` abortable during post-turn compaction. */
+  beginSettling(): void {
+    this.seal = undefined;
+    if (this.phase === 'RUNNING' || this.phase === 'WAITING_TOOL') {
+      this.phase = 'SETTLING';
+    }
+  }
+
   cancel(discardSteers = false): void {
     if (this.phase === 'QUEUED') {
       this.phase = 'CANCELLED';
       this.onQueuedCancel();
       return;
     }
-    if (this.phase !== 'RUNNING' && this.phase !== 'WAITING_TOOL') return;
+    if (this.phase !== 'RUNNING' && this.phase !== 'WAITING_TOOL' && this.phase !== 'SETTLING') return;
     this.phase = 'CANCELLING';
     this.discardSteers = discardSteers;
     // Abort listeners may synchronously submit a new prompt. Close the old inbox first.
@@ -96,6 +104,7 @@ function untilAborted<T>(signal: AbortSignal, operation: Promise<T>): Promise<T>
 }
 
 export type TurnPriority = 'user' | 'background';
+export type TurnIdleListener = (convId: string) => void;
 
 interface QueuedTurn {
   turn: TurnGeneration;
@@ -111,8 +120,34 @@ export class TurnLifecycle {
   private readonly resolveTails = new Map<string, () => void>();
   private readonly waiting = new Map<string, Set<TurnGeneration>>();
   private readonly active = new Map<string, TurnGeneration>();
+  private readonly idleListeners = new Set<TurnIdleListener>();
+  private readonly lastIdleAtByConv = new Map<string, number>();
 
-  constructor(private readonly onIdle?: () => void) {}
+  constructor(onIdle?: TurnIdleListener) {
+    if (onIdle) this.idleListeners.add(onIdle);
+  }
+
+  subscribeIdle(listener: TurnIdleListener): () => void {
+    this.idleListeners.add(listener);
+    return () => {
+      this.idleListeners.delete(listener);
+    };
+  }
+
+  lastIdleAt(id: string): number {
+    return this.lastIdleAtByConv.get(id) ?? 0;
+  }
+
+  private emitIdle(id: string): void {
+    this.lastIdleAtByConv.set(id, Date.now());
+    for (const listener of [...this.idleListeners]) {
+      try {
+        listener(id);
+      } catch {
+        // Never let an idle listener break queue settlement.
+      }
+    }
+  }
 
   busyIds() { return this.tails.keys(); }
 
@@ -213,7 +248,7 @@ export class TurnLifecycle {
           const done = this.resolveTails.get(id);
           this.resolveTails.delete(id);
           done?.();
-          this.onIdle?.();
+          this.emitIdle(id);
         }
       });
 
@@ -252,6 +287,7 @@ export class TurnLifecycle {
       const resolveIdle = this.resolveTails.get(id);
       this.resolveTails.delete(id);
       resolveIdle?.();
+      if (resolveIdle) this.emitIdle(id);
     }
   }
 

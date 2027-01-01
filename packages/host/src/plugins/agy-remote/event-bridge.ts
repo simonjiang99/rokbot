@@ -66,6 +66,7 @@ const META_TTL_MS = 60_000;
 const HIERARCHY_TTL_MS = 10 * 60_000;
 const DEFAULT_SUBTASK_SETTLE_MS = 8_000;
 const DEFAULT_OPTIMISTIC_START_GRACE_MS = 20_000;
+export const MAX_AGY_SSE_BUFFER_CHARS = 1024 * 1024;
 
 function extractTrajectoryWorkspace(trajInfo: Record<string, unknown> | undefined): string {
   if (!trajInfo || typeof trajInfo !== 'object') return '';
@@ -104,6 +105,7 @@ export class AgyRemoteEventBridge {
   private readonly pollIntervalMs: number;
   private readonly subtaskSettleMs: number;
   private readonly optimisticStartGraceMs: number;
+  private readonly maxSseBufferChars: number;
   private readonly onAgentWorkChanged?: (agentId: string) => void;
   private readonly now: () => number;
   private readonly initializedTargets = new Set<string>();
@@ -112,6 +114,7 @@ export class AgyRemoteEventBridge {
   private readonly projectsCache = new Map<string, { ts: number; projects: AgyProjectInfo[] }>();
   private readonly convMetaCache = new Map<string, ConvMetaCacheEntry>();
   private readonly recentWatches = new Map<string, RecentWatchEntry>();
+  private readonly dispatchedTasks = new Map<string, RecentWatchEntry>();
   private readonly lastPublishedWorkSig = new Map<string, string>();
   private readonly warnLastAt = new Map<string, number>();
   private readonly pollBackoffUntil = new Map<string, number>();
@@ -128,6 +131,7 @@ export class AgyRemoteEventBridge {
       pollIntervalMs?: number;
       subtaskSettleMs?: number;
       optimisticStartGraceMs?: number;
+      maxSseBufferChars?: number;
       onAgentWorkChanged?: (agentId: string) => void;
       now?: () => number;
     },
@@ -135,6 +139,7 @@ export class AgyRemoteEventBridge {
     this.pollIntervalMs = Math.max(100, opts?.pollIntervalMs ?? 5_000);
     this.subtaskSettleMs = Math.max(0, opts?.subtaskSettleMs ?? DEFAULT_SUBTASK_SETTLE_MS);
     this.optimisticStartGraceMs = Math.max(0, opts?.optimisticStartGraceMs ?? DEFAULT_OPTIMISTIC_START_GRACE_MS);
+    this.maxSseBufferChars = Math.max(1024, opts?.maxSseBufferChars ?? MAX_AGY_SSE_BUFFER_CHARS);
     this.onAgentWorkChanged = opts?.onAgentWorkChanged;
     this.now = opts?.now ?? (() => Date.now());
     if (this.runtime) {
@@ -179,15 +184,19 @@ export class AgyRemoteEventBridge {
     if (!convId || !ownerUserId) return;
     const now = this.now();
     const key = `${ownerUserId}::${convId}`;
-    this.recentWatches.set(key, {
+    const prev = this.dispatchedTasks.get(key) ?? this.recentWatches.get(key);
+    const title = info.title?.trim() || prev?.title;
+    const entry: RecentWatchEntry = {
       conversationId: convId,
       ownerUserId,
-      agentId: info.agentId?.trim() ?? '',
-      ...(info.title?.trim() ? { title: info.title.trim() } : {}),
-      startedAtMs: now,
+      agentId: info.agentId?.trim() ?? prev?.agentId ?? '',
+      ...(title ? { title } : {}),
+      startedAtMs: prev?.startedAtMs ?? now,
       optimisticUntilMs: now + this.optimisticStartGraceMs,
-    });
-    this.syncWatchedAgentsProgress(info.agentId ? [info.agentId] : undefined);
+    };
+    this.recentWatches.set(key, entry);
+    this.dispatchedTasks.set(key, entry);
+    this.syncWatchedAgentsProgress(entry.agentId ? [entry.agentId] : undefined);
   }
 
   noteTaskCancelled(conversationId: string): void {
@@ -196,6 +205,11 @@ export class AgyRemoteEventBridge {
     for (const [k, watch] of this.recentWatches) {
       if (watch.conversationId === convId) {
         this.recentWatches.delete(k);
+      }
+    }
+    for (const [k, entry] of this.dispatchedTasks) {
+      if (entry.conversationId === convId) {
+        this.dispatchedTasks.delete(k);
       }
     }
     for (const state of this.trajStates.values()) {
@@ -218,28 +232,44 @@ export class AgyRemoteEventBridge {
     }
   }
 
+  private clearDispatchedTaskForConv(conversationId: string, ownerUserId?: string): void {
+    for (const [k, entry] of this.dispatchedTasks) {
+      if (entry.conversationId !== conversationId) continue;
+      if (ownerUserId && entry.ownerUserId !== ownerUserId) continue;
+      this.dispatchedTasks.delete(k);
+    }
+  }
+
   getLiveWorkersForAgent(agentId: string): LiveWorkerSummary[] {
-    if (!this.triggers || typeof this.triggers.listEnabledTriggers !== 'function') return [];
     const agent = this.db.getAgentRecord(agentId);
     if (!agent) return [];
 
-    const enabledTriggers = this.triggers.listEnabledTriggers(AGY_REMOTE_PLUGIN_ID);
-    const matchingByConv = new Map<string, { triggerName: string }>();
-    for (const t of enabledTriggers) {
-      if (t.agentId !== agentId) continue;
-      if (t.ownerUserId !== agent.ownerUserId) continue;
-      const convId = t.conversationId.trim();
-      if (!convId) continue;
-      if (!t.events.includes('task_done') && !t.events.includes('*')) continue;
-      if (!matchingByConv.has(convId)) {
-        matchingByConv.set(convId, { triggerName: t.name });
+    const matchingByConv = new Map<string, { triggerName: string; fallbackTitle?: string }>();
+    if (this.triggers && typeof this.triggers.listEnabledTriggers === 'function') {
+      const enabledTriggers = this.triggers.listEnabledTriggers(AGY_REMOTE_PLUGIN_ID);
+      for (const t of enabledTriggers) {
+        if (t.agentId !== agentId) continue;
+        if (t.ownerUserId !== agent.ownerUserId) continue;
+        const convId = t.conversationId.trim();
+        if (!convId) continue;
+        if (!t.events.includes('task_done') && !t.events.includes('*')) continue;
+        if (!matchingByConv.has(convId)) {
+          matchingByConv.set(convId, { triggerName: t.name });
+        }
+      }
+    }
+    for (const d of this.dispatchedTasks.values()) {
+      if (d.agentId !== agentId) continue;
+      if (d.ownerUserId !== agent.ownerUserId) continue;
+      if (!matchingByConv.has(d.conversationId)) {
+        matchingByConv.set(d.conversationId, { triggerName: '', fallbackTitle: d.title });
       }
     }
     if (matchingByConv.size === 0) return [];
 
     const now = this.now();
     const out: LiveWorkerSummary[] = [];
-    for (const [convId, { triggerName }] of matchingByConv) {
+    for (const [convId, { triggerName, fallbackTitle }] of matchingByConv) {
       let runningEntry: TrajStateEntry | undefined;
       for (const entry of this.trajStates.values()) {
         if (entry.conversationId !== convId) continue;
@@ -251,6 +281,7 @@ export class AgyRemoteEventBridge {
 
       const watchKey = `${agent.ownerUserId}::${convId}`;
       const watch = this.recentWatches.get(watchKey);
+      const dispatched = this.dispatchedTasks.get(watchKey);
       const optimisticActive = Boolean(watch && now < watch.optimisticUntilMs);
       if (!runningEntry && !optimisticActive) continue;
 
@@ -266,6 +297,7 @@ export class AgyRemoteEventBridge {
         runningEntry?.title ||
         cachedTitle ||
         watch?.title ||
+        fallbackTitle ||
         stripTriggerNamePrefix(triggerName) ||
         `反重力任务 ${convId.slice(0, 8)}`;
 
@@ -276,7 +308,7 @@ export class AgyRemoteEventBridge {
             ? '反重力汇总中'
             : '反重力远程执行中';
 
-      const startedAtMs = runningEntry?.runningSince || watch?.startedAtMs || now;
+      const startedAtMs = runningEntry?.runningSince || watch?.startedAtMs || dispatched?.startedAtMs || now;
       out.push({
         kind: 'agy-remote',
         workId: `agy:${convId}`,
@@ -312,6 +344,9 @@ export class AgyRemoteEventBridge {
     }
     for (const watch of this.recentWatches.values()) {
       if (watch.agentId) candidateIds.add(watch.agentId);
+    }
+    for (const entry of this.dispatchedTasks.values()) {
+      if (entry.agentId) candidateIds.add(entry.agentId);
     }
 
     for (const agentId of candidateIds) {
@@ -591,6 +626,7 @@ export class AgyRemoteEventBridge {
         return;
       }
       this.clearRecentWatchForConv(convKey, resolvedOwner);
+      this.clearDispatchedTaskForConv(convKey, resolvedOwner);
       await this.emitToTriggers(eventName, enriched, resolvedOwner, { explicitConversationOnly: true });
       this.syncWatchedAgentsProgress();
       return;
@@ -629,6 +665,7 @@ export class AgyRemoteEventBridge {
 
     if (eventName === 'task_done' && convKey) {
       this.clearRecentWatchForConv(convKey, resolvedOwner);
+      this.clearDispatchedTaskForConv(convKey, resolvedOwner);
     }
 
     const machineId = opts.machineId ?? target?.machineId;
@@ -797,6 +834,23 @@ export class AgyRemoteEventBridge {
       await Promise.allSettled(targets.map((target) => this.pollTargetTrajectories(target)));
     }
 
+    const postPollNow = this.now();
+    for (const [dk, entry] of this.dispatchedTasks) {
+      if (postPollNow < entry.optimisticUntilMs) continue;
+      let stillActive = false;
+      for (const state of this.trajStates.values()) {
+        if (state.conversationId !== entry.conversationId) continue;
+        if (state.ownerUserId && state.ownerUserId !== entry.ownerUserId) continue;
+        if (state.effectiveStatus === 'running' || state.effectiveStatus === 'waiting_for_user') {
+          stillActive = true;
+          break;
+        }
+      }
+      if (!stillActive) {
+        this.dispatchedTasks.delete(dk);
+      }
+    }
+
     this.syncWatchedAgentsProgress();
   }
 
@@ -944,6 +998,7 @@ export class AgyRemoteEventBridge {
         }
 
         if (isWaitingRaw) {
+          this.clearRecentWatchForConv(id, target.ownerUserId);
           if (targetInitialized && prev && prev.effectiveStatus !== 'waiting_for_user') {
             await this.dispatchEvent(
               target,
@@ -1143,12 +1198,36 @@ export class AgyRemoteEventBridge {
   }
 
   private createSseChunkHandler(target: AgyBridgeTarget): (chunk: string | Buffer) => void {
+    const maxChars = this.maxSseBufferChars;
     let buf = '';
     let eventName = '';
+    let discardingLongLine = false;
     return (chunk: string | Buffer) => {
-      buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const piece = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (discardingLongLine) {
+        const nl = piece.indexOf('\n');
+        if (nl < 0) return;
+        buf = piece.slice(nl + 1);
+        discardingLongLine = false;
+        eventName = '';
+      } else if (buf.length + piece.length > maxChars && !piece.includes('\n')) {
+        buf = '';
+        eventName = '';
+        discardingLongLine = true;
+        this.warnThrottled(`sse-cap:${target.key}`, `SSE buffer exceeded ${maxChars} chars; dropping oversized line`);
+        return;
+      } else {
+        buf += piece;
+      }
+
       let idx: number;
       while ((idx = buf.indexOf('\n')) >= 0) {
+        if (idx > maxChars) {
+          buf = buf.slice(idx + 1);
+          eventName = '';
+          this.warnThrottled(`sse-cap:${target.key}`, `SSE line exceeded ${maxChars} chars; dropping line`);
+          continue;
+        }
         const line = buf.slice(0, idx).replace(/\r$/, '');
         buf = buf.slice(idx + 1);
         if (!line) {
@@ -1168,6 +1247,13 @@ export class AgyRemoteEventBridge {
             );
           }
         }
+      }
+
+      if (buf.length > maxChars) {
+        buf = '';
+        eventName = '';
+        discardingLongLine = true;
+        this.warnThrottled(`sse-cap:${target.key}`, `SSE buffer exceeded ${maxChars} chars; dropping oversized line`);
       }
     };
   }
