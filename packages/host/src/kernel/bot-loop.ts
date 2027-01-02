@@ -1,7 +1,9 @@
 import type { AgentRecord } from '../storage/db.js';
 import { loadActiveTranscriptWindow, type ChatHistory } from './chat-history.js';
 import { contextReminder, isContextReminder, stablePrefixMessageDigest } from './context-planner.js';
-import { formatSemanticToolStep } from './engine/index.js';
+import {
+  formatSemanticToolStep, memoryCapabilityFor, resolveTurnMemoryContextKind,
+} from './engine/index.js';
 import type { ChatMessage, Usage } from './providers/types.js';
 import { formatReplyToContext } from './reply-context.js';
 import type { TurnAttachments } from './turn-attachments.js';
@@ -10,6 +12,75 @@ import { resolveCatchUpReplyTarget } from './turn-kickoff.js';
 import type { TurnGeneration } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
 import { runTurnSteps } from './turn-steps.js';
+
+const DEFAULT_PREFETCH_MEMORY_GRACE_MS = 150;
+const PREFETCH_MEMORY_GRACE_HEADROOM_MS = 100;
+
+export function resolvePrefetchMemoryGraceMs(
+  db: Pick<BotLoopDeps['db'], 'getMemoryConfigPublic' | 'getAgentMemoryPolicy'>,
+  agentId: string,
+): number {
+  const ext = db.getMemoryConfigPublic?.()?.externalProvider;
+  if (!ext || ext.provider === 'none' || !ext.prefetchEnabled) {
+    return DEFAULT_PREFETCH_MEMORY_GRACE_MS;
+  }
+  const policy = db.getAgentMemoryPolicy?.(agentId);
+  if (policy && !policy.externalProviderEnabled) {
+    return DEFAULT_PREFETCH_MEMORY_GRACE_MS;
+  }
+  const configured =
+    Number.isFinite(ext.prefetchTimeoutMs) && ext.prefetchTimeoutMs > 0
+      ? ext.prefetchTimeoutMs
+      : 1200;
+  return Math.max(200, Math.min(5000, configured)) + PREFETCH_MEMORY_GRACE_HEADROOM_MS;
+}
+
+export const MIN_PREFETCH_MEMORY_QUERY_CHARS = 3;
+
+export function resolveTurnPrefetchQuery(params: {
+  tailEntries: ReadonlyArray<{ kind?: string; role?: unknown; content?: unknown; replyTo?: unknown; seq?: number }>;
+  formatReplyTo?: (replyToId: string) => string;
+  loadExtendedTail?: () => ReadonlyArray<{ kind?: string; role?: unknown; content?: unknown; seq?: number }>;
+}): { query: string; skippedTooShort: boolean; usedFallback: boolean } {
+  const findUserMessagesReversed = (
+    entries: ReadonlyArray<{ kind?: string; role?: unknown; content?: unknown; replyTo?: unknown }>,
+  ) => {
+    const out: Array<{ content: string; replyTo: string }> = [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (e?.kind !== 'message' || e.role !== 'user') continue;
+      const content = typeof e.content === 'string' ? e.content.trim() : '';
+      const replyTo = typeof e.replyTo === 'string' ? e.replyTo.trim() : '';
+      out.push({ content, replyTo });
+    }
+    return out;
+  };
+
+  const userMsgs = findUserMessagesReversed(params.tailEntries);
+  const latest = userMsgs[0];
+  if (!latest) {
+    return { query: '', skippedTooShort: true, usedFallback: false };
+  }
+  const baseQuery = latest.content;
+  const replyNote = latest.replyTo && params.formatReplyTo ? params.formatReplyTo(latest.replyTo).trim() : '';
+  const directQuery = [baseQuery, replyNote].filter(Boolean).join('\n');
+  if (directQuery.length >= MIN_PREFETCH_MEMORY_QUERY_CHARS) {
+    return { query: directQuery, skippedTooShort: false, usedFallback: false };
+  }
+
+  const fallbackInTail = userMsgs.slice(1).find((m) => m.content.length >= MIN_PREFETCH_MEMORY_QUERY_CHARS)?.content;
+  if (fallbackInTail) {
+    return { query: fallbackInTail, skippedTooShort: false, usedFallback: true };
+  }
+  if (params.loadExtendedTail) {
+    const extendedUsers = findUserMessagesReversed(params.loadExtendedTail());
+    const fallbackExtended = extendedUsers.find((m) => m.content.length >= MIN_PREFETCH_MEMORY_QUERY_CHARS)?.content;
+    if (fallbackExtended) {
+      return { query: fallbackExtended, skippedTooShort: false, usedFallback: true };
+    }
+  }
+  return { query: '', skippedTooShort: true, usedFallback: false };
+}
 
 type BotLoopDeps = Parameters<typeof runTurnSteps>[0] & Parameters<typeof finishBotTurn>[0] & {
   syncTurnAttachmentsToBox: TurnAttachments['syncTurnAttachmentsToBox'];
@@ -114,17 +185,30 @@ export async function runBotLoop(
         return deps.prewarmTranscriptAttachments!(convId, entriesToPrewarm);
       })()
     : Promise.resolve();
+  const prefetchStartedAtMs = Date.now();
+  const isHiddenTurnForPrefetch = Boolean(turnOpts?.hiddenPrompt);
+  const prefetchMemoryCap = memoryCapabilityFor(
+    resolveTurnMemoryContextKind({
+      isGroup,
+      isHiddenTurn: isHiddenTurnForPrefetch,
+      role: turnOpts?.role,
+      automationRun: turnOpts?.automationRun,
+    }),
+  );
+  const { query: prefetchQuery, skippedTooShort: prefetchSkippedShortQuery } =
+    !prefetchMemoryCap.prefetch
+      ? { query: '', skippedTooShort: false }
+      : resolveTurnPrefetchQuery({
+          tailEntries: rawTail,
+          formatReplyTo: (replyToId) => formatReplyToContext(deps.db, convId, replyToId),
+          loadExtendedTail: () => {
+            const extAll = preloadedTranscriptWindow?.window.entries ?? deps.db.getCurrentTopicTail(convId, 80);
+            return typeof userFenceSeq === 'number' && userFenceSeq > 0
+              ? extAll.filter((e) => typeof e.seq !== 'number' || e.seq <= userFenceSeq)
+              : extAll;
+          },
+        });
   const prefetchMemoryPromise = (async (): Promise<string | null> => {
-    if (turnOpts?.hiddenPrompt || turnOpts?.role === 'automation') return null;
-    const latestUser = [...rawTail].reverse().find((e) => e.kind === 'message' && (e as { role?: string }).role === 'user') as
-      | { content?: unknown; replyTo?: unknown }
-      | undefined;
-    const baseQuery = typeof latestUser?.content === 'string' ? latestUser.content.trim() : '';
-    const replyNote =
-      typeof latestUser?.replyTo === 'string' && latestUser.replyTo.trim()
-        ? formatReplyToContext(deps.db, convId, latestUser.replyTo.trim())
-        : '';
-    const prefetchQuery = [baseQuery, replyNote].filter(Boolean).join('\n');
     if (!prefetchQuery) return null;
     const userRole = deps.db.getUserById(userId)?.role ?? 'member';
     try {
@@ -139,15 +223,69 @@ export async function runBotLoop(
       return null;
     }
   })();
-  const [syncedAttachments, externalMemorySection] = await Promise.all([
+  let prefetchSettled = false;
+  let prefetchValue: string | null = null;
+  const trackedPrefetch = prefetchMemoryPromise.then(
+    (val) => {
+      prefetchSettled = true;
+      prefetchValue = val;
+      return val;
+    },
+    () => {
+      prefetchSettled = true;
+      prefetchValue = null;
+      return null;
+    },
+  );
+  const [syncedAttachments] = await Promise.all([
     syncAttachmentsPromise,
-    prefetchMemoryPromise,
     prewarmTranscriptPromise,
   ]);
+  let externalMemorySection: string | null;
+  if (prefetchSettled) {
+    externalMemorySection = prefetchValue;
+  } else {
+    const graceMs = resolvePrefetchMemoryGraceMs(deps.db, speaker.id);
+    const remainingGraceMs = Math.max(0, graceMs - (Date.now() - prefetchStartedAtMs));
+    let graceTimedOut = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    if (signal.aborted) {
+      externalMemorySection = null;
+    } else if (remainingGraceMs <= 0) {
+      graceTimedOut = true;
+      externalMemorySection = null;
+    } else {
+      externalMemorySection = await Promise.race([
+        trackedPrefetch,
+        new Promise<null>((resolve) => {
+          graceTimer = setTimeout(() => {
+            graceTimedOut = true;
+            resolve(null);
+          }, remainingGraceMs);
+          graceTimer.unref?.();
+          onAbort = () => resolve(null);
+          signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]).finally(() => {
+        if (graceTimer) clearTimeout(graceTimer);
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+      });
+    }
+    if (graceTimedOut && !signal.aborted) {
+      console.warn(
+        `[rokbot-memory] bot-loop prefetch grace timeout after ${graceMs}ms (agentId=${speaker.id})`,
+      );
+    }
+  }
   turn.assertLive();
   const proactiveTurn = Boolean(
     turnOpts?.proactiveTurn || turnOpts?.role === 'automation' || turnOpts?.isOnboarding,
   );
+  const shareParentPrefixForProactiveOrOnboarding =
+    proactiveTurn &&
+    (turnOpts?.role === undefined || turnOpts?.role === 'parent');
+  const shareParentPrefix = shareParentPrefixForAutomation || shareParentPrefixForProactiveOrOnboarding;
   const messages = deps.buildChatHistory(convId, speaker, {
     userId,
     role: turnOpts?.role,
@@ -162,7 +300,11 @@ export async function runBotLoop(
     proactiveTurn,
     externalMemorySection,
     assertLive: () => turn.assertLive(),
-    ...(shareParentPrefixForAutomation ? { preserveBaselineExternalMemory: true } : {}),
+    ...(shareParentPrefixForAutomation ||
+    (shareParentPrefix && Boolean(turnOpts?.hiddenPrompt)) ||
+    prefetchSkippedShortQuery
+      ? { preserveBaselineExternalMemory: true }
+      : {}),
     ...(normalizedMaxUserSeq !== undefined ? { maxUserSeq: normalizedMaxUserSeq } : {}),
     ...(preloadedTranscriptWindow ? { preloadedTranscriptWindow } : {}),
   });
@@ -172,7 +314,7 @@ export async function runBotLoop(
     contextReminder(lastMsg);
   }
   const ephemeralTailHash =
-    shareParentPrefixForAutomation &&
+    shareParentPrefix &&
     Boolean(turnOpts?.hiddenPrompt?.trim()) &&
     !turnOpts?.contextNotice &&
     lastMsg?.role === 'user'
@@ -271,7 +413,17 @@ export async function runBotLoop(
   }
   const routeSnapshot = deps.router.snapshotRoute(speaker.id, scenario);
 
-  const { loopBrokeEarly, sentState, agg, allToolsReadOnly, sendToUserReason } = await runTurnSteps(deps, {
+  const {
+    loopBrokeEarly,
+    handedOffOrRequeued,
+    sentState,
+    agg,
+    allToolsReadOnly,
+    sendToUserReason,
+    hasVisibleReply,
+    visibleReplyText,
+    steeredByUser,
+  } = await runTurnSteps(deps, {
     conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId, turn, turnOpts,
     messages, scenario, prefixCacheScenario: shareParentPrefixForAutomation ? undefined : scenario,
     shareParentPrefixForAutomation,
@@ -284,8 +436,24 @@ export async function runBotLoop(
   }
 
   finishBotTurn(deps, {
-    conversation, userId, signal, loopBrokeEarly, isHiddenTurn, isCron: turnOpts?.role === 'automation',
-    lastUserPromptText, messages: sentState?.messages ?? messages, agg,
+    conversation,
+    speaker,
+    isGroup,
+    role: turnOpts?.role,
+    automationRun: turnOpts?.automationRun,
+    userId,
+    signal,
+    loopBrokeEarly,
+    handedOffOrRequeued,
+    isHiddenTurn,
+    isCron: turnOpts?.role === 'automation',
+    hasVisibleReply,
+    visibleReplyText,
+    steeredByUser,
+    originSubagentIds: turnOpts?.originSubagentIds,
+    lastUserPromptText,
+    messages: sentState?.messages ?? messages,
+    agg,
   });
 
   return agg;

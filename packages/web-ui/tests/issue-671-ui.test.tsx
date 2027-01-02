@@ -82,7 +82,10 @@ describe('Issue #671: Web UI parity (Plugin Studio v3, ACP entry & unattendedPol
     const { unmount } = render(<McpBridgeSettingsPanel />);
     await waitFor(() => expect(screen.getByText('Claude Code (ACP)')).toBeInTheDocument());
     expect(screen.getByTestId('acp-agents-settings-section')).toBeInTheDocument();
-    expect(screen.getByTestId('acp-open-admin-link')).toHaveAttribute('href', '/admin/#/execution');
+    expect(screen.getByTestId('acp-open-admin-link')).toHaveAttribute(
+      'href',
+      'http://127.0.0.1:18990/admin/#/execution',
+    );
     unmount();
 
     // Member account should not see Configure in Admin link
@@ -101,7 +104,7 @@ describe('Issue #671: Web UI parity (Plugin Studio v3, ACP entry & unattendedPol
     expect(screen.queryByTestId('acp-open-admin-link')).not.toBeInTheDocument();
   });
 
-  it('C1: exposes unattendedPolicy selector in RoutinesSubTab and gates allow-all to admins', async () => {
+  it('C1: exposes unattendedPolicy selector in RoutinesSubTab with role-scoped allow-all labels and warnings', async () => {
     vi.spyOn(api, 'getAgentAutomations').mockResolvedValue([]);
     const createSpy = vi.spyOn(api, 'createAgentAutomation').mockResolvedValue({
       id: 'auto-new',
@@ -117,19 +120,47 @@ describe('Issue #671: Web UI parity (Plugin Studio v3, ACP entry & unattendedPol
     fireEvent.click(screen.getByRole('button', { name: /add|new|\+/i }));
     await waitFor(() => expect(screen.getByTestId('routine-unattended-policy-select')).toBeInTheDocument());
 
-    // Admin sees allow-all option
+    // Admin sees admin allow-all option and risk warning when selected
     fireEvent.click(screen.getByTestId('routine-unattended-policy-select'));
-    await waitFor(() => expect(screen.getByText(/allow-all/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/Allow all \(admin only\)|全部放行（仅管理员）/i)).toBeInTheDocument());
+    fireEvent.click(screen.getByText(/Allow all \(admin only\)|全部放行（仅管理员）/i));
+    await waitFor(() => expect(screen.getByTestId('routine-unattended-policy-risk-warning')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId('routine-unattended-policy-select'));
+    await waitFor(() => expect(screen.getByText(/allow-read-only/i)).toBeInTheDocument());
     fireEvent.click(screen.getByText(/allow-read-only/i));
+    expect(screen.queryByTestId('routine-unattended-policy-risk-warning')).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByTestId('routine-name-input'), { target: { value: 'Nightly Check' } });
     fireEvent.change(screen.getByTestId('routine-prompt-input'), { target: { value: 'Check' } });
     fireEvent.click(screen.getByTestId('routine-submit-btn'));
     await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
     expect(createSpy.mock.calls[0]![1].unattendedPolicy).toBe('allow-read-only');
+
+    // Detail view shows unattendedPolicy card and Edit persists updated policy
+    const updateSpy = vi.spyOn(api, 'updateAgentAutomation').mockResolvedValue({
+      id: 'auto-new',
+      agentId: 'bot-1',
+      name: 'Nightly Check',
+      cron: '0 9 * * *',
+      prompt: 'Check',
+      enabled: true,
+      unattendedPolicy: 'skip',
+    } as never);
+    fireEvent.click(screen.getByTestId('routine-item-auto-new'));
+    await waitFor(() => expect(screen.getByTestId('routine-detail-policy-card')).toBeInTheDocument());
+    expect(screen.getByTestId('routine-detail-policy-card')).toHaveTextContent(/allow-read-only/i);
+    fireEvent.click(screen.getByTestId('routine-detail-policy-edit-btn'));
+    await waitFor(() => expect(screen.getByTestId('routine-unattended-policy-select')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('routine-unattended-policy-select'));
+    await waitFor(() => expect(screen.getByText(/skip —/i)).toBeInTheDocument());
+    fireEvent.click(screen.getByText(/skip —/i));
+    fireEvent.click(screen.getByTestId('routine-submit-btn'));
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    expect(updateSpy.mock.calls[0]![2].unattendedPolicy).toBe('skip');
     unmount();
 
-    // Member does NOT see allow-all option
+    // Member DOES see allow-all with personal/standard tools label and exclusion warning
     useSessionStore.setState({
       activeAccount: {
         id: 'acc-member',
@@ -139,10 +170,32 @@ describe('Issue #671: Web UI parity (Plugin Studio v3, ACP entry & unattendedPol
         user: { id: 'u2', username: 'member', displayName: 'Member', role: 'member' },
       } as never,
     });
+    createSpy.mockClear();
+    createSpy.mockResolvedValue({
+      id: 'auto-member-all',
+      agentId: 'bot-1',
+      name: 'Member Routine',
+      cron: '0 9 * * *',
+      prompt: 'Check personal inbox',
+      enabled: true,
+      unattendedPolicy: 'allow-all',
+    } as never);
     render(<RoutinesSubTab agentId="bot-1" />);
     fireEvent.click(screen.getByRole('button', { name: /add|new|\+/i }));
     await waitFor(() => expect(screen.getByTestId('routine-unattended-policy-select')).toBeInTheDocument());
     fireEvent.click(screen.getByTestId('routine-unattended-policy-select'));
-    expect(screen.queryByText(/allow-all/i)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByText(/Auto-allow \(personal & standard tools\)|自动放行（仅个人与常规工具）/i)).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByText(/Auto-allow \(personal & standard tools\)|自动放行（仅个人与常规工具）/i));
+    await waitFor(() => expect(screen.getByTestId('routine-unattended-policy-risk-warning')).toBeInTheDocument());
+    expect(screen.getByTestId('routine-unattended-policy-risk-warning')).toHaveTextContent(
+      /admin-shared connectors|管理员共享连接器/i,
+    );
+    fireEvent.change(screen.getByTestId('routine-name-input'), { target: { value: 'Member Routine' } });
+    fireEvent.change(screen.getByTestId('routine-prompt-input'), { target: { value: 'Check personal inbox' } });
+    fireEvent.click(screen.getByTestId('routine-submit-btn'));
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    expect(createSpy.mock.calls[0]![1].unattendedPolicy).toBe('allow-all');
   });
 });

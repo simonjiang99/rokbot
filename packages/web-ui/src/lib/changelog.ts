@@ -19,6 +19,53 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.15',
+    date: '2027-01-02',
+    highlightsZh: [
+      '记忆可见性边界与外部记忆全链路加固（#780、#784、#787、#788、#790、#791、#796、#807）：引入 memoryCapabilityFor(contextKind) 能力矩阵，收紧 Worker 只读边界与静默完成方案 B；群聊记忆提取归属发言成员，Worker 唤醒后 NO_REPLY 仍沉淀摘要、peer-internal 回复进入记忆并新增 worker_summary 来源标签；补齐双向提取互斥、本地写路径同步外部 provider、失败 forget 重试重放、切换话题刷出与短消息预取回退。',
+      '任务进展面板人性化、通知 Markdown 渲染与 Deepgram Token 认证（#804、#808、#809）：Host 与三端客户端将原始 Shell 命令映射为友好短语与等待提示；Android 通知支持 Spanned 富文本，iOS/Desktop/Web 通知转为干净纯文本；Deepgram 媒体探针与 speak 请求改用 Authorization: Token 并新增 deepgram-speak TTS 协议。',
+      '语音通话、Android 稳定体验与 Cloud Box 修复（#778、#782、#792、#795、#798）：修复空转录误报、打断轮文本串轮、静音 UI 提示、Android 语音错误中文化及前台 CallStyle 横幅弹出；修复 Android 语音条首次点击转圈、回前台刷新延迟与草稿未完成附件自动重传；Cloud Box main-desktop noVNC 绑定 0.0.0.0。',
+    ],
+    highlightsEn: [
+      'Memory Visibility Boundaries & External Memory Reliability (#780, #784, #787, #788, #790, #791, #796, #807): Introduces the memoryCapabilityFor(contextKind) capability matrix enforcing read-only worker boundaries and silent completion (Plan B), attributes group-chat extraction to speaker.id, preserves NO_REPLY worker summaries and peer-internal memories with worker_summary source tags, adds bidirectional extraction mutual exclusion, syncs all local write paths with external providers, retries/replays failed forgets, flushes memories on topic switch, and falls back to recent user messages on short-message prefetch.',
+      'Humanized Task Progress, Notification Markdown & Deepgram Token Auth (#804, #808, #809): Humanizes raw shell commands with waiting hints across Host, Web, Android, and iOS; renders Markdown notifications as rich Spanned text on Android and clean plain text across iOS, Desktop, and Web; switches Deepgram probes and speak requests to Authorization: Token with a new deepgram-speak TTS protocol.',
+      'Voice Call, Android Stability & Cloud Box Fixes (#778, #782, #792, #795, #798): Fixes false stt_unavailable on empty STT, interrupted turn text leakage, muted UI hints, Android error localization, and foreground CallStyle banners; fixes Android voice memo single-tap infinite spinner, foreground transcript refresh delay, and draft attachment upload recovery; binds Cloud Box main-desktop noVNC to 0.0.0.0.',
+    ],
+    items: [
+      {
+        zh: '任务进展面板优先展示工具意图并将 Shell 命令映射为友好短语，通知文本转为干净纯文本，记忆列表展示 worker_summary 来源标签（#807–#809）。',
+        en: 'Humanizes shell commands with waiting hints in the task progress panel, strips markdown into clean plain text for web/desktop notifications, and displays worker_summary memory source tags (#807-#809).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
+    version: '0.3.14',
+    date: '2027-01-01',
+    highlightsZh: [
+      'Routine 无人值守策略、Owner 级 allow-all 与 MCP 按 Bot 隔离（#751、#753、#754）：Web、Android 与 iOS 开放 Routine unattendedPolicy 配置（含管理员门控与风险提示），支持 Bot 拥有者按运行时角色边界开启 allow-all 及三档 extraAllowedTools；MCP 请求透传 X-RokBot-Agent-Id 并按 (connector, account, agent) 隔离有状态会话。',
+      'Hindsight 与外部记忆可靠性全面修复（#759、#765、#768、#773、#774）：关闭 Hindsight bank enable_observations 并增加召回去重兜底，写路径新增独立 retainTimeoutMs（默认 60000 ms），修复 retain/recall schema 与 document_id 删除，按操作隔离熔断器与每 bank 超时，在 Dream 整合与抽取期间同步传播 forget/retain，并支持删除拥有者清理 bank 与内网访问开关。',
+      'VNC 结构化状态页、agent-notes 插件与全端安全加固（#750、#752、#755、#762、#766）：修复 agent-notes 插件与 VNC 兜底状态/重试界面；全面加固多租户 RBAC、KV 前缀稳定性、沙箱 CSP/Origin 隔离、local-exec 解析、CUA 边界、WebView/链接策略、语音生命周期与 Tailcat 恢复。',
+    ],
+    highlightsEn: [
+      'Routine unattendedPolicy, Owner allow-all & Per-Bot MCP Isolation (#751, #753, #754): Exposes routine unattendedPolicy configuration with admin gating and risk warnings across Web, Android, and iOS, enables owner-level allow-all with runtime role scoping and 3-tier extraAllowedTools, and isolates stateful MCP sessions per bot with X-RokBot-Agent-Id.',
+      'Hindsight & External Memory Reliability Overhaul (#759, #765, #768, #773, #774): Disables Hindsight bank enable_observations with recall dedup, separates write-path retainTimeoutMs (default 60000 ms), fixes retain/recall schemas and document_id forget, isolates breakers by operation and per-bank timeouts, propagates forget/retain during dream consolidation and extraction, cleans banks on owner deletion, and adds allowPrivateNetworks.',
+      'Structured VNC Fallback, agent-notes Plugin & Cross-Platform Hardening (#750, #752, #755, #762, #766): Makes the bundled agent-notes plugin work and upgrades VNC fallback to structured status/retry UX; hardens multi-tenant RBAC, KV prefix stability, sandbox CSP/origin isolation, local-exec parsing, CUA bounds, WebView/link policies, voice lifecycle, and Tailcat recovery.',
+    ],
+    items: [
+      {
+        zh: '开放 Routine unattendedPolicy 配置与 Owner 级 allow-all 权限控制，修复 VNC 结构化状态/重试界面与 agent-notes 插件（#750、#752–#754）。',
+        en: 'Exposes routine unattendedPolicy and owner-level allow-all controls, upgrades VNC fallback to structured status/retry UX, and fixes the bundled agent-notes plugin (#750, #752-#754).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '加固插件 iframe 沙箱 CSP/Origin 隔离、local-exec 命令解析、CUA 边界、语音停止生命周期、输入框听写竞态与切换账号彻底清理（#755、#762）。',
+        en: 'Hardens plugin iframe sandbox CSP/origin isolation, local-exec parsing, CUA bounds, audio stop lifecycle, composer dictation races, and account-switch cleanup (#755, #762).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
     version: '0.3.13',
     date: '2027-01-01',
     highlightsZh: [

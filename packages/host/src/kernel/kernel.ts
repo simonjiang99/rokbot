@@ -262,7 +262,7 @@ export class AgentKernel {
       streamMemoryLlmFn: (p) => this.summaries.streamMemoryText(p),
       isDemoLlmMode: () => this.isDemoLlmMode(),
     });
-    this.memoryScheduler = new MemoryLifecycleScheduler(this.memoryExtractor);
+    this.memoryScheduler = new MemoryLifecycleScheduler(this.memoryExtractor, this.memoryManager);
     this.fsGuard = new FileObservationGuard();
     this.modelObserver = new ModelObservationRecorder(db.dataDir);
     this.tracer = new SpanCollector();
@@ -288,11 +288,13 @@ export class AgentKernel {
     this.backgroundWakeups = backgroundWakeups;
     this.compactor = new AutoCompactionController(db, bus, this.summarizer);
     this.subagents = new SubagentRuntime({
+      db,
       onSettled: (record, outcome) => this.workerCompletion.settle(record, outcome),
     });
     this.workerCompletion = new WorkerCompletion({
       db, bus, subagents: this.subagents, pendingWorkLedger: this.pendingWorkLedger,
-      idleCompaction: this.idleCompaction, workerResourceLock: this.workerResourceLock,
+      idleCompaction: this.idleCompaction, memoryExtractor: this.memoryExtractor,
+      workerResourceLock: this.workerResourceLock,
       toolSpills: this.toolSpills, observations: this.observations,
       workerActivity: this.workerActivity, voiceActivity: this.voiceActivity,
       turns: this.turns,
@@ -384,6 +386,9 @@ export class AgentKernel {
           resetAgentRuntime: (...args) => this.resetAgentRuntime(...args),
           interruptAgentRun: (...args) => this.interruptAgentRun(...args),
           scheduleOnboarding: (...args) => this.scheduleOnboarding(...args),
+          forgetDeletedAgentMemory: (agentId, ownerUserId) => {
+            void this.memoryManager.forgetOwner({ scope: 'agent', ownerId: agentId, userId: ownerUserId });
+          },
         }),
         getModelSummaryLabel: (agentId) => {
           const c = this.router.resolveCandidates(agentId)[0];
@@ -930,7 +935,13 @@ export class AgentKernel {
     this.summarizer.abortForAgent(agentId);
     this.idleCompaction.abortAgent(agentId);
     if (!opts.topicReset) {
-      this.subagents.abortAllForConversation(agentId, opts.deleted ? 'Agent deleted' : 'Agent runtime reset');
+      if (opts.deleted) {
+        this.subagents.purgeAgent(agentId);
+      } else {
+        this.subagents.abortAllForConversation(agentId, 'Agent runtime reset');
+      }
+      this.cancelScheduledGoalRound(agentId);
+      this.fsGuard.clearAgent(agentId);
       this.memoryExtractor.pruneAgent(agentId);
       this.workerCompletion.cancelWakeup(agentId);
       this.backgroundWakeups.cancelAgent(agentId);
@@ -1001,6 +1012,7 @@ export class AgentKernel {
       getLastUserTurnAtMs: (id) => this.backgroundWakeups.getLastUserTurnAtMs(id),
       onBackgroundJobReported: (id, jobId) => this.backgroundWakeups.markJobReported(id, jobId),
       listSubagents: (id) => this.listSubagents(id),
+      getSubagent: (id) => this.subagents.getSubagent(id),
       idleCompaction: this.idleCompaction, memoryExtractor: this.memoryExtractor, memoryManager: this.memoryManager,
       voice: this.voice, voiceActivity: this.voiceActivity,
       scheduleGoalRound: (...args) => this.scheduleGoalRound(...args),
@@ -1045,7 +1057,7 @@ export class AgentKernel {
     skillId: string,
     agentId: string,
     userId?: string,
-    opts?: { maxCases?: number; replayFn?: SkillEvalReplayFn },
+    opts?: { maxCases?: number; replayFn?: SkillEvalReplayFn; signal?: AbortSignal },
   ): Promise<SkillEvalResult> {
     return evaluateSkillAblation(
       {
@@ -1062,6 +1074,7 @@ export class AgentKernel {
         userId,
         maxCases: opts?.maxCases,
         replayFn: opts?.replayFn,
+        signal: opts?.signal,
       },
     );
   }

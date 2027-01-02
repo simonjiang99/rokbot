@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -37,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.rokbot.app.data.model.AutomationItem
 import dev.rokbot.app.data.repo.ChatRepository
+import dev.rokbot.nativeapp.Storage
 import dev.rokbot.app.ui.components.*
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
@@ -648,6 +650,86 @@ internal fun describeRoutineTrigger(item: AutomationItem, isZh: Boolean): String
         else -> describeRoutineCron(item.cron, isZh)
     }
 
+internal fun normalizeUnattendedPolicy(raw: String?): String =
+    when (raw?.trim()?.lowercase(Locale.US)) {
+        "allow-read-only", "allow-all", "skip" -> raw.trim().lowercase(Locale.US)
+        else -> "ask"
+    }
+
+internal fun availableUnattendedPolicies(@Suppress("UNUSED_PARAMETER") isAdmin: Boolean): List<String> =
+    listOf("ask", "allow-read-only", "skip", "allow-all")
+
+internal fun unattendedPolicyLabel(policy: String, isZh: Boolean, isAdmin: Boolean = true): String =
+    when (normalizeUnattendedPolicy(policy)) {
+        "allow-read-only" -> if (isZh) "allow-read-only — 仅放行只读" else "allow-read-only — Auto-allow read-only"
+        "skip" -> if (isZh) "skip — 自动跳过" else "skip — Skip gated actions"
+        "allow-all" -> if (isAdmin) {
+            if (isZh) "allow-all — 全部放行（仅管理员）" else "allow-all — Allow all (admin only)"
+        } else {
+            if (isZh) "allow-all — 自动放行（仅个人与常规工具）" else "allow-all — Auto-allow (personal & standard tools)"
+        }
+        else -> if (isZh) "ask — 弹出审批卡" else "ask — Prompt for approval"
+    }
+
+internal fun unattendedPolicyShortLabel(policy: String, isZh: Boolean, isAdmin: Boolean = true): String =
+    when (normalizeUnattendedPolicy(policy)) {
+        "allow-read-only" -> if (isZh) "仅放行只读" else "Read-only"
+        "skip" -> if (isZh) "自动跳过" else "Skip"
+        "allow-all" -> if (isAdmin) {
+            if (isZh) "全部放行" else "Allow all"
+        } else {
+            if (isZh) "自动放行（个人）" else "Auto-allow (personal)"
+        }
+        else -> if (isZh) "弹出审批" else "Ask"
+    }
+
+internal fun unattendedPolicyDescription(policy: String, isZh: Boolean, isAdmin: Boolean = true): String =
+    when (normalizeUnattendedPolicy(policy)) {
+        "allow-read-only" -> if (isZh) {
+            "自动放行只读工具与安全只读命令，写入或高风险操作仍需审批。"
+        } else {
+            "Auto-allows verified read-only tools/commands; mutating actions still require approval."
+        }
+        "skip" -> if (isZh) {
+            "遇到需要审批的操作时直接跳过，不阻塞任务执行。"
+        } else {
+            "Skips any approval-gated action immediately without blocking."
+        }
+        "allow-all" -> if (isAdmin) {
+            if (isZh) {
+                "自动放行全部运行时审批（仅管理员可配置，仍受全局拦截与角色禁用策略约束）。"
+            } else {
+                "Auto-allows all runtime approval prompts (admin-only; global block & role deny policies still apply)."
+            }
+        } else {
+            if (isZh) {
+                "自动放行你个人的非特权连接器/MCP 与常规内置工具；Bot 电脑/桌面自动化（box_*/await_shell/send_file/computer_*/cua_*/acp_*/oasis_*）、管理员共享连接器、Host 级插件写操作及角色禁用工具仍需审批。"
+            } else {
+                "Auto-allows your personal non-privileged connectors/MCP and standard built-in tools; Bot computer/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host plugin write actions, and role-denied tools still require approval."
+            }
+        }
+        else -> if (isZh) {
+            "遇到需审批操作时弹出审批卡等待人工确认（超时将安全跳过）。"
+        } else {
+            "Prompts with an approval card for gated actions (expires safely if unattended)."
+        }
+    }
+
+internal fun unattendedPolicyRiskWarning(isAdmin: Boolean, isZh: Boolean): String =
+    if (isAdmin) {
+        if (isZh) {
+            "高危选项：allow-all 会在无人值守期间自动放行全部需审批的工具与命令，请仅在可信任务中开启（不放开角色禁用工具如 message_agent）。"
+        } else {
+            "High risk: allow-all auto-approves all gated tools and commands during unattended runs. Enable only for trusted routines (role-denied tools like message_agent remain blocked)."
+        }
+    } else {
+        if (isZh) {
+            "提示：无人值守期间将自动放行你个人的非特权连接器/MCP 与常规内置工具。以下排除项仍需人工审批（不会自动放行）：Bot 电脑/沙盒/桌面自动化（box_*、await_shell、send_file、computer_*、cua_*、acp_*、oasis_*）、管理员共享连接器、Host 级全局插件写操作，以及角色禁用工具（如 message_agent）。"
+        } else {
+            "Note: Your personal non-privileged connectors/MCP and standard built-in tools will run without manual approval during unattended runs. Exclusions still requiring approval: Bot computer/sandbox/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host global plugin write actions, and role-denied tools (e.g. message_agent)."
+        }
+    }
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun AutomationScreen(
@@ -761,6 +843,11 @@ private fun RoutinesCrudContent(
     val colors = RokBotPalette
     val isZh = LocalIsChinese.current
     val context = LocalContext.current
+    val appState by repository.homeState.collectAsState()
+    val accountRole = remember(appState.profile.role, appState.isPaired) {
+        appState.profile.role?.takeIf { it.isNotBlank() } ?: Storage.getAccountRole(context).orEmpty()
+    }
+    val isAdmin = accountRole.equals("admin", ignoreCase = true)
     val scope = rememberCoroutineScope()
     val haptics = rememberRokBotHaptics()
     val toggleQueue = remember(agentId) { RoutineToggleQueue() }
@@ -950,6 +1037,7 @@ private fun RoutinesCrudContent(
                 onEdit = { editing = activeDetail },
                 onDelete = { pendingDelete = activeDetail },
                 onCopy = ::copyToClipboard,
+                isAdmin = isAdmin,
                 fillFullScreen = fillFullScreen
             )
         } else {
@@ -1072,14 +1160,39 @@ private fun RoutinesCrudContent(
                                 )
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = auto.name,
-                                        color = colors.textPrimary,
-                                        fontSize = 15.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = auto.name,
+                                            color = colors.textPrimary,
+                                            fontSize = 15.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        val normPolicy = normalizeUnattendedPolicy(auto.unattendedPolicy)
+                                        if (normPolicy != "ask") {
+                                            Surface(
+                                                shape = RoundedCornerShape(RokBotRadius.pill),
+                                                color = if (normPolicy == "allow-all") {
+                                                    colors.warning.copy(alpha = if (colors.isDark) 0.22f else 0.14f)
+                                                } else {
+                                                    colors.bgSurface2
+                                                }
+                                            ) {
+                                                Text(
+                                                    text = unattendedPolicyShortLabel(normPolicy, isZh),
+                                                    color = if (normPolicy == "allow-all") colors.warning else colors.textSecondary,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                     Spacer(Modifier.height(2.dp))
                                     Text(
                                         text = "$scheduleLine · ${auto.prompt}",
@@ -1158,6 +1271,7 @@ private fun RoutinesCrudContent(
             target = editing,
             deviceTz = deviceTz,
             isZh = isZh,
+            isAdmin = isAdmin,
             saving = saving,
             onDismiss = {
                 if (!saving) {
@@ -1185,7 +1299,8 @@ private fun RoutinesCrudContent(
                                     timeZone = payload.timeZone,
                                     prompt = payload.prompt,
                                     triggerDescription = payload.triggerDescription,
-                                    eventTrigger = eventObj
+                                    eventTrigger = eventObj,
+                                    unattendedPolicy = payload.unattendedPolicy
                                 )
                             } else {
                                 repository.api.updateLocalAutomation(
@@ -1197,6 +1312,7 @@ private fun RoutinesCrudContent(
                                     prompt = payload.prompt,
                                     triggerDescription = payload.triggerDescription,
                                     eventTrigger = eventObj,
+                                    unattendedPolicy = payload.unattendedPolicy,
                                     enabled = target.enabled
                                 )
                             }
@@ -1232,7 +1348,8 @@ private data class RoutineEditorPayload(
     val timeZone: String?,
     val prompt: String,
     val triggerDescription: String?,
-    val eventType: String
+    val eventType: String,
+    val unattendedPolicy: String?
 )
 
 private fun resolveInitialEventType(item: AutomationItem?): String {
@@ -1258,6 +1375,7 @@ private fun RoutineEditorSheet(
     target: AutomationItem?,
     deviceTz: String,
     isZh: Boolean,
+    isAdmin: Boolean,
     saving: Boolean,
     onDismiss: () -> Unit,
     onSave: (RoutineEditorPayload) -> Unit
@@ -1280,7 +1398,10 @@ private fun RoutineEditorSheet(
     }
     var selectedEventType by remember(target) { mutableStateOf(resolveInitialEventType(target)) }
     var triggerDesc by remember(target) { mutableStateOf(target?.triggerDescription ?: "") }
+    val initialPolicy = remember(target) { normalizeUnattendedPolicy(target?.unattendedPolicy) }
+    var unattendedPolicy by remember(target) { mutableStateOf(initialPolicy) }
     var prompt by remember(target) { mutableStateOf(target?.prompt ?: "") }
+    val policyOptions = remember(isAdmin) { availableUnattendedPolicies(isAdmin) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val tzOptions = remember(deviceTz, selectedTimeZone) {
         (listOf(deviceTz, selectedTimeZone) + COMMON_TIME_ZONES)
@@ -1851,6 +1972,86 @@ private fun RoutineEditorSheet(
                     }
                 }
 
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = tr("无人值守审批策略", "Unattended Approval Policy"),
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        policyOptions.forEach { policyKey ->
+                            val selected = unattendedPolicy == policyKey
+                            Surface(
+                                onClick = {
+                                    if (!saving) {
+                                        haptics.tick()
+                                        unattendedPolicy = policyKey
+                                    }
+                                },
+                                shape = RoundedCornerShape(RokBotRadius.pill),
+                                color = if (selected) {
+                                    if (policyKey == "allow-all") colors.warning else colors.accent
+                                } else {
+                                    colors.bgSurface2
+                                }
+                            ) {
+                                Text(
+                                    text = unattendedPolicyLabel(policyKey, isZh, isAdmin),
+                                    color = if (selected) {
+                                        if (policyKey == "allow-all") colors.bgPaper else colors.accentText
+                                    } else {
+                                        colors.textPrimary
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = unattendedPolicyDescription(unattendedPolicy, isZh, isAdmin),
+                        color = colors.textMuted,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp
+                    )
+                    if (unattendedPolicy == "allow-all") {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = colors.warning.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
+                            border = BorderStroke(RokBotSize.border, colors.warning.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = colors.warning,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Text(
+                                    text = unattendedPolicyRiskWarning(isAdmin, isZh),
+                                    color = colors.textPrimary,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = prompt,
                     onValueChange = { prompt = it },
@@ -1884,6 +2085,7 @@ private fun RoutineEditorSheet(
                             } else {
                                 ""
                             }
+                            val policyToSend = unattendedPolicy
                             onSave(
                                 RoutineEditorPayload(
                                     name = name.trim(),
@@ -1892,7 +2094,8 @@ private fun RoutineEditorSheet(
                                     timeZone = if (triggerType == "cron") selectedTimeZone else null,
                                     prompt = prompt.trim(),
                                     triggerDescription = triggerDesc.trim().takeIf { it.isNotEmpty() },
-                                    eventType = selectedEventType
+                                    eventType = selectedEventType,
+                                    unattendedPolicy = policyToSend
                                 )
                             )
                         }

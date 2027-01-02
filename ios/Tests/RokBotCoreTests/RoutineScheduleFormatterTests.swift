@@ -345,4 +345,27 @@ struct RoutineScheduleFormatterTests {
         #expect(empty.customCron == "")
         #expect(RoutineScheduleFormatter.buildCronFromVisual(empty) == "")
     }
+
+    @Test("unattended policy normalizes, exposes role-scoped allow-all, and provides descriptions")
+    func unattendedPolicyContracts() {
+        #expect(RoutineUnattendedPolicy.normalize(nil) == .ask)
+        #expect(RoutineUnattendedPolicy.normalize("unknown") == .ask)
+        #expect(RoutineUnattendedPolicy.normalize("allow-read-only") == .allowReadOnly)
+        #expect(RoutineUnattendedPolicy.normalize("SKIP") == .skip)
+        #expect(RoutineUnattendedPolicy.normalize("allow-all") == .allowAll)
+
+        let memberPolicies = RoutineUnattendedPolicy.availablePolicies(isAdmin: false)
+        #expect(memberPolicies == [.ask, .allowReadOnly, .skip, .allowAll])
+
+        let adminPolicies = RoutineUnattendedPolicy.availablePolicies(isAdmin: true)
+        #expect(adminPolicies == [.ask, .allowReadOnly, .skip, .allowAll])
+
+        #expect(RoutineUnattendedPolicy.allowAll.label(isChinese: true, isAdmin: true).contains("仅管理员"))
+        #expect(RoutineUnattendedPolicy.allowAll.descriptionText(isChinese: false, isAdmin: true).contains("admin-only"))
+        #expect(RoutineUnattendedPolicy.allowAll.label(isChinese: true, isAdmin: false).contains("仅个人与常规工具"))
+        #expect(RoutineUnattendedPolicy.allowAll.descriptionText(isChinese: false, isAdmin: false).contains("admin-shared connectors"))
+        #expect(RoutineUnattendedPolicy.riskWarning(isAdmin: true, isChinese: true).contains("高危"))
+        #expect(RoutineUnattendedPolicy.riskWarning(isAdmin: false, isChinese: true).contains("管理员共享连接器"))
+        #expect(RoutineUnattendedPolicy.riskWarning(isAdmin: false, isChinese: false).contains("admin-shared connectors"))
+    }
 }

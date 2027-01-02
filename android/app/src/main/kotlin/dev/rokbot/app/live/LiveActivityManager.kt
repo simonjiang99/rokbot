@@ -17,6 +17,7 @@ import androidx.core.graphics.drawable.IconCompat
 import dev.rokbot.app.BuildConfig
 import dev.rokbot.app.MainActivity
 import dev.rokbot.app.R
+import dev.rokbot.app.util.NotificationMarkdownFormatter
 import dev.rokbot.app.data.model.ActiveProgress
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.NotificationItem
@@ -189,6 +190,19 @@ object LiveActivityManager {
         if (approvalFromRoster != null) {
             activeApproval = approvalFromRoster
             postApprovalNotification(appCtx, approvalFromRoster)
+        } else {
+            val currentApproval = activeApproval
+            val matchingAgent = currentApproval?.let { cur -> agents.firstOrNull { it.id == cur.agentId } }
+            val matchingNeedsAttention = matchingAgent?.let { ag ->
+                val prog = ag.activeProgress
+                ag.pendingAction != null ||
+                    prog?.planStatus == "awaiting_approval" ||
+                    (prog?.pendingApprovals ?: 0) > 0 ||
+                    prog?.goalStatus == "blocked"
+            } ?: false
+            if (currentApproval != null && (matchingAgent == null || !matchingNeedsAttention)) {
+                cancelApproval(appCtx)
+            }
         }
     }
 
@@ -330,7 +344,10 @@ object LiveActivityManager {
         dismissTasks.clear()
         activeRuns.clear()
         runStartedAtMs.clear()
+        agentNames.clear()
+        agentLooks.clear()
         lastUserTaskHints.clear()
+        postedAgents.clear()
         activeApproval = null
         runCatching {
             val nm = context.getSystemService(NotificationManager::class.java)
@@ -338,6 +355,14 @@ object LiveActivityManager {
             nm?.cancel(ID_LIVE_APPROVAL)
         }
     }
+
+    internal fun activeApprovalAgentIdForTest(): String? = activeApproval?.agentId
+
+    internal fun activeRunIdsForTest(): Set<String> = activeRuns.keys.toSet()
+
+    internal fun cachedAgentNamesForTest(): Map<String, String> = agentNames.toMap()
+
+    internal fun pendingTaskCountForTest(): Int = pendingShowTasks.size + dismissTasks.size
 
     private fun handleRunSnapshot(appCtx: Context, snapshot: LiveActivitySnapshot) {
         dismissTasks.remove(snapshot.agentId)?.cancel(false)
@@ -564,15 +589,17 @@ object LiveActivityManager {
             )
         }.getOrNull()
 
+        val collapsedHeadline = NotificationMarkdownFormatter.formatCollapsed(snapshot.headline)
+        val expandedHeadline = NotificationMarkdownFormatter.formatExpanded(snapshot.headline)
         val builder = NotificationCompat.Builder(context, CHANNEL_LIVE_UPDATES)
             .setSmallIcon(resolveSmallIconRes(context))
             .setLargeIcon(avatarBmp)
             .setContentTitle(
                 Localize.t(context, "${snapshot.agentName} · 需要确认", "${snapshot.agentName} · Approval Needed")
             )
-            .setContentText(snapshot.headline)
+            .setContentText(collapsedHeadline)
             .setSubText(snapshot.shortText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(snapshot.headline))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expandedHeadline))
             .setContentIntent(openPi)
             .setGroup("rokbot_live_approval")
             .setGroupSummary(false)

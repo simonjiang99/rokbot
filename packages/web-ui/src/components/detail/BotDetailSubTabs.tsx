@@ -3,6 +3,7 @@ import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { StructuredMemoryList } from '@/components/common/StructuredMemoryList';
 import type { BotMemoryEntry } from '@/transport/api-client';
 import {
+  AlertTriangle,
   Brain,
   Check,
   ChevronDown,
@@ -102,6 +103,73 @@ function bytesToBase64(buf: ArrayBuffer): string {
 }
 
 type RoutineTriggerKind = 'cron' | 'webhook' | 'event' | 'manual';
+type RoutineUnattendedPolicy = 'ask' | 'allow-read-only' | 'allow-all' | 'skip';
+
+const ROUTINE_UNATTENDED_POLICY_META: Record<
+  RoutineUnattendedPolicy,
+  {
+    labelZh: string;
+    labelEn: string;
+    shortZh: string;
+    shortEn: string;
+    descZh: string;
+    descEn: string;
+  }
+> = {
+  ask: {
+    labelZh: 'ask — 弹出审批卡',
+    labelEn: 'ask — Prompt for approval',
+    shortZh: 'ask · 弹出审批卡',
+    shortEn: 'ask · Ask',
+    descZh: '遇到需审批操作时弹出审批卡等待人工确认（超时将安全跳过）。',
+    descEn: 'Prompts with an approval card for gated actions (expires safely if unattended).',
+  },
+  'allow-read-only': {
+    labelZh: 'allow-read-only — 仅放行只读',
+    labelEn: 'allow-read-only — Auto-allow read-only',
+    shortZh: 'allow-read-only · 仅放行只读',
+    shortEn: 'allow-read-only · Read-only',
+    descZh: '自动放行只读工具与安全只读命令，写入或高风险操作仍需审批。',
+    descEn: 'Auto-allows verified read-only tools/commands; mutating actions still require approval.',
+  },
+  skip: {
+    labelZh: 'skip — 自动跳过',
+    labelEn: 'skip — Skip gated actions',
+    shortZh: 'skip · 自动跳过',
+    shortEn: 'skip · Skip',
+    descZh: '遇到需要审批的操作时直接跳过，不阻塞任务执行。',
+    descEn: 'Skips any approval-gated action immediately without blocking.',
+  },
+  'allow-all': {
+    labelZh: 'allow-all — 全部放行（仅管理员）',
+    labelEn: 'allow-all — Allow all (admin only)',
+    shortZh: 'allow-all · 全部放行',
+    shortEn: 'allow-all · Allow all',
+    descZh: '自动放行全部运行时审批（仅管理员可配置，仍受全局拦截与角色禁用策略约束）。',
+    descEn: 'Auto-allows all runtime approval prompts (admin-only; global block & role deny policies still apply).',
+  },
+};
+
+function getRoutineUnattendedPolicyMeta(policy: RoutineUnattendedPolicy, isAdmin: boolean) {
+  if (isAdmin || policy !== 'allow-all') {
+    return ROUTINE_UNATTENDED_POLICY_META[policy];
+  }
+  return {
+    labelZh: 'allow-all — 自动放行（仅个人与常规工具）',
+    labelEn: 'allow-all — Auto-allow (personal & standard tools)',
+    shortZh: 'allow-all · 自动放行（个人工具）',
+    shortEn: 'allow-all · Auto-allow (personal)',
+    descZh:
+      '自动放行你个人的非特权连接器/MCP 与常规内置工具；Bot 电脑/桌面自动化（box_*/await_shell/send_file/computer_*/cua_*/acp_*/oasis_*）、管理员共享连接器、Host 级插件写操作及角色禁用工具仍需审批。',
+    descEn:
+      'Auto-allows your personal non-privileged connectors/MCP and standard built-in tools; Bot computer/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host plugin write actions, and role-denied tools still require approval.',
+  };
+}
+
+function normalizeRoutineUnattendedPolicy(raw: unknown): RoutineUnattendedPolicy {
+  if (raw === 'allow-read-only' || raw === 'allow-all' || raw === 'skip') return raw;
+  return 'ask';
+}
 
 type RoutineItem = AutomationSummary & {
   triggerType?: RoutineTriggerKind | string;
@@ -227,7 +295,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     }
   });
   const [eventName, setEventName] = useState('file.changed');
-  const [unattendedPolicy, setUnattendedPolicy] = useState<'ask' | 'allow-read-only' | 'allow-all' | 'skip'>('ask');
+  const [unattendedPolicy, setUnattendedPolicy] = useState<RoutineUnattendedPolicy>('ask');
   const [prompt, setPrompt] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -674,9 +742,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     if (typeof eventVal === 'string' && eventVal.trim()) {
       setEventName(eventVal.trim());
     }
-    setUnattendedPolicy(
-      (routine.unattendedPolicy as 'ask' | 'allow-read-only' | 'allow-all' | 'skip' | undefined) ?? 'ask',
-    );
+    setUnattendedPolicy(normalizeRoutineUnattendedPolicy(routine.unattendedPolicy));
     setPrompt(routine.prompt);
   };
 
@@ -1070,7 +1136,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         />
       )}
 
-      <div className="space-y-1">
+      <div className="space-y-1.5">
         <span className="text-[10.5px] font-medium text-[var(--rok-text-muted)]">
           {bi('无人值守审批策略', 'Unattended Approval Policy', lang)}
         </span>
@@ -1079,27 +1145,62 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
           testId="routine-unattended-policy-select"
           value={unattendedPolicy}
           options={[
-            { value: 'ask', label: bi('ask — 弹出审批卡', 'ask — Prompt for approval', lang) },
-            { value: 'allow-read-only', label: bi('allow-read-only — 仅放行只读', 'allow-read-only — Auto-allow read-only', lang) },
-            { value: 'skip', label: bi('skip — 自动跳过', 'skip — Skip gated actions', lang) },
-            ...(isAdmin || unattendedPolicy === 'allow-all'
-              ? [{ value: 'allow-all', label: bi('allow-all — 全部放行（仅管理员）', 'allow-all — Allow all (admin only)', lang) }]
-              : []),
+            {
+              value: 'ask',
+              label: bi(ROUTINE_UNATTENDED_POLICY_META.ask.labelZh, ROUTINE_UNATTENDED_POLICY_META.ask.labelEn, lang),
+            },
+            {
+              value: 'allow-read-only',
+              label: bi(
+                ROUTINE_UNATTENDED_POLICY_META['allow-read-only'].labelZh,
+                ROUTINE_UNATTENDED_POLICY_META['allow-read-only'].labelEn,
+                lang,
+              ),
+            },
+            {
+              value: 'skip',
+              label: bi(ROUTINE_UNATTENDED_POLICY_META.skip.labelZh, ROUTINE_UNATTENDED_POLICY_META.skip.labelEn, lang),
+            },
+            {
+              value: 'allow-all',
+              label: bi(
+                getRoutineUnattendedPolicyMeta('allow-all', isAdmin).labelZh,
+                getRoutineUnattendedPolicyMeta('allow-all', isAdmin).labelEn,
+                lang,
+              ),
+            },
           ]}
-          onChange={(val) =>
-            setUnattendedPolicy(val as 'ask' | 'allow-read-only' | 'allow-all' | 'skip')
-          }
+          onChange={(val) => setUnattendedPolicy(normalizeRoutineUnattendedPolicy(val))}
           className="w-full h-9 bg-[var(--rok-bg-card)]"
         />
         <p className="text-[11px] text-[var(--rok-text-muted)] m-0">
-          {unattendedPolicy === 'allow-read-only'
-            ? bi('自动放行只读工具与安全只读命令，写入或高风险操作仍需审批。', 'Auto-allows verified read-only tools/commands; mutating actions still require approval.', lang)
-            : unattendedPolicy === 'skip'
-              ? bi('遇到需要审批的操作时直接跳过，不阻塞任务执行。', 'Skips any approval-gated action immediately without blocking.', lang)
-              : unattendedPolicy === 'allow-all'
-                ? bi('自动放行全部审批（仅管理员可配置，仍受全局拦截规则约束）。', 'Auto-allows all gated actions (admin-only; global block rules still apply).', lang)
-                : bi('遇到需审批操作时弹出审批卡等待人工确认。', 'Prompts with an approval card for gated actions.', lang)}
+          {bi(
+            getRoutineUnattendedPolicyMeta(unattendedPolicy, isAdmin).descZh,
+            getRoutineUnattendedPolicyMeta(unattendedPolicy, isAdmin).descEn,
+            lang,
+          )}
         </p>
+        {unattendedPolicy === 'allow-all' && (
+          <div
+            data-testid="routine-unattended-policy-risk-warning"
+            className="px-2.5 py-2 rounded-lg bg-amber-500/12 border border-amber-500/35 text-amber-800 dark:text-amber-200 flex items-start gap-2 text-[11px]"
+          >
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>
+              {!isAdmin
+                ? bi(
+                    '提示：无人值守期间将自动放行你个人的非特权连接器/MCP 与常规内置工具。以下排除项仍需人工审批（不会自动放行）：Bot 电脑/沙盒/桌面自动化（box_*、await_shell、send_file、computer_*、cua_*、acp_*、oasis_*）、管理员共享连接器、Host 级全局插件写操作，以及角色禁用工具（如 message_agent）。',
+                    'Note: Your personal non-privileged connectors/MCP and standard built-in tools will run without manual approval during unattended runs. Exclusions still requiring approval: Bot computer/sandbox/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host global plugin write actions, and role-denied tools (e.g. message_agent).',
+                    lang,
+                  )
+                : bi(
+                    '高危选项：allow-all 会在无人值守期间自动放行全部需审批的工具与命令，请仅在可信任务中开启（不放开角色禁用工具如 message_agent）。',
+                    'High risk: allow-all auto-approves all gated tools and commands during unattended runs. Enable only for trusted routines (role-denied tools like message_agent remain blocked).',
+                    lang,
+                  )}
+            </span>
+          </div>
+        )}
       </div>
 
       <textarea
@@ -1263,6 +1364,56 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
                     `Time zone: ${detailTz || browserTimeZone() || 'Local'} · Cron: ${detailCron}`,
                     lang,
                   )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* 无人值守审批策略 */}
+        {(() => {
+          const detailPolicy = normalizeRoutineUnattendedPolicy(selectedRoutine.unattendedPolicy);
+          const policyMeta = getRoutineUnattendedPolicyMeta(detailPolicy, isAdmin);
+          return (
+            <div
+              data-testid="routine-detail-policy-card"
+              className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11.5px] font-semibold text-[var(--rok-text-muted)]">
+                  {bi('无人值守审批策略', 'Unattended Approval Policy', lang)}
+                </span>
+                <button
+                  type="button"
+                  data-testid="routine-detail-policy-edit-btn"
+                  onClick={() => openEditForm(selectedRoutine)}
+                  className="text-[11px] font-semibold text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] cursor-pointer"
+                >
+                  {bi('修改', 'Edit', lang)}
+                </button>
+              </div>
+              <div className="text-[13.5px] font-semibold text-[var(--rok-text-primary)]">
+                {bi(policyMeta.labelZh, policyMeta.labelEn, lang)}
+              </div>
+              <p className="text-[12px] text-[var(--rok-text-secondary)] m-0">
+                {bi(policyMeta.descZh, policyMeta.descEn, lang)}
+              </p>
+              {detailPolicy === 'allow-all' && (
+                <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/12 border border-amber-500/35 text-amber-800 dark:text-amber-200 flex items-start gap-2 text-[11px]">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    {isAdmin
+                      ? bi(
+                          '高危选项：运行期间将自动放行全部需审批操作。',
+                          'High risk: automatically approves all gated actions during unattended runs.',
+                          lang,
+                        )
+                      : bi(
+                          '仅自动放行你个人的非特权连接器/MCP 与常规工具；Bot 电脑/桌面自动化、管理员共享连接器与 Host 级插件写操作仍需人工审批。',
+                          'Auto-allows your personal non-privileged connectors/MCP and standard tools only; Bot computer/desktop automation, admin-shared connectors, and Host plugin write actions still require approval.',
+                          lang,
+                        )}
+                  </span>
                 </div>
               )}
             </div>
@@ -2057,6 +2208,18 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
                       className="shrink-0 px-1.5 py-0 rounded bg-[var(--rok-bg-surface-2)] text-[10px] text-[var(--rok-text-muted)]"
                     >
                       {routineTz}
+                    </span>
+                  )}
+                  {r.unattendedPolicy && r.unattendedPolicy !== 'ask' && (
+                    <span
+                      data-testid={`routine-row-policy-${r.id}`}
+                      className={`shrink-0 px-1.5 py-0 rounded text-[10px] font-medium ${
+                        r.unattendedPolicy === 'allow-all'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]'
+                      }`}
+                    >
+                      {r.unattendedPolicy}
                     </span>
                   )}
                 </div>

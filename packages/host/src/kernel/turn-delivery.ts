@@ -56,7 +56,7 @@ const EXPLICIT_MESSAGE_DELIVERY_TOOLS = new Set([
   'SendToUser',
 ]);
 
-const NON_SUBSTANTIVE_BOOKKEEPING_TOOLS = new Set([
+export const NON_SUBSTANTIVE_BOOKKEEPING_TOOLS = new Set([
   'SendToUser',
   'SendVoiceNote',
   'send_voice_note',
@@ -323,6 +323,8 @@ export class TurnDelivery {
   private endAfterBatch = false;
   private onVisibleCb?: () => void;
   private sendReason?: SendToUserReason;
+  private latestVisibleReplyText = '';
+  private maxNonProgressReplyLength = 0;
   toolDeliveries = 0;
   explicitDeliveries = 0;
   workAfterDelivery = false;
@@ -342,7 +344,13 @@ export class TurnDelivery {
   get shouldEndTurn(): boolean { return this.endAfterBatch && !this.workAfterDelivery; }
   get hasAnyVisibleOrKickoff(): boolean { return this.visible || this.streamingVisible || this.inFlightKickoffSent; }
   get hasSubstantiveReply(): boolean { return this.visible || this.toolDeliveries > 0 || this.explicitDeliveries > 0; }
+  /** True only when this turn emitted non-silent visible text or a visible tool delivery. */
+  get hasVisibleReply(): boolean { return this.visible || this.toolDeliveries > 0; }
+  get visibleReplyText(): string { return this.latestVisibleReplyText || this.sentTexts.at(-1) || ''; }
   get reportReason(): SendToUserReason | undefined { return this.sendReason; }
+  hasSubstantiveNonProgressReply(minChars = 160): boolean {
+    return this.hasVisibleReply && this.sendReason !== 'progress' && this.maxNonProgressReplyLength >= minChars;
+  }
 
   setOnVisible(cb: () => void): void { this.onVisibleCb = cb; }
   resetJobReports(): void { this.jobReports = undefined; }
@@ -360,6 +368,8 @@ export class TurnDelivery {
     this.inFlightKickoffSent = false;
     this.sentTexts.length = 0;
     this.voiceTranscripts.length = 0;
+    this.latestVisibleReplyText = '';
+    this.maxNonProgressReplyLength = 0;
     this.invisibleAckNudges = 0;
     this.lastInvisibleNudgeAtMs = 0;
     this.stepsSinceVisible = 0;
@@ -380,8 +390,13 @@ export class TurnDelivery {
     this.inFlightKickoffSent = true;
   }
 
-  recordVisibleReply(): void {
+  recordVisibleReply(text?: string): void {
     this.visible = true;
+    if (typeof text === 'string' && text.trim()) {
+      const trimmed = text.trim();
+      this.latestVisibleReplyText = trimmed;
+      this.maxNonProgressReplyLength = Math.max(this.maxNonProgressReplyLength, trimmed.length);
+    }
     this.lastVisibleAtMs = Date.now();
     this.stepsSinceVisible = 0;
     this.onVisibleCb?.();
@@ -422,6 +437,22 @@ export class TurnDelivery {
     ) {
       this.toolDeliveries += 1;
       this.visible = true;
+      if (tc.name === 'SendToUser') {
+        const body = stripThinkTagBlocks(String(tc.arguments.content ?? tc.arguments.message ?? '')).trim();
+        const sendReason = parseSendToUserReason(outRec?.reason ?? tc.arguments.reason);
+        if (body) {
+          this.latestVisibleReplyText = body;
+          if (sendReason !== 'progress') {
+            this.maxNonProgressReplyLength = Math.max(this.maxNonProgressReplyLength, body.length);
+          }
+        }
+      } else if (tc.name === 'send_file' || tc.name === 'box_send_file') {
+        const caption = stripThinkTagBlocks(String(tc.arguments.caption ?? '')).trim();
+        if (caption) {
+          this.latestVisibleReplyText = caption;
+          this.maxNonProgressReplyLength = Math.max(this.maxNonProgressReplyLength, caption.length);
+        }
+      }
       this.lastVisibleAtMs = Date.now();
       this.stepsSinceVisible = 0;
     }
@@ -438,10 +469,18 @@ export class TurnDelivery {
       if (ok && (tc.name === 'SendVoiceNote' || tc.name === 'send_voice_note')) {
         const outRec = toolOutcomeRawById.get(tc.id);
         if (outRec?.suppressedSilent === true) {
+          this.workAfterDelivery = false;
           this.endAfterBatch = true;
         } else {
           const spoken = normalizeDeliveredTextForDedupe(String(tc.arguments.text ?? ''));
           if (spoken) this.voiceTranscripts.push(spoken);
+        }
+      }
+      if (ok && (tc.name === 'send_file' || tc.name === 'box_send_file')) {
+        const rawCaption = typeof tc.arguments?.caption === 'string' ? tc.arguments.caption : '';
+        const normCaption = normalizeDeliveredTextForDedupe(stripThinkTagBlocks(rawCaption));
+        if (normCaption) {
+          this.sentTexts.push(normCaption);
         }
       }
       if (ok && EXPLICIT_MESSAGE_DELIVERY_TOOLS.has(tc.name)) {
@@ -468,7 +507,7 @@ export class TurnDelivery {
           if (validatedReason) {
             this.sendReason = validatedReason;
           }
-          if (tc.arguments.end_turn === true) {
+          if (tc.arguments.end_turn === true || tc.arguments.endTurn === true || outRec?.endTurn === true) {
             this.endAfterBatch = true;
           }
         }
@@ -483,7 +522,7 @@ export class TurnDelivery {
     if (!this.sentTexts.length && !this.voiceTranscripts.length) return false;
     const norm = normalizeDeliveredTextForDedupe(textAccum);
     if (!norm) return false;
-    if (this.sentTexts.some((s) => s === norm || s.includes(norm))) return true;
+    if (this.sentTexts.some((s) => s === norm || (norm.length >= 24 && s.includes(norm)))) return true;
     if (!this.voiceTranscripts.length) return false;
     const unwrapped = stripVoiceEchoWrapper(norm);
     if (!unwrapped) return true;

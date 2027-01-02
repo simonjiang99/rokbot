@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 @MainActor
 @Observable
@@ -35,6 +36,8 @@ public final class BotDetailViewModel {
     private let session: AppSessionViewModel
     private let http: RokBotHTTPClient
     private let toggleQueue = RoutineToggleQueue()
+    private nonisolated let deferredLoadTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    private var deferredLoadGeneration: UInt64 = 0
 
     public init(agentId: String, session: AppSessionViewModel) {
         self.agentId = agentId
@@ -44,7 +47,33 @@ public final class BotDetailViewModel {
         self.toolPermissions = BotToolPermissions(agentId: agentId)
     }
 
+    deinit {
+        let task = deferredLoadTaskLock.withLock { current -> Task<Void, Never>? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        task?.cancel()
+    }
+
+    public func cancelDeferredLoad() {
+        deferredLoadGeneration &+= 1
+        let task = deferredLoadTaskLock.withLock { current -> Task<Void, Never>? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        task?.cancel()
+    }
+
+    package var hasPendingDeferredLoadForTesting: Bool {
+        deferredLoadTaskLock.withLock { $0 != nil }
+    }
+
+    package var deferredLoadDelayNanosecondsForTesting: UInt64 = 250_000_000
+
     public func load() async {
+        cancelDeferredLoad()
         isLoading = true
         defer { isLoading = false }
 
@@ -74,21 +103,33 @@ public final class BotDetailViewModel {
         }
 
         // Defer secondary below-the-fold fetches so initial sheet presentation stays silky smooth.
+        cancelDeferredLoad()
         let targetAgentId = agentId
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled, let self, self.agentId == targetAgentId else { return }
+        let gen = deferredLoadGeneration
+        let delayNs = deferredLoadDelayNanosecondsForTesting
+        let task = Task { @MainActor [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled, let self, self.agentId == targetAgentId, self.deferredLoadGeneration == gen else { return }
             async let filesTask = try? self.http.listLibraryFiles(agentId: targetAgentId)
             async let connsTask = try? self.http.getConnectors()
             async let skillsTask = try? self.http.getAgentSkills(agentId: targetAgentId)
             let (files, connsResp, skillsResp) = await (filesTask, connsTask, skillsTask)
+            guard !Task.isCancelled, self.deferredLoadGeneration == gen else { return }
             if let files { self.libraryFiles = files }
             if let connsResp {
                 let arr = connsResp["connectors"]?.array ?? connsResp["servers"]?.array ?? connsResp.array ?? []
                 self.installedConnectors = arr.compactMap(InstalledConnector.init(json:))
             }
             if let skillsResp { self.skills = skillsResp }
+            if self.deferredLoadGeneration == gen {
+                self.deferredLoadTaskLock.withLock { current in
+                    current = nil
+                }
+            }
         }
+        deferredLoadTaskLock.withLock { $0 = task }
     }
 
     // MARK: - Status feedback
@@ -471,7 +512,8 @@ public final class BotDetailViewModel {
         cron: String,
         triggerType: String = "cron",
         enabled: Bool = true,
-        timeZone: String? = nil
+        timeZone: String? = nil,
+        unattendedPolicy: String? = nil
     ) async -> JSONValue? {
         let created = await perform(success: L10n.t("例行任务已创建", "Routine created")) {
             try await http.createAgentAutomation(
@@ -481,7 +523,8 @@ public final class BotDetailViewModel {
                 cron: cron,
                 triggerType: triggerType,
                 enabled: enabled,
-                timeZone: timeZone
+                timeZone: timeZone,
+                unattendedPolicy: unattendedPolicy
             )
         }
         automations = (try? await http.getAgentAutomations(id: agentId)) ?? automations
@@ -499,7 +542,8 @@ public final class BotDetailViewModel {
         cron: String,
         enabled: Bool,
         triggerType: String = "cron",
-        timeZone: String? = nil
+        timeZone: String? = nil,
+        unattendedPolicy: String? = nil
     ) async {
         await perform(success: L10n.t("例行任务已保存", "Routine saved")) {
             try await http.updateAgentAutomation(
@@ -510,7 +554,8 @@ public final class BotDetailViewModel {
                 cron: cron,
                 enabled: enabled,
                 triggerType: triggerType,
-                timeZone: timeZone
+                timeZone: timeZone,
+                unattendedPolicy: unattendedPolicy
             )
         }
         automations = (try? await http.getAgentAutomations(id: agentId)) ?? automations

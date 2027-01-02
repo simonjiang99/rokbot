@@ -133,9 +133,11 @@ import dev.rokbot.app.data.model.SessionProjectionSubagent
 import dev.rokbot.app.data.model.TranscriptEntry
 import dev.rokbot.app.data.model.VoiceCallNudgeEvent
 import dev.rokbot.app.data.remote.HostEventDecoder
+import dev.rokbot.app.data.remote.StreamConnectionState
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.data.repo.NormalizedChatItem
 import dev.rokbot.app.data.repo.TranscriptNormalizer
+import dev.rokbot.app.data.repo.shouldShowForegroundSyncIndicator
 import dev.rokbot.app.ui.components.*
 import dev.rokbot.app.ui.plugins.PluginActionResultSheet
 import dev.rokbot.app.ui.plugins.PluginSlotHost
@@ -151,6 +153,7 @@ import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
 import dev.rokbot.design.tokens.glassStroke
 import dev.rokbot.design.tokens.glassSurface
+import dev.rokbot.app.live.TaskDescriptionFormatter
 import dev.rokbot.nativeapp.AppContextHolder
 import dev.rokbot.nativeapp.HostApiClient
 import dev.rokbot.nativeapp.Localize
@@ -443,6 +446,8 @@ internal fun resolveActivityPopoverState(
                 SessionProjectionBackgroundJob(
                     jobId = w.id,
                     command = w.title,
+                    label = w.title,
+                    waitingFor = w.activity,
                     status = "running",
                     startedAtMs = w.startedAtMs
                 )
@@ -645,7 +650,16 @@ internal fun resolveTaskCapsulePresentation(
  * Maps 25+ semantic tool/activity names into localized shimmer labels.
  */
 fun resolveSemanticActivity(toolName: String?, rawStep: String?): SemanticActivityLabel? {
-    val raw = (toolName?.takeIf { it.isNotBlank() } ?: rawStep)?.trim().orEmpty()
+    val trimmedTool = toolName?.trim().orEmpty()
+    val trimmedStep = rawStep?.trim().orEmpty()
+    if (trimmedStep.isNotEmpty() && TaskDescriptionFormatter.looksLikeCommandOrCode(trimmedStep)) {
+        val zhCmd = TaskDescriptionFormatter.inferFriendlyCommandLabel(trimmedStep, true)
+        val enCmd = TaskDescriptionFormatter.inferFriendlyCommandLabel(trimmedStep, false)
+        if (zhCmd != null && enCmd != null) {
+            return SemanticActivityLabel("shell_intent", zhCmd, enCmd, true)
+        }
+    }
+    val raw = (trimmedTool.takeIf { it.isNotEmpty() } ?: trimmedStep)
     if (raw.isEmpty()) return null
     val lower = raw.lowercase(Locale.US)
 
@@ -666,7 +680,9 @@ fun resolveSemanticActivity(toolName: String?, rawStep: String?): SemanticActivi
             SemanticActivityLabel("file_search", "正在检索文件", "Searching files", true)
         lower.contains("move_file") || lower.contains("organize") || lower.contains("mkdir") || lower.contains("delete_file") || lower.contains("copy_file") ->
             SemanticActivityLabel("file_organize", "正在整理文件", "Organizing files", true)
-        lower == "bash" || lower == "shell" || lower.contains("run_shell") || lower.contains("run_command") || lower.contains("exec") || lower.contains("terminal") ->
+        lower == "ssh" || lower.startsWith("ssh ") || lower == "scp" || lower == "rsync" ->
+            SemanticActivityLabel("remote_ssh", "正在远程主机上执行命令", "Running command on remote host", true)
+        lower == "box_exec" || lower == "await_shell" || lower == "bash" || lower == "shell" || lower == "sh" || lower == "zsh" || lower.contains("run_shell") || lower.contains("run_command") || lower.contains("exec") || lower.contains("terminal") ->
             SemanticActivityLabel("shell", "正在运行命令", "Running command", true)
         lower.contains("python") || lower.contains("node") || lower.contains("code_interpreter") || lower.contains("run_code") || lower == "eval" ->
             SemanticActivityLabel("code", "正在执行代码", "Running code", true)
@@ -958,6 +974,54 @@ class BotActivityPacingStateMachine {
             elapsedSec = 0L,
             elapsedMs = 0L
         )
+    }
+
+    /**
+     * Returns the millisecond delay until the next time-driven state transition (pending 800ms
+     * tool dwell expiry, onset grace, or next 60_000ms minute boundary), or `null` when idle.
+     */
+    fun nextUpdateDelayMs(nowMs: Long, input: Input): Long? {
+        if (input.tailUserFailed || (input.hasTurnErrorTail && !input.isRunning) || (input.hasPendingAction && !input.isRunning)) {
+            return null
+        }
+        val active = input.isRunning ||
+            input.isComposing ||
+            input.hasStreamingEntry ||
+            input.activeSubagentSpawning ||
+            input.activeBackgroundWorkers > 0 ||
+            !input.activeToolName.isNullOrBlank()
+        if (!active || runStartMs <= 0L) return null
+
+        val elapsedMs = (nowMs - runStartMs).coerceAtLeast(0L)
+        var nextDelay = (60_000L - (elapsedMs % 60_000L)).coerceAtLeast(1L)
+
+        if (!input.isComposing && !input.activeSubagentSpawning) {
+            val toolResolved = resolveSemanticActivity(input.activeToolName, null)
+            val isSpecificTool = toolResolved != null && toolResolved.isSpecificTool
+            if (lastSpecificToolLabel != null && (nowMs - lastSpecificToolAtMs) < TOOL_MIN_DWELL_MS) {
+                val switchingTool = isSpecificTool && toolResolved!!.key != lastSpecificToolLabel!!.key
+                val revertingToGeneric = !isSpecificTool
+                if (switchingTool || revertingToGeneric) {
+                    val dwellRemaining = (TOOL_MIN_DWELL_MS - (nowMs - lastSpecificToolAtMs)).coerceAtLeast(1L)
+                    nextDelay = minOf(nextDelay, dwellRemaining)
+                }
+            } else if (!isSpecificTool) {
+                val stepResolved = resolveSemanticActivity(null, input.activeProgressStep)
+                if (stepResolved == null || !stepResolved.isSpecificTool) {
+                    val isThinkingPhase = input.activeProgressPhase.equals("thinking", true) ||
+                        input.activeProgressStep.equals("thinking", true) ||
+                        input.activeProgressStep.equals("reasoning", true)
+                    if (isThinkingPhase && THINKING_GRACE_MS > 0L && thinkingStartMs > 0L) {
+                        val rem = THINKING_GRACE_MS - (nowMs - thinkingStartMs)
+                        if (rem > 0L) nextDelay = minOf(nextDelay, rem)
+                    } else if (!isThinkingPhase && !input.hasStreamingEntry && GENERIC_WORKING_GRACE_MS > 0L && genericStartMs > 0L) {
+                        val rem = GENERIC_WORKING_GRACE_MS - (nowMs - genericStartMs)
+                        if (rem > 0L) nextDelay = minOf(nextDelay, rem)
+                    }
+                }
+            }
+        }
+        return nextDelay
     }
 
     private fun reset() {
@@ -1390,6 +1454,181 @@ internal fun buildUnreadRestoreSignature(
     "$unreadAnchorEntryId:$initialLastViewedAt"
 } else null
 
+private val VOICE_MEMO_AUDIO_EXTENSIONS = setOf("mp3", "wav", "m4a", "ogg", "aac", "flac", "opus")
+
+internal fun isVoiceMemoAudioAttachment(ref: AttachmentRef): Boolean =
+    ref.kind == "audio" ||
+        ref.resolvedMime?.startsWith("audio/", ignoreCase = true) == true ||
+        ref.resolvedName.substringAfterLast('.', "").lowercase() in VOICE_MEMO_AUDIO_EXTENSIONS
+
+@Immutable
+internal data class VoiceMemoPlaylistSignatureEntry(
+    val entryId: String,
+    val isUser: Boolean,
+    val isTextOnly: Boolean,
+    val ref: AttachmentRef?,
+    val filePath: String? = null,
+    val fileName: String? = null,
+    val mimeType: String? = null,
+    val durationMs: Long? = null,
+    val peaks: List<Float>? = null,
+    val tileTranscript: String? = null,
+    val resolvedTranscript: String? = null,
+    val attachmentIndex: Int = 0
+)
+
+internal fun extractVoiceMemoPlaylistSignature(
+    items: List<NormalizedChatItem>
+): List<VoiceMemoPlaylistSignatureEntry> {
+    var result: MutableList<VoiceMemoPlaylistSignatureEntry>? = null
+    for (item in items) {
+        when (item) {
+            is NormalizedChatItem.MessageBubble -> {
+                if (!item.voiceMemo) continue
+                var hasAudioRef = false
+                var audioIndex = 0
+                for (ref in item.attachments) {
+                    if (!isImageAttachment(ref) && isVoiceMemoAudioAttachment(ref)) {
+                        hasAudioRef = true
+                        val out = result ?: ArrayList<VoiceMemoPlaylistSignatureEntry>().also { result = it }
+                        val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
+                            ?: item.content.takeIf { it.isNotBlank() }
+                        out.add(
+                            VoiceMemoPlaylistSignatureEntry(
+                                entryId = item.entryId,
+                                isUser = item.isUser,
+                                isTextOnly = false,
+                                ref = ref,
+                                resolvedTranscript = resolvedTranscript,
+                                attachmentIndex = audioIndex++
+                            )
+                        )
+                    }
+                }
+                if (!hasAudioRef && !item.isUser && item.content.isNotBlank()) {
+                    val out = result ?: ArrayList<VoiceMemoPlaylistSignatureEntry>().also { result = it }
+                    out.add(
+                        VoiceMemoPlaylistSignatureEntry(
+                            entryId = item.entryId,
+                            isUser = false,
+                            isTextOnly = true,
+                            ref = null,
+                            resolvedTranscript = item.content,
+                            attachmentIndex = -1
+                        )
+                    )
+                }
+            }
+            is NormalizedChatItem.UserAttachmentTile -> {
+                if (!item.voiceMemo) continue
+                val out = result ?: ArrayList<VoiceMemoPlaylistSignatureEntry>().also { result = it }
+                if (item.attachments.isNotEmpty()) {
+                    var audioIndex = 0
+                    for (ref in item.attachments) {
+                        val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
+                            ?: item.transcript?.takeIf { it.isNotBlank() }
+                        val idx = if (!isImageAttachment(ref) && isVoiceMemoAudioAttachment(ref)) audioIndex++ else 0
+                        out.add(
+                            VoiceMemoPlaylistSignatureEntry(
+                                entryId = item.entryId,
+                                isUser = true,
+                                isTextOnly = false,
+                                ref = ref,
+                                resolvedTranscript = resolvedTranscript,
+                                attachmentIndex = idx
+                            )
+                        )
+                    }
+                } else {
+                    val resolvedTranscript = item.transcript?.takeIf { it.isNotBlank() }
+                    out.add(
+                        VoiceMemoPlaylistSignatureEntry(
+                            entryId = item.entryId,
+                            isUser = true,
+                            isTextOnly = false,
+                            ref = null,
+                            filePath = item.filePath,
+                            fileName = item.fileName,
+                            mimeType = item.mimeType,
+                            durationMs = item.durationMs,
+                            peaks = item.peaks,
+                            tileTranscript = item.transcript,
+                            resolvedTranscript = resolvedTranscript,
+                            attachmentIndex = 0
+                        )
+                    )
+                }
+            }
+            else -> Unit
+        }
+    }
+    return result ?: emptyList()
+}
+
+internal fun buildOrderedVoiceMemoSources(
+    signature: List<VoiceMemoPlaylistSignatureEntry>,
+    agentId: String,
+    isZh: Boolean,
+    repository: ChatRepository
+): List<VoiceMemoSource> {
+    if (signature.isEmpty()) return emptyList()
+    return buildList(signature.size) {
+        for (entry in signature) {
+            if (entry.isTextOnly) {
+                val content = entry.resolvedTranscript.orEmpty()
+                val textOnlyRef = AttachmentRef(
+                    kind = "audio",
+                    fileName = "voice_memo.mp3",
+                    transcript = content,
+                    durationMs = estimateSpokenDurationMs(content)
+                )
+                val fallbackMs = textOnlyRef.durationMs ?: 0L
+                val memoKey = buildVoiceMemoKey(agentId, textOnlyRef, content, fallbackMs, entryId = entry.entryId)
+                add(
+                    VoiceMemoSource(
+                        memoKey = memoKey,
+                        agentId = agentId,
+                        entryId = entry.entryId,
+                        ref = textOnlyRef,
+                        isUser = false,
+                        transcript = content,
+                        estimatedFallbackMs = fallbackMs,
+                        isZh = isZh,
+                        repository = repository,
+                        attachmentIndex = entry.attachmentIndex
+                    )
+                )
+            } else {
+                val ref = entry.ref ?: AttachmentRef(
+                    path = entry.filePath,
+                    fileName = entry.fileName,
+                    mimeType = entry.mimeType,
+                    durationMs = entry.durationMs,
+                    peaks = entry.peaks,
+                    transcript = entry.tileTranscript
+                )
+                val fallbackMs = ref.resolvedDurationMs?.takeIf { it > 0L }
+                    ?: estimateSpokenDurationMs(entry.resolvedTranscript)
+                val memoKey = buildVoiceMemoKey(agentId, ref, entry.resolvedTranscript, fallbackMs, entryId = entry.entryId)
+                add(
+                    VoiceMemoSource(
+                        memoKey = memoKey,
+                        agentId = agentId,
+                        entryId = entry.entryId,
+                        ref = ref,
+                        isUser = entry.isUser,
+                        transcript = entry.resolvedTranscript,
+                        estimatedFallbackMs = fallbackMs,
+                        isZh = isZh,
+                        repository = repository,
+                        attachmentIndex = entry.attachmentIndex
+                    )
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ImePinToBottomEffect(
     scrollModeState: State<ChatScrollMode>,
@@ -1556,6 +1795,23 @@ private fun countActiveBackgroundWorkers(prog: ActiveProgress?): Int {
     return maxOf(explicit, previewCount, laneFallback)
 }
 
+internal fun shouldContinueProjectionPolling(
+    isRunning: Boolean,
+    activeBgWorkers: Int,
+    proj: SessionProjection?
+): Boolean {
+    if (isRunning || activeBgWorkers > 0) return true
+    if (proj == null) return true
+    if (proj.status.isRunning) return true
+    if (proj.activeSubagents.isNotEmpty()) return true
+    if (proj.backgroundJobs.any { it.status.equals("running", ignoreCase = true) }) return true
+    val planStatus = proj.plan?.status?.lowercase(java.util.Locale.US)
+    if (planStatus == "planning" || planStatus == "awaiting_approval") return true
+    val goalStatus = proj.goal?.status?.lowercase(java.util.Locale.US)
+    if (goalStatus == "active" || goalStatus == "paused" || goalStatus == "blocked") return true
+    return false
+}
+
 @Composable
 private fun ChatLivingActivityFooterSlot(
     agent: AgentSummary,
@@ -1577,27 +1833,9 @@ private fun ChatLivingActivityFooterSlot(
 ) {
     val pacingStateMachine = remember(agent.id) { BotActivityPacingStateMachine() }
     var pacingTickMs by remember(agent.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    var syncedInputSignature by remember(agent.id) { mutableStateOf<Any?>(null) }
     val activeBgWorkers = countActiveBackgroundWorkers(agent.activeProgress)
-    LaunchedEffect(
-        agent.id,
-        isRunning,
-        agent.isComposingMessage,
-        hasStreamingEntry,
-        tailUserFailed,
-        hasPendingAction,
-        hasTurnErrorTail,
-        activeSubagentSpawning,
-        activeToolName,
-        activeBgWorkers,
-        agent.activeProgress
-    ) {
-        pacingTickMs = System.currentTimeMillis()
-        while (isActive && (isRunning || agent.isComposingMessage || hasStreamingEntry || activeSubagentSpawning || activeBgWorkers > 0 || activeToolName != null)) {
-            delay(250L)
-            pacingTickMs = System.currentTimeMillis()
-        }
-    }
-    val pacingOutput = remember(
+    val pacingInput = remember(
         pacingTickMs,
         isRunning,
         agent.isComposingMessage,
@@ -1610,22 +1848,64 @@ private fun ChatLivingActivityFooterSlot(
         activeBgWorkers,
         agent.activeProgress
     ) {
-        pacingStateMachine.step(
-            BotActivityPacingStateMachine.Input(
-                nowMs = pacingTickMs,
-                isRunning = isRunning,
-                isComposing = agent.isComposingMessage,
-                hasStreamingEntry = hasStreamingEntry,
-                tailUserFailed = tailUserFailed,
-                hasPendingAction = hasPendingAction,
-                hasTurnErrorTail = hasTurnErrorTail,
-                activeSubagentSpawning = activeSubagentSpawning,
-                activeToolName = activeToolName,
-                activeProgressStep = agent.activeProgress?.currentStep,
-                activeProgressPhase = agent.activeProgress?.phase,
-                activeBackgroundWorkers = activeBgWorkers
-            )
+        BotActivityPacingStateMachine.Input(
+            nowMs = pacingTickMs,
+            isRunning = isRunning,
+            isComposing = agent.isComposingMessage,
+            hasStreamingEntry = hasStreamingEntry,
+            tailUserFailed = tailUserFailed,
+            hasPendingAction = hasPendingAction,
+            hasTurnErrorTail = hasTurnErrorTail,
+            activeSubagentSpawning = activeSubagentSpawning,
+            activeToolName = activeToolName,
+            activeProgressStep = agent.activeProgress?.currentStep,
+            activeProgressPhase = agent.activeProgress?.phase,
+            activeBackgroundWorkers = activeBgWorkers
         )
+    }
+    val pacingOutput = remember(pacingInput) {
+        pacingStateMachine.step(pacingInput)
+    }
+    val inputSignature = remember(
+        isRunning,
+        agent.isComposingMessage,
+        hasStreamingEntry,
+        tailUserFailed,
+        hasPendingAction,
+        hasTurnErrorTail,
+        activeSubagentSpawning,
+        activeToolName,
+        activeBgWorkers,
+        agent.activeProgress,
+        isCovered
+    ) {
+        listOf(
+            isRunning,
+            agent.isComposingMessage,
+            hasStreamingEntry,
+            tailUserFailed,
+            hasPendingAction,
+            hasTurnErrorTail,
+            activeSubagentSpawning,
+            activeToolName,
+            activeBgWorkers,
+            agent.activeProgress,
+            isCovered
+        )
+    }
+    LaunchedEffect(agent.id, pacingTickMs, inputSignature) {
+        if (isCovered) {
+            syncedInputSignature = null
+            return@LaunchedEffect
+        }
+        if (syncedInputSignature != inputSignature) {
+            syncedInputSignature = inputSignature
+            pacingTickMs = System.currentTimeMillis()
+            return@LaunchedEffect
+        }
+        val waitMs = pacingStateMachine.nextUpdateDelayMs(pacingTickMs, pacingInput) ?: return@LaunchedEffect
+        delay(waitMs)
+        pacingTickMs = System.currentTimeMillis()
     }
     val showActivityIndicator = pacingOutput.visible && !isMultiSelect
     val reducedMotion = LocalReducedMotion.current
@@ -1821,6 +2101,8 @@ fun ChatScreen(
     val homeState by remember(repository, agentId) {
         repository.homeState.distinctUntilChanged { prev, next ->
             prev.isPaired == next.isPaired &&
+                prev.isOffline == next.isOffline &&
+                prev.isForegroundReconnecting == next.isForegroundReconnecting &&
                 prev.connectionState == next.connectionState &&
                 prev.isManualReconnecting == next.isManualReconnecting &&
                 prev.reconnectErrorMessage == next.reconnectErrorMessage &&
@@ -2069,6 +2351,176 @@ fun ChatScreen(
         focusComposerIme()
     }
 
+    // Attachment upload with 0 B / 25 MB / 200 MB validation, media dimension/duration extraction, mimeType capture, & retry
+    fun startAttachmentUpload(itemId: String, uri: Uri) {
+        uploadJobs[itemId]?.cancel()
+        uploadJobs[itemId] = scope.launch {
+            val uploadJobScope = this
+            try {
+                data class ExtractedAttachmentMeta(
+                    val name: String,
+                    val size: Long,
+                    val mime: String?,
+                    val durationMs: Long?,
+                    val width: Int?,
+                    val height: Int?
+                )
+                val meta = withContext(Dispatchers.IO) {
+                    val cr = context.contentResolver
+                    var name = resolveAttachmentDisplayName(context, uri)
+                    var size = 0L
+                    cr.query(uri, null, null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (nIdx >= 0) {
+                                val queried = c.getString(nIdx)?.trim()
+                                if (!queried.isNullOrEmpty()) name = queried
+                            }
+                            if (sIdx >= 0) size = c.getLong(sIdx)
+                        }
+                    }
+                    if (size <= 0L) {
+                        cr.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                            if (afd.length > 0L) size = afd.length
+                        }
+                    }
+                    val mime = cr.getType(uri)
+                    val lower = name.lowercase(Locale.US)
+                    val isImg = mime?.startsWith("image/", ignoreCase = true) == true ||
+                        lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                        lower.endsWith(".webp") || lower.endsWith(".gif")
+                    val isAudOrVid = mime?.startsWith("audio/", ignoreCase = true) == true ||
+                        mime?.startsWith("video/", ignoreCase = true) == true ||
+                        listOf(".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac", ".opus", ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
+                            .any { lower.endsWith(it) }
+
+                    var width: Int? = null
+                    var height: Int? = null
+                    if (isImg) {
+                        runCatching {
+                            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                            var w = opts.outWidth
+                            var h = opts.outHeight
+                            val orient = cr.openInputStream(uri)?.use { inp ->
+                                ExifInterface(inp).getAttributeInt(
+                                    ExifInterface.TAG_ORIENTATION,
+                                    ExifInterface.ORIENTATION_NORMAL
+                                )
+                            } ?: ExifInterface.ORIENTATION_NORMAL
+                            if (orient == ExifInterface.ORIENTATION_ROTATE_90 ||
+                                orient == ExifInterface.ORIENTATION_ROTATE_270 ||
+                                orient == ExifInterface.ORIENTATION_TRANSPOSE ||
+                                orient == ExifInterface.ORIENTATION_TRANSVERSE
+                            ) {
+                                val tmp = w
+                                w = h
+                                h = tmp
+                            }
+                            if (w > 0 && h > 0) {
+                                width = w
+                                height = h
+                            }
+                        }
+                    }
+
+                    var durationMs: Long? = null
+                    if (isAudOrVid) {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(context, uri)
+                            durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull()
+                                ?.takeIf { it > 0L }
+                            if (width == null || height == null) {
+                                val vw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+                                val vh = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+                                val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                                if (vw != null && vh != null && vw > 0 && vh > 0) {
+                                    if (rot == 90 || rot == 270) {
+                                        width = vh
+                                        height = vw
+                                    } else {
+                                        width = vw
+                                        height = vh
+                                    }
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            runCatching { retriever.release() }
+                        }
+                    }
+
+                    ExtractedAttachmentMeta(name, size, mime, durationMs, width, height)
+                }
+
+                val metaName = meta.name
+                val metaSize = meta.size
+                val metaMime = meta.mime
+
+                // Update metadata immediately so chips render name/size/mime/duration before upload finishes
+                val metaIdx = composerAttachments.indexOfFirst { it.id == itemId }
+                if (metaIdx >= 0) {
+                    composerAttachments[metaIdx] = composerAttachments[metaIdx].copy(
+                        name = metaName,
+                        size = metaSize,
+                        mimeType = metaMime,
+                        durationMs = meta.durationMs,
+                        width = meta.width,
+                        height = meta.height
+                    )
+                }
+
+                if (metaSize == 0L) {
+                    composerAttachments.removeAll { it.id == itemId }
+                    triggerDraftSave()
+                    RokBotHaptics.reject(hostView)
+                    Toast.makeText(context, trZh(isZh, "无法发送空文件（0 B）", "Cannot attach an empty file (0 B)"), Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+
+                val (committed, name, size) = repository.uploadUriAttachment(
+                    agentId = agentId,
+                    uri = uri,
+                    uploadId = itemId
+                ) { prog ->
+                    uploadJobScope.launch(Dispatchers.Main.immediate) {
+                        updateAttachmentUploadProgress(composerAttachments, itemId, prog)
+                    }
+                }
+                val idx = composerAttachments.indexOfFirst { it.id == itemId }
+                if (idx >= 0) {
+                    composerAttachments[idx] = composerAttachments[idx].copy(
+                        name = name,
+                        size = size,
+                        mimeType = metaMime,
+                        progress = 1f,
+                        committedPath = committed,
+                        durationMs = meta.durationMs,
+                        width = meta.width,
+                        height = meta.height,
+                        error = null
+                    )
+                    triggerDraftSave()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Throwable) {
+                val idx = composerAttachments.indexOfFirst { it.id == itemId }
+                if (idx >= 0) {
+                    composerAttachments[idx] = composerAttachments[idx].copy(
+                        error = err.message ?: trZh(isZh, "上传失败", "Upload failed")
+                    )
+                }
+                RokBotHaptics.reject(hostView)
+            } finally {
+                uploadJobs.remove(itemId)
+            }
+        }
+    }
+
     LaunchedEffect(taskCapsuleEnabled) {
         if (!taskCapsuleEnabled) {
             showTaskProgressPopover = false
@@ -2100,14 +2552,82 @@ fun ChatScreen(
             sessionProjection = null
         }
     }
-    LaunchedEffect(shouldPollProjection, agentId, isRunning, agent.activeProgress != null) {
+    LaunchedEffect(shouldPollProjection, agentId, isRunning, agent.activeProgress) {
         if (!shouldPollProjection) return@LaunchedEffect
+        var consecutiveNulls = 0
         while (isActive) {
             val proj = repository.api.getSessionProjection(agentId)
-            if (proj != null) sessionProjection = proj
+            if (proj != null) {
+                sessionProjection = proj
+                consecutiveNulls = 0
+            } else {
+                consecutiveNulls = (consecutiveNulls + 1).coerceAtMost(4)
+            }
             val bgCount = countActiveBackgroundWorkers(agent.activeProgress)
-            if (!isRunning && bgCount == 0 && proj?.status?.isRunning != true) break
-            delay(3000L)
+            if (!shouldContinueProjectionPolling(isRunning, bgCount, proj)) break
+            val delayMs = if (proj == null) {
+                (3_000L * (1L shl (consecutiveNulls - 1).coerceAtLeast(0))).coerceAtMost(15_000L)
+            } else {
+                3_000L
+            }
+            delay(delayMs)
+        }
+    }
+
+    val handlePlanDecision: (String) -> Unit = { decision ->
+        if (activityActionBusy == null) {
+            activityActionBusy = "plan-$decision"
+            scope.launch {
+                try {
+                    val ok = repository.api.resolvePlanMode(agentId, decision)
+                    if (!ok) {
+                        Toast.makeText(
+                            context,
+                            trZh(isZh, "操作失败，请稍后重试", "Plan action failed, please try again"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
+                } catch (t: Throwable) {
+                    if (t !is kotlinx.coroutines.CancellationException) {
+                        Toast.makeText(
+                            context,
+                            t.message?.takeIf { it.isNotBlank() } ?: trZh(isZh, "操作失败", "Action failed"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } finally {
+                    activityActionBusy = null
+                }
+            }
+        }
+    }
+    val handleGoalAction: (String) -> Unit = { action ->
+        if (activityActionBusy == null) {
+            activityActionBusy = "goal-$action"
+            scope.launch {
+                try {
+                    val ok = repository.api.controlAgentGoal(agentId, action)
+                    if (!ok) {
+                        Toast.makeText(
+                            context,
+                            trZh(isZh, "目标操作失败，请稍后重试", "Goal action failed, please try again"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
+                } catch (t: Throwable) {
+                    if (t !is kotlinx.coroutines.CancellationException) {
+                        Toast.makeText(
+                            context,
+                            t.message?.takeIf { it.isNotBlank() } ?: trZh(isZh, "操作失败", "Action failed"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } finally {
+                    activityActionBusy = null
+                }
+            }
         }
     }
 
@@ -2189,21 +2709,13 @@ fun ChatScreen(
                     ?: trZh(isZh, "引用消息", "Quoted message")
                 quoteState = QuoteState(draft.quoteEntryId, resolvedExcerpt)
             }
-            decodedAttachments.forEach { da ->
-                composerAttachments.add(
-                    ComposerAttachmentItem(
-                        id = da.uploadId.ifBlank { UUID.randomUUID().toString() },
-                        localUri = da.localUri,
-                        name = da.name,
-                        size = da.size,
-                        mimeType = da.mimeType,
-                        progress = if (da.committedPath != null) 1f else 0f,
-                        committedPath = da.committedPath,
-                        durationMs = da.durationMs,
-                        width = da.width,
-                        height = da.height
-                    )
-                )
+            val restored = restoreDraftAttachments(
+                decodedAttachments = decodedAttachments,
+                composerAttachments = composerAttachments,
+                unavailableErrorText = trZh(isZh, "附件不可用，请移除后重试", "Attachment unavailable")
+            )
+            restored.itemsToRestart.forEach { (itemId, localUri) ->
+                startAttachmentUpload(itemId, Uri.parse(localUri))
             }
         }
     }
@@ -2232,6 +2744,13 @@ fun ChatScreen(
                     if (wasBackgrounded) {
                         wasBackgrounded = false
                         scope.launch { repository.refreshActiveChat(agentId) }
+                        findStalledAttachmentUploads(
+                            composerAttachments = composerAttachments,
+                            activeJobIds = uploadJobs.keys,
+                            unavailableErrorText = trZh(isZh, "附件不可用，请移除后重试", "Attachment unavailable")
+                        ).forEach { (itemId, localUri) ->
+                            startAttachmentUpload(itemId, Uri.parse(localUri))
+                        }
                     }
                 }
                 else -> Unit
@@ -2260,9 +2779,6 @@ fun ChatScreen(
             )
             uploadJobs.values.forEach { it.cancel() }
             uploadJobs.clear()
-            ttsPlayer?.release()
-            ttsTempFile?.delete()
-            ttsTempFile = null
             AppContextHolder.setViewingAgentId(null)
             repository.closeChat(agentId)
             AudioBubbleCoordinator.clearPlaylist(agentId)
@@ -2879,171 +3395,6 @@ fun ChatScreen(
         }
     }
 
-    // Attachment upload with 0 B / 25 MB / 200 MB validation, media dimension/duration extraction, mimeType capture, & retry
-    fun startAttachmentUpload(itemId: String, uri: Uri) {
-        uploadJobs[itemId]?.cancel()
-        uploadJobs[itemId] = scope.launch {
-            try {
-                data class ExtractedAttachmentMeta(
-                    val name: String,
-                    val size: Long,
-                    val mime: String?,
-                    val durationMs: Long?,
-                    val width: Int?,
-                    val height: Int?
-                )
-                val meta = withContext(Dispatchers.IO) {
-                    val cr = context.contentResolver
-                    var name = resolveAttachmentDisplayName(context, uri)
-                    var size = 0L
-                    cr.query(uri, null, null, null, null)?.use { c ->
-                        if (c.moveToFirst()) {
-                            val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                            if (nIdx >= 0) {
-                                val queried = c.getString(nIdx)?.trim()
-                                if (!queried.isNullOrEmpty()) name = queried
-                            }
-                            if (sIdx >= 0) size = c.getLong(sIdx)
-                        }
-                    }
-                    if (size <= 0L) {
-                        cr.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                            if (afd.length > 0L) size = afd.length
-                        }
-                    }
-                    val mime = cr.getType(uri)
-                    val lower = name.lowercase(Locale.US)
-                    val isImg = mime?.startsWith("image/", ignoreCase = true) == true ||
-                        lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                        lower.endsWith(".webp") || lower.endsWith(".gif")
-                    val isAudOrVid = mime?.startsWith("audio/", ignoreCase = true) == true ||
-                        mime?.startsWith("video/", ignoreCase = true) == true ||
-                        listOf(".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac", ".opus", ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
-                            .any { lower.endsWith(it) }
-
-                    var width: Int? = null
-                    var height: Int? = null
-                    if (isImg) {
-                        runCatching {
-                            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-                            var w = opts.outWidth
-                            var h = opts.outHeight
-                            val orient = cr.openInputStream(uri)?.use { inp ->
-                                ExifInterface(inp).getAttributeInt(
-                                    ExifInterface.TAG_ORIENTATION,
-                                    ExifInterface.ORIENTATION_NORMAL
-                                )
-                            } ?: ExifInterface.ORIENTATION_NORMAL
-                            if (orient == ExifInterface.ORIENTATION_ROTATE_90 ||
-                                orient == ExifInterface.ORIENTATION_ROTATE_270 ||
-                                orient == ExifInterface.ORIENTATION_TRANSPOSE ||
-                                orient == ExifInterface.ORIENTATION_TRANSVERSE
-                            ) {
-                                val tmp = w
-                                w = h
-                                h = tmp
-                            }
-                            if (w > 0 && h > 0) {
-                                width = w
-                                height = h
-                            }
-                        }
-                    }
-
-                    var durationMs: Long? = null
-                    if (isAudOrVid) {
-                        val retriever = MediaMetadataRetriever()
-                        try {
-                            retriever.setDataSource(context, uri)
-                            durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                ?.toLongOrNull()
-                                ?.takeIf { it > 0L }
-                            if (width == null || height == null) {
-                                val vw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
-                                val vh = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
-                                val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                                if (vw != null && vh != null && vw > 0 && vh > 0) {
-                                    if (rot == 90 || rot == 270) {
-                                        width = vh
-                                        height = vw
-                                    } else {
-                                        width = vw
-                                        height = vh
-                                    }
-                                }
-                            }
-                        } catch (_: Throwable) {
-                        } finally {
-                            runCatching { retriever.release() }
-                        }
-                    }
-
-                    ExtractedAttachmentMeta(name, size, mime, durationMs, width, height)
-                }
-
-                val metaName = meta.name
-                val metaSize = meta.size
-                val metaMime = meta.mime
-
-                // Update metadata immediately so chips render name/size/mime/duration before upload finishes
-                val metaIdx = composerAttachments.indexOfFirst { it.id == itemId }
-                if (metaIdx >= 0) {
-                    composerAttachments[metaIdx] = composerAttachments[metaIdx].copy(
-                        name = metaName,
-                        size = metaSize,
-                        mimeType = metaMime,
-                        durationMs = meta.durationMs,
-                        width = meta.width,
-                        height = meta.height
-                    )
-                }
-
-                if (metaSize == 0L) {
-                    composerAttachments.removeAll { it.id == itemId }
-                    RokBotHaptics.reject(hostView)
-                    Toast.makeText(context, trZh(isZh, "无法发送空文件（0 B）", "Cannot attach an empty file (0 B)"), Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
-
-                val (committed, name, size) = repository.uploadUriAttachment(agentId, uri) { prog ->
-                    val idx = composerAttachments.indexOfFirst { it.id == itemId }
-                    if (idx >= 0) {
-                        composerAttachments[idx] = composerAttachments[idx].copy(progress = prog)
-                    }
-                }
-                val idx = composerAttachments.indexOfFirst { it.id == itemId }
-                if (idx >= 0) {
-                    composerAttachments[idx] = composerAttachments[idx].copy(
-                        name = name,
-                        size = size,
-                        mimeType = metaMime,
-                        progress = 1f,
-                        committedPath = committed,
-                        durationMs = meta.durationMs,
-                        width = meta.width,
-                        height = meta.height,
-                        error = null
-                    )
-                    triggerDraftSave()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (err: Throwable) {
-                val idx = composerAttachments.indexOfFirst { it.id == itemId }
-                if (idx >= 0) {
-                    composerAttachments[idx] = composerAttachments[idx].copy(
-                        error = err.message ?: trZh(isZh, "上传失败", "Upload failed")
-                    )
-                }
-                RokBotHaptics.reject(hostView)
-            } finally {
-                uploadJobs.remove(itemId)
-            }
-        }
-    }
-
     fun sendTextAndAttachments(rawText: String, sentAtts: List<DraftAttachment>, replyToEntryId: String?) {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty() && sentAtts.isEmpty()) return
@@ -3143,29 +3494,42 @@ fun ChatScreen(
             optimisticBaselineCount = chatState.normalizedItems.size
             optimisticPendingSinceMs = System.currentTimeMillis()
         }
-        scope.launch {
-            val sentOverVoice = isVoiceSheetOpenHere && sentAtts.isEmpty() && (
-                (voiceCallController?.isCallActiveFor(agentId) == true && voiceCallController.sendTextTurn(trimmed)) ||
+        if (isVoiceSheetOpenHere && sentAtts.isEmpty()) {
+            scope.launch {
+                val sentOverVoice = (voiceCallController?.isCallActiveFor(agentId) == true && voiceCallController.sendTextTurn(trimmed)) ||
                     (voiceTurnSender?.invoke(trimmed) == true)
-                )
-            if (!sentOverVoice) {
-                repository.sendMessage(
-                    agentId = agentId,
-                    promptText = trimmed,
-                    attachments = sentAtts,
-                    replyTo = replyToEntryId,
-                    onOptimisticInserted = {
-                        scope.launch {
-                            if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
-                                listState.scrollToItem(0, 0)
+                if (!sentOverVoice) {
+                    repository.launchSendMessage(
+                        agentId = agentId,
+                        promptText = trimmed,
+                        attachments = sentAtts,
+                        replyTo = replyToEntryId,
+                        onOptimisticInserted = {
+                            scope.launch {
+                                if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                                    listState.scrollToItem(0, 0)
+                                }
                             }
                         }
+                    )
+                } else if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                    listState.scrollToItem(0, 0)
+                }
+            }
+        } else {
+            repository.launchSendMessage(
+                agentId = agentId,
+                promptText = trimmed,
+                attachments = sentAtts,
+                replyTo = replyToEntryId,
+                onOptimisticInserted = {
+                    scope.launch {
+                        if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                            listState.scrollToItem(0, 0)
+                        }
                     }
-                )
-            }
-            if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
-                listState.scrollToItem(0, 0)
-            }
+                }
+            )
         }
     }
 
@@ -3195,6 +3559,10 @@ fun ChatScreen(
         ttsFallbackDurationMs = 0L
         ttsState = null
         ttsProgress = 0f
+    }
+
+    DisposableEffect(agentId) {
+        onDispose { stopTts() }
     }
 
     fun pauseOrResumeTts() {
@@ -3573,103 +3941,16 @@ fun ChatScreen(
 
     // Register chronological voice-memo order with AudioBubbleCoordinator so auto-advance
     // always moves forward to the next voice memo regardless of LazyColumn composition order.
-    val orderedVoiceMemoSources = remember(chatState.normalizedItems, agentId, isZh, repository) {
-        buildList {
-            chatState.normalizedItems.forEach { item ->
-                when (item) {
-                    is NormalizedChatItem.MessageBubble -> {
-                        if (!item.voiceMemo) return@forEach
-                        val audioRefs = item.attachments.filterNot { isImageAttachment(it) }.filter { ref ->
-                            ref.kind == "audio" ||
-                                ref.resolvedMime?.startsWith("audio/", ignoreCase = true) == true ||
-                                ref.resolvedName.substringAfterLast('.', "").lowercase() in setOf(
-                                    "mp3", "wav", "m4a", "ogg", "aac", "flac", "opus"
-                                )
-                        }
-                        if (audioRefs.isNotEmpty()) {
-                            audioRefs.forEach { ref ->
-                                val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
-                                    ?: item.content.takeIf { it.isNotBlank() }
-                                val fallbackMs = ref.resolvedDurationMs?.takeIf { it > 0L }
-                                    ?: estimateSpokenDurationMs(resolvedTranscript)
-                                val memoKey = buildVoiceMemoKey(agentId, ref, resolvedTranscript, fallbackMs, entryId = item.entryId)
-                                add(
-                                    VoiceMemoSource(
-                                        memoKey = memoKey,
-                                        agentId = agentId,
-                                        entryId = item.entryId,
-                                        ref = ref,
-                                        isUser = item.isUser,
-                                        transcript = resolvedTranscript,
-                                        estimatedFallbackMs = fallbackMs,
-                                        isZh = isZh,
-                                        repository = repository
-                                    )
-                                )
-                            }
-                        } else if (!item.isUser && item.content.isNotBlank()) {
-                            val textOnlyRef = AttachmentRef(
-                                kind = "audio",
-                                fileName = "voice_memo.mp3",
-                                transcript = item.content,
-                                durationMs = estimateSpokenDurationMs(item.content)
-                            )
-                            val fallbackMs = textOnlyRef.durationMs ?: 0L
-                            val memoKey = buildVoiceMemoKey(agentId, textOnlyRef, item.content, fallbackMs, entryId = item.entryId)
-                            add(
-                                VoiceMemoSource(
-                                    memoKey = memoKey,
-                                    agentId = agentId,
-                                    entryId = item.entryId,
-                                    ref = textOnlyRef,
-                                    isUser = false,
-                                    transcript = item.content,
-                                    estimatedFallbackMs = fallbackMs,
-                                    isZh = isZh,
-                                    repository = repository
-                                )
-                            )
-                        }
-                    }
-                    is NormalizedChatItem.UserAttachmentTile -> {
-                        if (!item.voiceMemo) return@forEach
-                        val refs = item.attachments.ifEmpty {
-                            listOf(
-                                AttachmentRef(
-                                    path = item.filePath,
-                                    fileName = item.fileName,
-                                    mimeType = item.mimeType,
-                                    durationMs = item.durationMs,
-                                    peaks = item.peaks,
-                                    transcript = item.transcript
-                                )
-                            )
-                        }
-                        refs.forEach { ref ->
-                            val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
-                                ?: item.transcript?.takeIf { it.isNotBlank() }
-                            val fallbackMs = ref.resolvedDurationMs?.takeIf { it > 0L }
-                                ?: estimateSpokenDurationMs(resolvedTranscript)
-                            val memoKey = buildVoiceMemoKey(agentId, ref, resolvedTranscript, fallbackMs, entryId = item.entryId)
-                            add(
-                                VoiceMemoSource(
-                                    memoKey = memoKey,
-                                    agentId = agentId,
-                                    entryId = item.entryId,
-                                    ref = ref,
-                                    isUser = true,
-                                    transcript = resolvedTranscript,
-                                    estimatedFallbackMs = fallbackMs,
-                                    isZh = isZh,
-                                    repository = repository
-                                )
-                            )
-                        }
-                    }
-                    else -> Unit
-                }
-            }
-        }
+    val voiceMemoPlaylistSignature = remember(chatState.normalizedItems) {
+        extractVoiceMemoPlaylistSignature(chatState.normalizedItems)
+    }
+    val orderedVoiceMemoSources = remember(voiceMemoPlaylistSignature, agentId, isZh, repository) {
+        buildOrderedVoiceMemoSources(
+            signature = voiceMemoPlaylistSignature,
+            agentId = agentId,
+            isZh = isZh,
+            repository = repository
+        )
     }
     val orderedVoiceMemos = remember(orderedVoiceMemoSources) {
         orderedVoiceMemoSources.map { it.memoKey to (it.entryId ?: "") }
@@ -4095,6 +4376,13 @@ fun ChatScreen(
                                 gatewayUrl = gatewayUrl,
                                 otherUnreadCount = otherUnreadCount,
                                 isRunning = isRunning,
+                                isSyncing = shouldShowForegroundSyncIndicator(
+                                    isForegroundReconnecting = homeState.isForegroundReconnecting,
+                                    isOffline = homeState.isOffline,
+                                    isManualReconnecting = homeState.isManualReconnecting,
+                                    reconnectErrorMessage = homeState.reconnectErrorMessage
+                                ),
+                                isStreamConnected = homeState.connectionState == StreamConnectionState.CONNECTED,
                                 headerLivingState = headerLivingState,
                                 taskCapsuleEnabled = taskCapsuleEnabled,
                                 taskProgressSnapshot = taskProgressSnapshot,
@@ -4369,8 +4657,14 @@ fun ChatScreen(
                                                 val idx = composerAttachments.indexOfFirst { it.id == id }
                                                 if (idx >= 0) {
                                                     val att = composerAttachments[idx]
-                                                    composerAttachments[idx] = att.copy(error = null, progress = 0f, committedPath = null)
-                                                    startAttachmentUpload(id, Uri.parse(att.localUri))
+                                                    if (att.localUri.isBlank()) {
+                                                        composerAttachments[idx] = att.copy(
+                                                            error = trZh(isZh, "附件不可用，请移除后重试", "Attachment unavailable")
+                                                        )
+                                                    } else {
+                                                        composerAttachments[idx] = att.copy(error = null, progress = 0f, committedPath = null)
+                                                        startAttachmentUpload(id, Uri.parse(att.localUri))
+                                                    }
                                                 }
                                             },
                                             onPreviewImage = { src -> openGalleryAtSource(src) },
@@ -5279,22 +5573,8 @@ fun ChatScreen(
                                         projection = sessionProjection,
                                         activeToolName = activeToolName,
                                         actionBusy = activityActionBusy,
-                                        onPlanDecision = { decision ->
-                                            activityActionBusy = "plan-$decision"
-                                            scope.launch {
-                                                repository.api.resolvePlanMode(agentId, decision)
-                                                repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
-                                                activityActionBusy = null
-                                            }
-                                        },
-                                        onGoalAction = { action ->
-                                            activityActionBusy = "goal-$action"
-                                            scope.launch {
-                                                repository.api.controlAgentGoal(agentId, action)
-                                                repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
-                                                activityActionBusy = null
-                                            }
-                                        },
+                                        onPlanDecision = handlePlanDecision,
+                                        onGoalAction = handleGoalAction,
                                         onClose = { showTaskProgressPopover = false },
                                         onNudge = { kind ->
                                             RokBotHaptics.tick(hostView)
@@ -5342,22 +5622,8 @@ fun ChatScreen(
                                     actionBusy = activityActionBusy,
                                     hapticsEnabled = homeState.hapticsEnabled,
                                     dockBottomClearanceDp = measuredDockHeightDp.value.dp + 8.dp,
-                                    onPlanDecision = { decision ->
-                                        activityActionBusy = "plan-$decision"
-                                        scope.launch {
-                                            repository.api.resolvePlanMode(agentId, decision)
-                                            repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
-                                            activityActionBusy = null
-                                        }
-                                    },
-                                    onGoalAction = { action ->
-                                        activityActionBusy = "goal-$action"
-                                        scope.launch {
-                                            repository.api.controlAgentGoal(agentId, action)
-                                            repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
-                                            activityActionBusy = null
-                                        }
-                                    },
+                                    onPlanDecision = handlePlanDecision,
+                                    onGoalAction = handleGoalAction,
                                     onDismiss = { showActivityPopover = false }
                                 )
 
@@ -6223,14 +6489,16 @@ fun ChatScreen(
                     val idx = composerAttachments.indexOfFirst { it.id == targetAtt.id }
                     if (idx >= 0) {
                         uploadJobs.remove(targetAtt.id)?.cancel()
+                        val newId = UUID.randomUUID().toString()
                         composerAttachments[idx] = targetAtt.copy(
+                            id = newId,
                             localUri = editedUri.toString(),
                             mimeType = "image/png",
                             committedPath = null,
                             progress = 0f,
                             error = null
                         )
-                        startAttachmentUpload(targetAtt.id, editedUri)
+                        startAttachmentUpload(newId, editedUri)
                         triggerDraftSave()
                     }
                     markupTargetItem = null
@@ -6361,6 +6629,8 @@ private fun ChatTopBar(
     gatewayUrl: String?,
     otherUnreadCount: Int,
     isRunning: Boolean,
+    isSyncing: Boolean = false,
+    isStreamConnected: Boolean = true,
     headerLivingState: BotLivingState = BotLivingState.IDLE,
     taskCapsuleEnabled: Boolean,
     taskProgressSnapshot: TaskProgressModel.AgentProgressSnapshot?,
@@ -6555,7 +6825,11 @@ private fun ChatTopBar(
                                 lineHeight = 17.sp
                             )
                             Text(
-                                text = tr("${agent.memberIds.size} 位成员", "${agent.memberIds.size} members"),
+                                text = when {
+                                    isSyncing && !isStreamConnected -> tr("重连中…", "Reconnecting…")
+                                    isSyncing -> tr("同步中…", "Syncing…")
+                                    else -> tr("${agent.memberIds.size} 位成员", "${agent.memberIds.size} members")
+                                },
                                 color = colors.textMuted,
                                 fontSize = 11.sp,
                                 maxLines = 1,
@@ -6564,14 +6838,36 @@ private fun ChatTopBar(
                             )
                         }
                     } else {
-                        Text(
-                            text = agent.name.ifBlank { agent.id },
-                            color = colors.textPrimary,
-                            fontSize = 16.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Column {
+                            Text(
+                                text = agent.name.ifBlank { agent.id },
+                                color = colors.textPrimary,
+                                fontSize = if (isSyncing) 15.sp else 16.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            AnimatedVisibility(visible = isSyncing) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(10.dp),
+                                        strokeWidth = 1.5.dp,
+                                        color = colors.textMuted
+                                    )
+                                    Text(
+                                        text = if (!isStreamConnected) tr("重连中…", "Reconnecting…") else tr("同步中…", "Syncing…"),
+                                        color = colors.textMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        lineHeight = 13.sp
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -6878,12 +7174,17 @@ private fun FloatingTaskProgressPopover(
                 // 1. Live Main Thread card
                 if (isRunning) {
                     val liveStep = agentProg?.liveStep
-                    val mainTitle = resolveSemanticActivity(activeToolName ?: liveStep?.toolName, null)
+                    val mainTitle = resolveSemanticActivity(activeToolName ?: liveStep?.toolName, liveStep?.detail)
                         ?.takeIf { it.isSpecificTool }
                         ?.let { if (isZh) it.labelZh else it.labelEn }
                         ?: humanizeTaskStep(agentProg?.currentStep, isZh)
                         ?: tr("正在努力推进…", "Working hard on it…")
-                    val stepDetail = liveStep?.detail?.takeIf { it.isNotBlank() }
+                    val stepDetail = TaskDescriptionFormatter.humanizeLiveStepDetail(
+                        rawDetail = liveStep?.detail,
+                        toolName = activeToolName ?: liveStep?.toolName,
+                        stepTitle = mainTitle,
+                        isZh = isZh
+                    )
                     val startedAt = liveStep?.startedAtMs?.takeIf { it > 0L }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -7098,7 +7399,8 @@ private fun FloatingTaskProgressPopover(
                                 )
                                 Spacer(Modifier.width(9.dp))
                                 Text(
-                                    text = job.command.orEmpty(),
+                                    text = humanizeTaskStep(job.label ?: job.command, isZh)
+                                        ?: tr("正在后台执行命令", "Running background command"),
                                     color = colors.textPrimary,
                                     fontSize = 11.5.sp,
                                     maxLines = 1,
@@ -7893,11 +8195,16 @@ private fun FloatingActivityProgressPopover(
                 if (state.hasMainStep) {
                     val liveStep = ap?.liveStep
                     val stepTitle = humanizeTaskStep(ap?.currentStep, isZh)
-                        ?: resolveSemanticActivity(activeToolName ?: liveStep?.toolName, null)?.let {
+                        ?: resolveSemanticActivity(activeToolName ?: liveStep?.toolName, liveStep?.detail)?.let {
                             if (isZh) it.labelZh else it.labelEn
                         }?.trimEnd('…')
                         ?: tr("执行中", "Running")
-                    val stepDetail = liveStep?.detail?.takeIf { it.isNotBlank() }
+                    val stepDetail = TaskDescriptionFormatter.humanizeLiveStepDetail(
+                        rawDetail = liveStep?.detail,
+                        toolName = activeToolName ?: liveStep?.toolName,
+                        stepTitle = stepTitle,
+                        isZh = isZh
+                    )
                     val startedAt = liveStep?.startedAtMs?.takeIf { it > 0L }
                     Surface(
                         shape = RoundedCornerShape(13.dp),
@@ -7947,9 +8254,8 @@ private fun FloatingActivityProgressPopover(
                             if (stepDetail != null) {
                                 Text(
                                     text = stepDetail,
-                                    color = colors.textMuted,
-                                    fontSize = 10.5.sp,
-                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                    color = colors.textSecondary,
+                                    fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(start = 18.dp)
@@ -8004,12 +8310,17 @@ private fun FloatingActivityProgressPopover(
                                     }
                                     val isAcp = worker.kind.equals("acp", ignoreCase = true)
                                     val dotColor = if (isAcp) colors.semanticPurple else colors.blueAccent
+                                    val safeWorkerTitle = if (TaskDescriptionFormatter.looksLikeCommandOrCode(worker.title)) {
+                                        humanizeTaskStep(worker.title, isZh) ?: tr("后台任务", "Background task")
+                                    } else {
+                                        worker.title
+                                    }
                                     val elapsedText = worker.startedAtMs?.takeIf { it > 0L && nowMs >= it }
                                         ?.let { formatCompactElapsed((nowMs - it) / 1000L) }
                                     val metaLine = buildList {
                                         worker.activity
-                                            ?.let { humanizeTaskStep(it, isZh) ?: it }
-                                            ?.takeIf { it.isNotBlank() && !it.equals(worker.title, ignoreCase = true) }
+                                            ?.let { humanizeTaskStep(it, isZh) }
+                                            ?.takeIf { it.isNotBlank() && !it.equals(safeWorkerTitle, ignoreCase = true) }
                                             ?.let(::add)
                                         worker.model?.takeIf { it.isNotBlank() }?.let(::add)
                                         worker.steps?.takeIf { it > 0 }?.let {
@@ -8030,7 +8341,7 @@ private fun FloatingActivityProgressPopover(
                                         ) {
                                             LivePulseDot(color = dotColor)
                                             Text(
-                                                text = worker.title,
+                                                text = safeWorkerTitle,
                                                 color = colors.textPrimary,
                                                 fontSize = 12.5.sp,
                                                 fontWeight = FontWeight.Medium,
@@ -8084,35 +8395,59 @@ private fun FloatingActivityProgressPopover(
                                     }
                                     val jobElapsed = job.startedAtMs?.takeIf { it > 0L && nowMs >= it }
                                         ?.let { formatCompactElapsed((nowMs - it) / 1000L) }
-                                    Row(
+                                    val jobTitle = humanizeTaskStep(job.label ?: job.command, isZh)
+                                        ?: tr("正在后台执行命令", "Running background command")
+                                    val jobWaiting = job.waitingFor?.takeIf { it.isNotBlank() }
+                                        ?: TaskDescriptionFormatter.humanizeLiveStepDetail(
+                                            rawDetail = job.command,
+                                            toolName = "box_exec",
+                                            stepTitle = jobTitle,
+                                            isZh = isZh
+                                        )
+                                    Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = 10.dp, vertical = 7.5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
-                                        LivePulseDot(color = colors.blueAccent)
-                                        Icon(
-                                            imageVector = Icons.Rounded.Terminal,
-                                            contentDescription = null,
-                                            tint = colors.textMuted,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                        Text(
-                                            text = job.command.orEmpty(),
-                                            color = colors.textPrimary,
-                                            fontSize = 11.5.sp,
-                                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (jobElapsed != null) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            LivePulseDot(color = colors.blueAccent)
+                                            Icon(
+                                                imageVector = Icons.Rounded.Terminal,
+                                                contentDescription = null,
+                                                tint = colors.textMuted,
+                                                modifier = Modifier.size(12.dp)
+                                            )
                                             Text(
-                                                text = jobElapsed,
-                                                color = colors.textMuted,
+                                                text = jobTitle,
+                                                color = colors.textPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (jobElapsed != null) {
+                                                Text(
+                                                    text = jobElapsed,
+                                                    color = colors.textMuted,
+                                                    fontSize = 11.sp,
+                                                    style = TextStyle(fontFeatureSettings = "tnum")
+                                                )
+                                            }
+                                        }
+                                        if (jobWaiting != null && jobWaiting != jobTitle) {
+                                            Text(
+                                                text = jobWaiting,
+                                                color = colors.textSecondary,
                                                 fontSize = 11.sp,
-                                                style = TextStyle(fontFeatureSettings = "tnum")
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(start = 18.dp)
                                             )
                                         }
                                     }
@@ -8293,8 +8628,24 @@ internal fun humanizeTaskStep(raw: String?, isZh: Boolean): String? {
         if (fromAny != null) {
             return if (isZh) fromAny.labelZh else fromAny.labelEn
         }
+        return if (isZh) "正在处理" else "Working"
     }
-    return cleaned
+    // Handle `head · tail` when tail is a complex raw command (e.g. `执行命令 · ssh -o ...`)
+    if (parts.size >= 2) {
+        val head = parts.first()
+        val tail = parts.drop(1).joinToString(" · ")
+        if (TaskDescriptionFormatter.looksLikeCommandOrCode(tail) && !TaskDescriptionFormatter.isSimpleKeepSuffixCommand(tail)) {
+            return TaskDescriptionFormatter.inferFriendlyCommandLabel(tail, isZh)
+                ?: humanizeTaskStep(head, isZh)
+                ?: if (isZh) "正在执行终端命令" else "Running command"
+        }
+    }
+    // Never show raw shell commands or CLI flags/paths verbatim
+    if (TaskDescriptionFormatter.looksLikeCommandOrCode(cleaned)) {
+        return TaskDescriptionFormatter.inferFriendlyCommandLabel(cleaned, isZh)
+            ?: if (isZh) "正在执行终端命令" else "Running command"
+    }
+    return TaskDescriptionFormatter.truncateTaskStep(cleaned, 40)
 }
 
 internal fun resolveLivingBotActivityPhrase(
@@ -10370,6 +10721,81 @@ private fun resolveReplyExcerpt(item: NormalizedChatItem, isZh: Boolean): String
 }
 
 private fun trZh(isZh: Boolean, zh: String, en: String): String = if (isZh) zh else en
+
+internal data class RestoredDraftAttachmentsResult(
+    val itemsToRestart: List<Pair<String, String>>
+)
+
+internal fun restoreDraftAttachments(
+    decodedAttachments: List<DraftAttachment>,
+    composerAttachments: MutableList<ComposerAttachmentItem>,
+    unavailableErrorText: String,
+    idGenerator: () -> String = { UUID.randomUUID().toString() }
+): RestoredDraftAttachmentsResult {
+    val itemsToRestart = mutableListOf<Pair<String, String>>()
+    decodedAttachments.forEach { da ->
+        val itemId = da.uploadId.ifBlank { idGenerator() }
+        if (composerAttachments.any { it.id == itemId }) return@forEach
+        val committed = da.committedPath?.takeIf { it.isNotBlank() }
+        val localUri = da.localUri.trim()
+        val unavailableError = if (committed == null && localUri.isBlank()) unavailableErrorText else null
+        composerAttachments.add(
+            ComposerAttachmentItem(
+                id = itemId,
+                localUri = localUri,
+                name = da.name,
+                size = da.size,
+                mimeType = da.mimeType,
+                progress = if (committed != null) 1f else 0f,
+                committedPath = committed,
+                error = unavailableError,
+                durationMs = da.durationMs,
+                width = da.width,
+                height = da.height
+            )
+        )
+        if (committed == null && localUri.isNotBlank()) {
+            itemsToRestart.add(itemId to localUri)
+        }
+    }
+    return RestoredDraftAttachmentsResult(itemsToRestart)
+}
+
+internal fun findStalledAttachmentUploads(
+    composerAttachments: MutableList<ComposerAttachmentItem>,
+    activeJobIds: Set<String>,
+    unavailableErrorText: String
+): List<Pair<String, String>> {
+    val toRestart = mutableListOf<Pair<String, String>>()
+    for (i in composerAttachments.indices) {
+        val att = composerAttachments[i]
+        if (att.committedPath == null && att.error.isNullOrBlank() && att.id !in activeJobIds) {
+            if (att.localUri.isBlank()) {
+                composerAttachments[i] = att.copy(error = unavailableErrorText)
+            } else {
+                toRestart.add(att.id to att.localUri)
+            }
+        }
+    }
+    return toRestart
+}
+
+internal fun updateAttachmentUploadProgress(
+    attachments: MutableList<ComposerAttachmentItem>,
+    itemId: String,
+    progress: Float
+) {
+    val idx = attachments.indexOfFirst { it.id == itemId }
+    if (idx >= 0) {
+        val cur = attachments[idx]
+        if (cur.committedPath == null && cur.error.isNullOrBlank()) {
+            val clamped = progress.coerceIn(0f, 1f)
+            if (clamped > cur.progress) {
+                attachments[idx] = cur.copy(progress = clamped)
+            }
+        }
+    }
+}
 
 @Immutable
 private data class AgentAppearanceSnapshot(

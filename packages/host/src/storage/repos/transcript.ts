@@ -113,6 +113,77 @@ export function getRecentVisibleBotReplyTexts(
   return out;
 }
 
+/**
+ * Check whether a substantive non-progress finalized bot reply was already delivered for the
+ * worker's target turn (or after the worker started) with no newer real user message in between.
+ */
+export function hasRecentSubstantiveBotReplyForWorker(
+  self: TranscriptStore,
+  agentId: string,
+  opts: { targetUserSeq?: number; startedAtMs: number; minLength?: number; speakerAgentId?: string },
+): boolean {
+  const minLength = Math.max(1, opts.minLength ?? 160);
+  const hasTargetSeq =
+    typeof opts.targetUserSeq === 'number' && Number.isFinite(opts.targetUserSeq) && opts.targetUserSeq > 0;
+  const rows = hasTargetSeq
+    ? (self.db
+        .prepare(
+          `SELECT seq, payload_json, timestamp_ms FROM transcript_entries
+           WHERE agent_id = ? AND seq > ? AND branched = 0
+           ORDER BY seq DESC LIMIT 80`,
+        )
+        .all(agentId, opts.targetUserSeq) as Array<{ seq: number; payload_json: string; timestamp_ms: number }>)
+    : (self.db
+        .prepare(
+          `SELECT seq, payload_json, timestamp_ms FROM transcript_entries
+           WHERE agent_id = ? AND timestamp_ms >= ? AND branched = 0
+           ORDER BY seq DESC LIMIT 80`,
+        )
+        .all(agentId, Math.max(0, opts.startedAtMs)) as Array<{
+        seq: number;
+        payload_json: string;
+        timestamp_ms: number;
+      }>);
+
+  let foundSubstantiveReply = false;
+  for (const row of rows) {
+    const parsed = safeJsonParse<TolerantTranscriptEntry | null>(row.payload_json, null);
+    if (!parsed) continue;
+    const ts =
+      typeof (parsed as { timestampMs?: unknown }).timestampMs === 'number' &&
+      Number.isFinite((parsed as { timestampMs: number }).timestampMs)
+        ? (parsed as { timestampMs: number }).timestampMs
+        : Number(row.timestamp_ms ?? 0);
+    const isRealUserEntry =
+      (parsed.kind === 'message' &&
+        (parsed as { role?: string }).role === 'user' &&
+        !isOffChatChannel((parsed as { channel?: string }).channel)) ||
+      parsed.kind === 'user-attachment';
+    if (isRealUserEntry) {
+      if (hasTargetSeq || ts > opts.startedAtMs) {
+        return false;
+      }
+      continue;
+    }
+    if (foundSubstantiveReply) continue;
+    if (parsed.kind === 'send-message') {
+      const entryId = typeof parsed.id === 'string' ? parsed.id : '';
+      if (entryId.startsWith('kickoff-') || entryId.startsWith('apr-')) continue;
+      if ((parsed as { syntheticFallback?: unknown }).syntheticFallback === true) continue;
+      if ((parsed as { reason?: unknown }).reason === 'progress') continue;
+    }
+    if (opts.speakerAgentId) {
+      const authorId = (parsed as { author?: { id?: unknown } }).author?.id;
+      if (typeof authorId === 'string' && authorId !== opts.speakerAgentId) continue;
+    }
+    const text = extractVisibleBotReplyText(parsed);
+    if (text && text.trim().length >= minLength) {
+      foundSubstantiveReply = true;
+    }
+  }
+  return foundSubstantiveReply;
+}
+
 export interface SendMessageRelayAttachment {
   kind?: unknown;
   fileName?: unknown;
@@ -443,6 +514,7 @@ export function getPromptBaseline(self: TranscriptStore, cacheKey: string): {
     staticDigest: string;
     pinnedSystemPrompt: string;
     initialRuntimeDigest: string;
+    initialRuntimeSectionsJson: string | null;
     lastRuntimeSectionsJson: string;
     lastRuntimeDigest: string;
     updatedAtMs: number;
@@ -457,6 +529,10 @@ export function getPromptBaseline(self: TranscriptStore, cacheKey: string): {
     staticDigest: String(r.static_digest),
     pinnedSystemPrompt: String(r.pinned_system_prompt),
     initialRuntimeDigest: String(r.initial_runtime_digest),
+    initialRuntimeSectionsJson:
+      r.initial_runtime_sections_json !== null && r.initial_runtime_sections_json !== undefined
+        ? String(r.initial_runtime_sections_json)
+        : null,
     lastRuntimeSectionsJson: String(r.last_runtime_sections_json),
     lastRuntimeDigest: String(r.last_runtime_digest),
     updatedAtMs: Number(r.updated_at_ms ?? 0),
@@ -469,6 +545,7 @@ export function upsertPromptBaseline(self: TranscriptStore, row: {
     staticDigest: string;
     pinnedSystemPrompt: string;
     initialRuntimeDigest: string;
+    initialRuntimeSectionsJson?: string | null;
     lastRuntimeSectionsJson: string;
     lastRuntimeDigest: string;
     updatedAtMs?: number;
@@ -477,13 +554,20 @@ export function upsertPromptBaseline(self: TranscriptStore, row: {
     .prepare(
       `INSERT INTO prompt_baselines (
          cache_key, agent_id, static_digest, pinned_system_prompt,
-         initial_runtime_digest, last_runtime_sections_json, last_runtime_digest, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         initial_runtime_digest, initial_runtime_sections_json, last_runtime_sections_json, last_runtime_digest, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(cache_key) DO UPDATE SET
          agent_id = excluded.agent_id,
          static_digest = excluded.static_digest,
          pinned_system_prompt = excluded.pinned_system_prompt,
          initial_runtime_digest = excluded.initial_runtime_digest,
+         initial_runtime_sections_json = CASE
+           WHEN prompt_baselines.static_digest = excluded.static_digest
+             AND prompt_baselines.initial_runtime_digest = excluded.initial_runtime_digest
+             AND prompt_baselines.initial_runtime_sections_json IS NOT NULL
+           THEN prompt_baselines.initial_runtime_sections_json
+           ELSE COALESCE(excluded.initial_runtime_sections_json, prompt_baselines.initial_runtime_sections_json)
+         END,
          last_runtime_sections_json = excluded.last_runtime_sections_json,
          last_runtime_digest = excluded.last_runtime_digest,
          updated_at_ms = excluded.updated_at_ms`,
@@ -494,6 +578,7 @@ export function upsertPromptBaseline(self: TranscriptStore, row: {
       row.staticDigest,
       row.pinnedSystemPrompt,
       row.initialRuntimeDigest,
+      row.initialRuntimeSectionsJson ?? null,
       row.lastRuntimeSectionsJson,
       row.lastRuntimeDigest,
       row.updatedAtMs ?? Date.now(),
@@ -1324,11 +1409,12 @@ export function clearTranscript(self: TranscriptStore, agentId: string): void {
     self.db.prepare('UPDATE agents SET current_topic_epoch = 0 WHERE id = ?').run(agentId);
     self.search.removeAgent(agentId);
     try {
+      const escaped = agentId.replace(/[\\%_]/g, '\\$&');
       self.db
         .prepare(
-          'UPDATE memory_extraction_cursors SET last_extracted_seq = 0, last_extracted_at_ms = 0, items_since_dream = 0, last_error = NULL, updated_at_ms = ? WHERE agent_id = ?',
+          "UPDATE memory_extraction_cursors SET last_extracted_seq = 0, last_extracted_at_ms = 0, items_since_dream = 0, last_error = NULL, updated_at_ms = ? WHERE agent_id = ? OR agent_id LIKE ? ESCAPE '\\'",
         )
-        .run(Date.now(), agentId);
+        .run(Date.now(), agentId, `${escaped}::%`);
     } catch {
       // non-fatal
     }

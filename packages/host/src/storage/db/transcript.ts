@@ -40,6 +40,13 @@ export const transcriptMethods = {
     return transcript.getRecentVisibleBotReplyTexts(this, agentId, sinceMs, limit);
   },
 
+  hasRecentSubstantiveBotReplyForWorker(
+    agentId: string,
+    opts: { targetUserSeq?: number; startedAtMs: number; minLength?: number; speakerAgentId?: string },
+  ): boolean {
+    return transcript.hasRecentSubstantiveBotReplyForWorker(this, agentId, opts);
+  },
+
   listBotPostsAfterSeq(agentId: string, afterSeq: number): Array<{ authorId: string | null; text: string; hasAttachments?: boolean }> {
     return transcript.listBotPostsAfterSeq(this, agentId, afterSeq);
   },
@@ -74,6 +81,7 @@ export const transcriptMethods = {
     staticDigest: string;
     pinnedSystemPrompt: string;
     initialRuntimeDigest: string;
+    initialRuntimeSectionsJson: string | null;
     lastRuntimeSectionsJson: string;
     lastRuntimeDigest: string;
     updatedAtMs: number;
@@ -87,6 +95,7 @@ export const transcriptMethods = {
     staticDigest: string;
     pinnedSystemPrompt: string;
     initialRuntimeDigest: string;
+    initialRuntimeSectionsJson?: string | null;
     lastRuntimeSectionsJson: string;
     lastRuntimeDigest: string;
     updatedAtMs?: number;

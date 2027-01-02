@@ -4,6 +4,7 @@ import type { ContextObservations } from './context-observations.js';
 import {
   formatCompactWorkerWakeupDetail,
   type IdleCompactionScheduler,
+  type MemoryExtractionController,
   type SubagentOutcome,
   type SubagentRecord,
   type SubagentRuntime,
@@ -77,6 +78,7 @@ interface WorkerCompletionDeps {
   voiceActivity: VoiceActivity;
   workerResourceLock: WorkerResourceLock;
   idleCompaction: IdleCompactionScheduler;
+  memoryExtractor?: MemoryExtractionController;
   subagents: SubagentRuntime;
   pendingWorkLedger: PendingWorkLedger;
   toolSpills: ToolSpillStore;
@@ -376,8 +378,58 @@ export class WorkerCompletion {
         } catch {
           // non-fatal voice notice
         }
+      } else if (
+        record.background &&
+        outcome.status === 'done' &&
+        !record.peerDelegation &&
+        !this.deps.pendingWorkLedger.shuttingDown
+      ) {
+        this.scheduleSilentWorkerMemoryExtraction(record, ownerId, cleanOutcomeText, changedFiles, Boolean(conv.isGroup));
       }
       return;
+    }
+
+    // Plan B (#790): when a background worker settles silently (`<<STATUS: done>>` or wake-skipped)
+    // without waking its parent Bot, feed its sanitized summary directly to the memory extractor
+    // instead of writing `kind: 'subagent'` into `transcript_entries`.
+    const suppressedByRecentParentReply =
+      record.background &&
+      !skipWake &&
+      !this.deps.pendingWorkLedger.shuttingDown &&
+      outcome.status === 'done' &&
+      !record.peerDelegation &&
+      !record.notifyOnComplete &&
+      resolvedStatusHint !== 'failed' &&
+      resolvedStatusHint !== 'need_decision' &&
+      Boolean(
+        this.deps.db.hasRecentSubstantiveBotReplyForWorker?.(record.conversationAgentId, {
+          ...(record.targetUserSeq ? { targetUserSeq: record.targetUserSeq } : {}),
+          startedAtMs: record.startedAtMs,
+          minLength: 160,
+          ...(conv.isGroup ? { speakerAgentId: record.parentAgentId } : {}),
+        }),
+      );
+
+    const willWakeParent =
+      record.background &&
+      !skipWake &&
+      !suppressedByRecentParentReply &&
+      !this.deps.pendingWorkLedger.shuttingDown &&
+      outcome.status !== 'aborted' &&
+      shouldWakeParentForWorker({
+        statusHint: resolvedStatusHint,
+        requireParentReport: record.requireParentReport,
+        notifyOnComplete: record.notifyOnComplete,
+        peerDelegation: record.peerDelegation,
+      });
+
+    if (
+      record.background &&
+      outcome.status === 'done' &&
+      !this.deps.pendingWorkLedger.shuttingDown &&
+      !willWakeParent
+    ) {
+      this.scheduleSilentWorkerMemoryExtraction(record, ownerId, cleanOutcomeText, changedFiles, Boolean(conv.isGroup));
     }
 
     // Auto-wake parent bot when a background subagent needs to report.
@@ -404,12 +456,15 @@ export class WorkerCompletion {
             .some((w) => w.id !== record.id && w.conversationAgentId === convId && w.background && !w.peerDelegation);
       const existingBuf = record.peerDelegation ? undefined : this.pendingWorkerWakeups.get(wakeKey);
 
-      if (!shouldWakeParentForWorker({
-        statusHint: resolvedStatusHint,
-        requireParentReport: record.requireParentReport,
-        notifyOnComplete: record.notifyOnComplete,
-        peerDelegation: record.peerDelegation,
-      })) {
+      if (
+        suppressedByRecentParentReply ||
+        !shouldWakeParentForWorker({
+          statusHint: resolvedStatusHint,
+          requireParentReport: record.requireParentReport,
+          notifyOnComplete: record.notifyOnComplete,
+          peerDelegation: record.peerDelegation,
+        })
+      ) {
         if (existingBuf && existingBuf.waitReason === 'coalesce' && !otherRunning) {
           this.flushPendingWorkerWakeups(wakeKey);
         }
@@ -512,6 +567,35 @@ export class WorkerCompletion {
 
       this.dispatchWakeupItems(convId, ownerId, [item], groupSpeakerIds);
     }
+  }
+
+  private scheduleSilentWorkerMemoryExtraction(
+    record: SubagentRecord,
+    ownerId: string,
+    cleanOutcomeText: string,
+    changedFiles: string[] | undefined,
+    isGroup: boolean,
+  ): void {
+    if (!this.deps.memoryExtractor) return;
+    const summary = stripThinkTagBlocks(cleanOutcomeText).trim();
+    if (!summary) return;
+    const ownerAgentId =
+      record.peerDelegation?.callerAgentId || record.parentAgentId || record.conversationAgentId;
+    const subagentType = record.peerDelegation
+      ? `peer-internal (${record.peerDelegation.targetAgentName})`
+      : record.subagentType;
+    void this.deps.memoryExtractor
+      .noteWorkerSettled({
+        agentId: ownerAgentId,
+        userId: ownerId,
+        subagentId: record.id,
+        subagentType,
+        taskPrompt: record.prompt,
+        summary,
+        ...(changedFiles && changedFiles.length > 0 ? { changedFiles: changedFiles.slice(0, 12) } : {}),
+        isGroup,
+      })
+      .catch(() => {});
   }
 
   private formatCoalescedWorkerWakePrompt(items: WorkerReport[]): string {

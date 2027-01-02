@@ -1017,7 +1017,8 @@ data class AutomationItem(
     val timeZone: String? = null,
     val triggerDescription: String? = null,
     val eventTrigger: JsonObject? = null,
-    val deliveryTarget: String? = null
+    val deliveryTarget: String? = null,
+    val unattendedPolicy: String? = null
 )
 
 @Serializable
@@ -2791,6 +2792,8 @@ data class SessionProjectionSubagent(
 data class SessionProjectionBackgroundJob(
     val jobId: String = "",
     val command: String? = null,
+    val label: String? = null,
+    val waitingFor: String? = null,
     val status: String? = null,
     val startedAtMs: Long? = null
 )
